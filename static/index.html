@@ -8,7 +8,7 @@
   <meta http-equiv="Expires" content="0">
   <title>PlotEditor · 剧情编辑器</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="static/style.css?v=20261221-1201">
+  <link rel="stylesheet" href="static/style.css?v=20261220-1951">
 </head>
 <body>
   <header id="topbar">
@@ -44,10 +44,6 @@
       <span id="dirtyBadge" class="badge dirty hidden">未保存</span>
       <span id="saveAt" class="muted small"></span>
       <button id="btnValidate" class="btn ghost" title="校验当前剧情 (F8 跳到下一处问题)">✓ 校验 <span id="issueCount" class="pill">0</span></button>
-      <div id="modeSwitch" class="seg mode-switch" role="group" aria-label="编辑模式">
-        <button id="btnModeQuick" class="seg-btn" type="button" title="快速模式：只显示正文、选项、条件与效果等基本组件" aria-pressed="false">快速</button>
-        <button id="btnModePro" class="seg-btn active" type="button" title="专业模式：显示完整字段与高级功能" aria-pressed="true">专业</button>
-      </div>
     </div>
   </header>
 
@@ -332,6 +328,51 @@
               </div>
             </div>
           </aside>
+          <section id="view-agent" class="view dock-panel agent-panel" data-panel="agent">
+            <div class="panel-titlebar" data-drag-panel="agent">
+              <span class="panel-grip" aria-hidden="true"></span>
+              <span class="panel-title">AI 助手</span>
+              <span class="panel-dock-tag" data-dock-tag></span>
+              <span class="spacer"></span>
+              <button class="panel-icon-btn" data-panel-action="float" title="浮动 / 停靠"><span class="css-icon icon-float"></span></button>
+              <button class="panel-icon-btn" data-panel-action="tab" title="放回标签栏"><span class="css-icon icon-tab"></span></button>
+              <button class="panel-icon-btn" data-panel-action="dock" title="停靠到右侧"><span class="css-icon icon-dock"></span></button>
+            </div>
+            <div class="agent-wrap">
+              <div class="agent-head">
+                <div class="agent-head-info">
+                  <strong>AI 助手</strong>
+                  <span id="agentStatus" class="agent-status">未配置接口</span>
+                </div>
+                <div class="agent-head-actions">
+                  <button id="btnAgentClear" class="btn small" type="button" title="清空对话与上下文">清空</button>
+                  <button id="btnAgentSettings" class="btn small" type="button" title="配置模型接口">设置</button>
+                </div>
+              </div>
+              <div class="agent-messages-wrap">
+                <div id="agentMessages" class="agent-messages" aria-live="polite"></div>
+                <button id="btnAgentScrollBottom" class="agent-scroll-bottom hidden" type="button" title="滚动到最新消息">↓ 最新</button>
+              </div>
+              <div id="agentContext" class="agent-context">
+                <div class="agent-context-ring-wrap">
+                  <svg class="agent-context-ring" viewBox="0 0 36 36" aria-hidden="true">
+                    <circle class="agent-context-ring-bg" cx="18" cy="18" r="15"></circle>
+                    <circle id="agentContextArc" class="agent-context-ring-arc" cx="18" cy="18" r="15" transform="rotate(-90 18 18)"></circle>
+                  </svg>
+                  <span id="agentContextPct" class="agent-context-pct">0%</span>
+                </div>
+                <span id="agentContextText" class="agent-context-text">上下文占用 0% · ≈ 0 / 32k tokens</span>
+              </div>
+              <div class="agent-composer">
+                <textarea id="agentInput" class="agent-input" rows="2" placeholder="用自然语言描述你想写的剧情…"></textarea>
+                <div class="agent-actions">
+                  <span class="agent-hint">Enter 发送 · Shift+Enter 换行 · 修改可用 Ctrl+Z 撤回</span>
+                  <button id="btnAgentSend" class="btn primary small" type="button">发送</button>
+                  <button id="btnAgentStop" class="btn small hidden" type="button">停止</button>
+                </div>
+              </div>
+            </div>
+          </section>
         </div>
       </div>
       <div id="dockBottomSplit" class="dock-splitter horizontal hidden" title="拖动调整底部高度（双击恢复默认）"></div>
@@ -424,7 +465,8 @@
     </div>
   </div>
 
-  <script src="static/app.js?v=20261221-1201"></script>
-  <script src="static/play.js?v=20261221-1200"></script>
+  <script src="static/app.js?v=20261220-1951"></script>
+  <script src="static/agent.js?v=20261220-1951"></script>
+  <script src="static/play.js?v=20261220-1951"></script>
 </body>
 </html>

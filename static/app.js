@@ -88,8 +88,6 @@ const state = {
   drag: null,
   pan: null,
   collapsedSections: new Set(['random', 'links']),
-  quickCollapsedSections: new Set(),
-  editorMode: 'pro',
   inspDirActive: null,
   inspNodeId: null,
   inspectorScrollLock: false,
@@ -349,11 +347,10 @@ function clearCssVarCache() {
 
 function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 function deepClone(v) { return JSON.parse(JSON.stringify(v)); }
-function isQuickMode() { return state.editorMode === 'quick'; }
-function collapsedSectionsSet() { return isQuickMode() ? state.quickCollapsedSections : state.collapsedSections; }
+function collapsedSectionsSet() { return state.collapsedSections; }
 function isSectionCollapsed(key) { return collapsedSectionsSet().has(key); }
 function inspectorSectionKeys() {
-  return isQuickMode() ? ['text', 'choices', 'effects'] : ['basic', 'text', 'random', 'choices', 'effects', 'links'];
+  return ['basic', 'text', 'random', 'choices', 'effects', 'links'];
 }
 function focusInspectorSection(key) {
   const keys = inspectorSectionKeys();
@@ -2727,9 +2724,6 @@ function selectNode(id, opts = {}) {
   }
   state.selectedId = id;
   const section = opts.section || null;
-  if (section && isQuickMode() && !inspectorSectionKeys().includes(section)) {
-    setEditorMode('pro', { rerender: false });
-  }
   setSelectionClasses();
   drawEdges();
   renderInspector(section ? { section, choiceIndex: opts.choiceIndex } : {});
@@ -3457,7 +3451,6 @@ function addNode(x, y, opts = {}) {
   if (!state.data.start_node || !getNode(state.data.start_node)) {
     state.data.start_node = id;
   }
-  if (isQuickMode()) state.quickCollapsedSections.clear();
   markDirty();
   scheduleWorkspaceSave();
   scheduleValidate();
@@ -3574,15 +3567,15 @@ function choiceLabel(i) {
   return i < 26 ? String.fromCharCode(65 + i) : String(i + 1);
 }
 
-function buildTargetSelect(ids, toId, dangling, quick = false) {
+function buildTargetSelect(ids, toId, dangling) {
   const targetInput = el('input', {
     class: 'choice-target inline-input' + (dangling ? ' dangling' : ''),
     type: 'text',
     value: toId || '',
     list: 'nodeIdList',
     autocomplete: 'off',
-    placeholder: quick ? '搜索节点 id / 正文，或留空不连接' : '搜索节点 id / 正文（留空 = 占位空行）',
-    title: quick ? '输入关键词搜索并选择点击这个选项后要跳到的剧情节点' : '输入关键词搜索目标节点；留空表示占位空行；不存在的 id 会标红',
+    placeholder: '搜索节点 id / 正文（留空 = 占位空行）',
+    title: '输入关键词搜索目标节点；留空表示占位空行；不存在的 id 会标红',
   });
   targetInput.addEventListener('focus', () => targetInput.select());
   return targetInput;
@@ -3665,9 +3658,6 @@ function setRandomTextView(mode) {
 
 function openNodeSection(nodeId, sectionKey, choiceIndex) {
   if (!getNode(nodeId)) return;
-  if (isQuickMode() && (sectionKey === 'basic' || sectionKey === 'random' || sectionKey === 'links')) {
-    setEditorMode('pro', { rerender: false });
-  }
   switchTab('tree');
   selectNode(nodeId);
   if (sectionKey && sectionKey !== 'node') {
@@ -3700,7 +3690,7 @@ function renderInspector(inspOpts = {}) {
     state.inspNodeId = id || null;
     if (state.segmentEdit && state.segmentEdit.nodeId !== state.inspNodeId) state.segmentEdit = null;
     state.inspectorScrollLock = false;
-    if (id) focusInspectorSection(section || (isQuickMode() ? 'text' : 'basic'));
+    if (id) focusInspectorSection(section || 'basic');
     else state.inspDirActive = null;
     if (contentHost) contentHost.scrollTop = 0;
   } else if (id && section) {
@@ -3716,15 +3706,7 @@ function renderInspector(inspOpts = {}) {
   }
   empty.classList.add('hidden');
   body.classList.remove('hidden');
-  const quick = isQuickMode();
   const frag = document.createDocumentFragment();
-  if (quick) {
-    const hasAdvanced = Boolean(node.parameter || node.hide_bar || (Array.isArray(node.random_texts) && node.random_texts.length));
-    frag.append(el('div', { class: 'quick-banner' },
-      el('span', { class: 'quick-banner-text' }, '快速模式：只显示正文、选项、条件与效果' + (hasAdvanced ? '（此节点还有已隐藏的高级字段）' : '')),
-      el('button', { class: 'btn small ghost', type: 'button', on: { click: () => setEditorMode('pro') } }, '切换到专业模式'),
-    ));
-  }
 
   // ---- header ----
   const idInput = el('input', {
@@ -3768,15 +3750,12 @@ function renderInspector(inspOpts = {}) {
       headIss && headIss.errors ? el('span', { class: 'pill err', title: '在问题页可逐个定位' }, `${headIss.errors} 错误`) : null,
       headIss && headIss.warnings ? el('span', { class: 'pill warn', title: '在问题页可逐个定位' }, `${headIss.warnings} 警告`) : null,
       el('span', { class: 'spacer' }),
-      el('span', { class: 'muted small' }, quick
-        ? `正文 ${Math.floor((Array.isArray(node.text) ? node.text.length : 0) / 2)} 段 · 选项 ${Array.isArray(node.choices) ? node.choices.length : 0} 条`
-        : `正文 ${Math.floor((Array.isArray(node.text) ? node.text.length : 0) / 2)} 段 · 选项 ${Array.isArray(node.choices) ? node.choices.length : 0} 条 · 随机 ${Array.isArray(node.random_texts) ? node.random_texts.length : 0} 条`),
+      el('span', { class: 'muted small' }, `正文 ${Math.floor((Array.isArray(node.text) ? node.text.length : 0) / 2)} 段 · 选项 ${Array.isArray(node.choices) ? node.choices.length : 0} 条 · 随机 ${Array.isArray(node.random_texts) ? node.random_texts.length : 0} 条`),
     ),
   );
   headHost.replaceChildren(head);
 
   // ---- basic ----
-  if (!quick) {
   const basic = makeSection('基本设置', 'basic');
   const paramWrap = el('div', { class: 'field' });
   paramWrap.append(el('label', null, 'parameter 变量名（占位替换）'));
@@ -3839,23 +3818,9 @@ function renderInspector(inspOpts = {}) {
   basic._content.append(el('label', { class: 'check' }, hideCheck, '隐藏底栏（hide_bar）'));
   basic._content.append(el('div', { class: 'sec-hint', style: { marginTop: '5px' } }, '开场介绍 / 不让玩家中途存档或跳过的地方才勾选。'));
   frag.append(basic);
-  }
 
   // ---- text ----
-  const textSec = makeSection(quick ? '正文' : '正文段落（text）', 'text');
-  if (quick) {
-    buildWholeTextView(textSec._content, {
-      nodeId: id,
-      arrGet: () => node.text,
-      arrSet: (v) => { node.text = v; },
-      rawLabel: '正文',
-      idPrefix: 'text',
-      rowKeyBase: `${id}:text`,
-      quick: true,
-      onChange: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); },
-      onStructural: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); },
-    });
-  } else {
+  const textSec = makeSection('正文段落（text）', 'text');
   const textToolbar = el('div', { class: 'text-toolbar' });
   const viewSeg = el('div', { class: 'seg', title: '在单句列表和整段视图之间切换' });
   const mkViewBtn = (mode, label) => {
@@ -3898,11 +3863,9 @@ function renderInspector(inspOpts = {}) {
       segmentRtIndex: null,
     });
   }
-  }
   frag.append(textSec);
 
   // ---- random texts ----
-  if (!quick) {
   const randSec = makeSection('随机正文（random_texts）', 'random', [
     el('button', { class: 'btn small primary', title: '添加随机正文', 'aria-label': '添加随机正文' }, '＋'),
   ]);
@@ -4002,10 +3965,9 @@ function renderInspector(inspOpts = {}) {
     });
   }
   frag.append(randSec);
-  }
 
   // ---- choices ----
-  const choicesSec = makeSection(quick ? '选项与条件' : '选项与连线（choices）', 'choices', [
+  const choicesSec = makeSection('选项与连线（choices）', 'choices', [
     el('button', { class: 'btn small primary', title: '添加选项', 'aria-label': '添加选项' }, '＋'),
   ]);
   const choiceAddBtn = choicesSec.querySelector('h4 .btn');
@@ -4017,23 +3979,15 @@ function renderInspector(inspOpts = {}) {
       markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector();
     });
   }
-  choicesSec._content.append(makeHintDetails(quick
-    ? '选项是玩家可点选的分支。「选项文字」是玩家看到的内容；「下一段剧情」选择点击后要跳到的剧情节点；「显示条件」留空表示始终显示。'
-    : 'text 为空但有 to_id = 自动直跳（不打断玩家）；to_id 为空 = 占位空行；该页最后一次选项会自动结束这一节点。也可以直接从卡片右侧圆点拖线到其它节点来改 to_id / 新增选项。'));
-  const emptyChoicesText = quick
-    ? '还没有选项。点上方「＋」添加下一步；不添加就表示这段剧情到此结束。'
-    : '没有 choices 字段：游戏会把它当作结局节点（这条剧情走到这里就结束）。';
+  choicesSec._content.append(makeHintDetails('text 为空但有 to_id = 自动直跳（不打断玩家）；to_id 为空 = 占位空行；该页最后一次选项会自动结束这一节点。也可以直接从卡片右侧圆点拖线到其它节点来改 to_id / 新增选项。'));
   if (!Array.isArray(node.choices)) {
-    choicesSec._content.append(el('div', { class: 'empty-list' }, emptyChoicesText));
+    choicesSec._content.append(el('div', { class: 'empty-list' }, '没有 choices 字段：游戏会把它当作结局节点（这条剧情走到这里就结束）。'));
     if (hasGameDirectiveInText(node.text)) {
       choicesSec._content.append(el('div', { class: 'notice' },
-        quick ? '这段正文里有小游戏指令，记得添加选项作为小游戏结束后的出口。'
-          : '注意：正文含小游戏指令 #(sgm,…)，小游戏结束后还需要出口，否则会被当成结局。'));
+        '注意：正文含小游戏指令 #(sgm,…)，小游戏结束后还需要出口，否则会被当成结局。'));
     }
   } else if (node.choices.length === 0) {
-    choicesSec._content.append(el('div', { class: 'empty-list' }, quick
-      ? '还没有选项。点上方「＋」添加下一步；不添加就表示这段剧情到此结束。'
-      : 'choices 是空数组：这是一个结局节点。'));
+    choicesSec._content.append(el('div', { class: 'empty-list' }, 'choices 是空数组：这是一个结局节点。'));
   } else {
     const ids = nodeIds();
     node.choices.forEach((choiceRaw, ci) => {
@@ -4048,7 +4002,7 @@ function renderInspector(inspOpts = {}) {
       const top = el('div', { class: 'choice-top' });
       const label = choiceLabel(ci);
       top.append(el('span', { class: 'c-no' }, label));
-      const targetInput = buildTargetSelect(ids, c.to_id, dangling, quick);
+      const targetInput = buildTargetSelect(ids, c.to_id, dangling);
       const updateRowClasses = () => {
         row.classList.toggle('dangling', Boolean(c.to_id) && !getNode(c.to_id));
         row.classList.toggle('placeholder', !String(c.text || '').trim() && !c.to_id);
@@ -4076,8 +4030,8 @@ function renderInspector(inspOpts = {}) {
         class: 'choice-text inline-input',
         type: 'text',
         value: c.text ?? '',
-        placeholder: quick ? '选项文字（玩家看到的内容）' : '选项文本（留空 + 有目标 = 自动直跳）',
-        title: quick ? '玩家在选项列表里看到的文字' : '',
+        placeholder: '选项文本（留空 + 有目标 = 自动直跳）',
+        title: '',
       });
       textInput.addEventListener('input', () => {
         if (!('text' in c)) c.text = '';
@@ -4092,7 +4046,7 @@ function renderInspector(inspOpts = {}) {
         type: 'text',
         value: c.condition || '',
         placeholder: '显示条件（可留空）',
-        title: quick ? '只有条件成立时这个选项才会出现；留空表示始终显示' : '',
+        title: '',
       });
       const condMsg = el('div', { class: 'token-mismatch' });
       const syncCond = () => {
@@ -4113,7 +4067,7 @@ function renderInspector(inspOpts = {}) {
   frag.append(choicesSec);
 
   // ---- effects ----
-  const effectsSec = makeSection(quick ? '效果' : '效果（effects）', 'effects', [
+  const effectsSec = makeSection('效果（effects）', 'effects', [
     el('button', { class: 'btn small primary', title: '添加效果', 'aria-label': '添加效果' }, '＋'),
   ]);
   const effectAddBtn = effectsSec.querySelector('h4 .btn');
@@ -4125,13 +4079,9 @@ function renderInspector(inspOpts = {}) {
       markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector();
     });
   }
-  effectsSec._content.append(makeHintDetails(quick
-    ? '进入这段剧情时修改变量或获得道具；可填写条件，让效果仅在条件成立时执行。'
-    : '进入这段剧情时修改变量或获得道具；选择操作后填写目标与值，取反与获得道具不需要值。条件留空时总是执行。'));
+  effectsSec._content.append(makeHintDetails('进入这段剧情时修改变量或获得道具；选择操作后填写目标与值，取反与获得道具不需要值。条件留空时总是执行。'));
   if (!Array.isArray(node.effects) || node.effects.length === 0) {
-    effectsSec._content.append(el('div', { class: 'empty-list' }, quick
-      ? '还没有效果（进入这段剧情时不修改变量或发放道具）。'
-      : '没有 effects（进入该节点时不会修改变量或发放道具）。'));
+    effectsSec._content.append(el('div', { class: 'empty-list' }, '没有 effects（进入该节点时不会修改变量或发放道具）。'));
   } else {
     node.effects.forEach((effRaw, ei) => {
       if (!effRaw || typeof effRaw !== 'object') node.effects[ei] = { op: 'set', key: '', value: 0 };
@@ -4245,7 +4195,6 @@ function renderInspector(inspOpts = {}) {
   frag.append(effectsSec);
 
   // ---- links / references ----
-  if (!quick) {
   const linksSec = makeSection('引用与入边', 'links');
   const incoming = [];
   for (const [otherId, other] of Object.entries(state.data.nodes)) {
@@ -4290,7 +4239,6 @@ function renderInspector(inspOpts = {}) {
     linksSec._content.append(chips);
   }
   frag.append(linksSec);
-  }
   contentHost.replaceChildren(frag);
   renderInspectorDir(id, node);
   const active = state.inspDirActive;
@@ -4325,26 +4273,19 @@ function renderInspectorDir(id, node) {
     effects: Array.isArray(node.effects) ? node.effects.length : 0,
     links: null,
   };
-  const quick = isQuickMode();
-  const defs = quick
-    ? [
-      ['text', '正文'],
-      ['choices', '选项与条件'],
-      ['effects', '效果'],
-    ]
-    : [
-      ['basic', '基本设置'],
-      ['text', '正文段落'],
-      ['random', '随机正文'],
-      ['choices', '选项与连线'],
-      ['effects', '效果'],
-      ['links', '引用与入边'],
-    ];
+  const defs = [
+    ['basic', '基本设置'],
+    ['text', '正文段落'],
+    ['random', '随机正文'],
+    ['choices', '选项与连线'],
+    ['effects', '效果'],
+    ['links', '引用与入边'],
+  ];
   const collapsedSet = collapsedSectionsSet();
   const frag = document.createDocumentFragment();
-  const root = el('div', { class: 'vs-tree-item dir-root is-open', title: quick ? '节点内容' : '节点结构' },
+  const root = el('div', { class: 'vs-tree-item dir-root is-open', title: '节点结构' },
     el('span', { class: 'dir-arrow' }),
-    el('span', { class: 'dir-label' }, quick ? '节点内容' : '节点设置'),
+    el('span', { class: 'dir-label' }, '节点设置'),
   );
   frag.append(root);
   for (const [key, label] of defs) {
@@ -5634,7 +5575,7 @@ async function applyWholeDraftByKey(key) {
   setArray(pairs);
   delete state.wholeDrafts[key];
   resetRowOpen(meta.rowKeyBase, pairs.length / 2);
-  if (meta.idPrefix === 'text' && !isQuickMode()) setTextViewSilent('sentence');
+  if (meta.idPrefix === 'text') setTextViewSilent('sentence');
   return true;
 }
 
@@ -5933,7 +5874,7 @@ function openBulkTextModal(opts) {
       if (Object.prototype.hasOwnProperty.call(state.wholeDrafts, `${nodeId}:${rowKeyBase}`)) {
         delete state.wholeDrafts[`${nodeId}:${rowKeyBase}`];
       }
-      if (idPrefix === 'text' && !isQuickMode()) setTextViewSilent('sentence');
+      if (idPrefix === 'text') setTextViewSilent('sentence');
       closeModal();
       if (onStructural) onStructural(); else if (onChange) onChange();
       toast(`已写入 ${lines.length} 段${pinyinChk.checked ? '（已生成分词与拼音）' : ''}`, 'ok');
@@ -5961,16 +5902,11 @@ function openBulkTextModal(opts) {
 
 function buildWholeTextView(container, opts) {
   const { nodeId, arrGet, arrSet, rawLabel = '正文', idPrefix, rowKeyBase, onStructural, onChange } = opts;
-  const quick = Boolean(opts.quick);
   const draftKey = `${nodeId}:${rowKeyBase}`;
   wholeDraftMeta.set(draftKey, { nodeId, idPrefix, rowKeyBase });
   const wrap = el('div', { class: 'whole-editor' });
-  if (quick) {
-    wrap.append(el('div', { class: 'whole-hint' }, '直接输入或粘贴整段剧情，选择下方分段规则，点击「保存正文」时会按规则分段并生成拼音（按换行分段时保留所有换行与空白）。'));
-  } else {
-    wrap.append(makeHintDetails(
-      '整段视图：每行对应一个段落；按换行分段时会完整保留所有换行、空行和空白字符。编辑后点击「应用并自动分行」，会按下方规则重新分行并生成分词与拼音（原有逐块拼音会被覆盖）。', '整段视图说明'));
-  }
+  wrap.append(makeHintDetails(
+    '整段视图：每行对应一个段落；按换行分段时会完整保留所有换行、空行和空白字符。编辑后点击「应用并自动分行」，会按下方规则重新分行并生成分词与拼音（原有逐块拼音会被覆盖）。', '整段视图说明'));
   const controls = el('div', { class: 'whole-opts' });
   const modeSel = el('select', { title: '应用时如何分行' });
   modeSel.append(
@@ -5985,8 +5921,7 @@ function buildWholeTextView(container, opts) {
   controls.append(modeSel, el('label', { class: 'check' }, maxChk, '过长再分'), maxNum, el('span', { class: 'muted small' }, '字/行'));
   wrap.append(controls);
 
-  const area = el('textarea', { rows: 10, spellcheck: 'false', placeholder: quick ? '在这里输入这段剧情的正文…' : '在这里输入或粘贴整段正文，每行一段…' });
-  if (quick && idPrefix === 'text') area.id = 'text-quick-area';
+  const area = el('textarea', { rows: 10, spellcheck: 'false', placeholder: '在这里输入或粘贴整段正文，每行一段…' });
   const currentRaw = combinedRawText(arrGet());
   area.value = Object.prototype.hasOwnProperty.call(state.wholeDrafts, draftKey) ? state.wholeDrafts[draftKey] : currentRaw;
   const meta = el('div', { class: 'whole-meta' });
@@ -5996,9 +5931,7 @@ function buildWholeTextView(container, opts) {
   };
   const updateMeta = () => {
     const lines = getLines();
-    meta.textContent = quick
-      ? `当前 ${area.value.split(/\r?\n/).length} 行 · 保存时会拆成 ${lines.length} 段`
-      : `当前 ${area.value.split(/\r?\n/).length} 行 · 按当前规则会拆成 ${lines.length} 段`;
+    meta.textContent = `当前 ${area.value.split(/\r?\n/).length} 行 · 按当前规则会拆成 ${lines.length} 段`;
   };
   modeSel.addEventListener('change', () => {
     state.splitMode = modeSel.value;
@@ -6027,37 +5960,33 @@ function buildWholeTextView(container, opts) {
   updateMeta();
   const richWrap = createRichTextarea(area, { className: 'whole-rich', placeholder: area.placeholder });
   wrap.append(richWrap, buildDirectiveBar(area, () => {}, getNode(nodeId)?.parameter), meta);
-  if (!quick) {
-    wrap.append(el('div', { class: 'whole-warn' },
-      '提示：应用会重新生成 raw 的单引号分词与 code 拼音；如需保留手工分词，请切回「单句视图」逐段编辑。'));
-  }
+  wrap.append(el('div', { class: 'whole-warn' },
+    '提示：应用会重新生成 raw 的单引号分词与 code 拼音；如需保留手工分词，请切回「单句视图」逐段编辑。'));
 
   const actions = el('div', { class: 'whole-actions' });
-  const applyBtn = el('button', { class: 'btn primary' }, quick ? '保存正文' : '应用并自动分行');
+  const applyBtn = el('button', { class: 'btn primary' }, '应用并自动分行');
   applyBtn.addEventListener('click', async () => {
     const lines = getLines();
     if (!lines.length) { toast('没有可写入的文字', 'err'); return; }
     const oldLabel = applyBtn.textContent;
     applyBtn.disabled = true;
-    applyBtn.textContent = quick ? '正在保存…' : '正在生成分词与拼音…';
+    applyBtn.textContent = '正在生成分词与拼音…';
     try {
       const pairs = await linesToPairs(lines, true);
       arrSet(pairs);
       delete state.wholeDrafts[draftKey];
       resetRowOpen(rowKeyBase, pairs.length / 2);
-      if (idPrefix === 'text' && !quick) setTextViewSilent('sentence');
+      if (idPrefix === 'text') setTextViewSilent('sentence');
       if (onStructural) onStructural(); else if (onChange) onChange();
-      toast(quick ? `已保存 ${lines.length} 段正文` : `已写入 ${lines.length} 段（已自动分行并生成拼音）`, 'ok');
-      if (!quick) {
-        requestAnimationFrame(() => {
-          const row = document.getElementById(`${idPrefix}-pair-0`);
-          if (row) {
-            row.scrollIntoView({ block: 'center', behavior: 'smooth' });
-            row.classList.add('flash-row');
-            setTimeout(() => row.classList.remove('flash-row'), 1100);
-          }
-        });
-      }
+      toast(`已写入 ${lines.length} 段（已自动分行并生成拼音）`, 'ok');
+      requestAnimationFrame(() => {
+        const row = document.getElementById(`${idPrefix}-pair-0`);
+        if (row) {
+          row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          row.classList.add('flash-row');
+          setTimeout(() => row.classList.remove('flash-row'), 1100);
+        }
+      });
     } catch (err) {
       applyBtn.disabled = false;
       applyBtn.textContent = oldLabel;
@@ -6081,8 +6010,7 @@ function buildWholeTextView(container, opts) {
     updateChrome();
     toast('已恢复为当前保存的段落', 'ok');
   });
-  if (quick) actions.append(applyBtn, restoreBtn);
-  else actions.append(applyBtn, bulkBtn, restoreBtn);
+  actions.append(applyBtn, bulkBtn, restoreBtn);
   wrap.append(actions);
   container.append(wrap);
 }
@@ -6504,8 +6432,11 @@ function directiveErrors(raw) {
       out.push({ severity: 'warning', message: `未知指令 ${full}（游戏不会识别，可能当成正文念出来）` });
       continue;
     }
-    const nextCh = raw[m.index + full.length];
-    if (nextCh && !/\s/.test(nextCh)) {
+    const nextIdx = m.index + full.length;
+    const nextCh = raw[nextIdx];
+    // 整行只有指令时 linesToPairs 会在行尾加 ' 标记，不算缺少空格
+    const trailingMarker = nextCh === "'" && nextIdx === raw.length - 1;
+    if (nextCh && !trailingMarker && !/\s/.test(nextCh)) {
       out.push({ severity: 'warning', message: `指令 ${full} 后面缺少空格（建议写成 "${full} "，否则会与后文连在一起）` });
     }
     const args = parts.slice(1);
@@ -6868,25 +6799,17 @@ function jumpToIssue(issue) {
   }
   const id = issue.nodeId;
   const section = issue.section === 'node' ? 'basic' : (issue.section || 'basic');
-  const needProInQuick = isQuickMode() && (
-    section === 'basic' || section === 'random' || section === 'links'
-    || (section === 'text' && issue.field && issue.field !== 'raw')
-  );
-  if (needProInQuick) {
-    setEditorMode('pro', { rerender: false });
-    toast('这个问题涉及高级字段，已切换到专业模式', '');
-  }
   if (state.activePanel !== 'tree') switchTab('tree');
   if (issue.rtIndex !== undefined && issue.rtIndex !== null) {
     state.randomOpen.add(`${id}:rand:${issue.rtIndex}`);
   }
-  if (section === 'text' && !isQuickMode() && state.textView === 'paragraph') {
+  if (section === 'text' && state.textView === 'paragraph') {
     setTextViewSilent('sentence');
   }
   if (section === 'random' && issue.pairIndex !== undefined && issue.pairIndex !== null && state.randomTextView === 'paragraph') {
     setRandomTextViewSilent('sentence');
   }
-  if (section === 'text' && !isQuickMode() && issue.pairIndex !== undefined && issue.pairIndex !== null) {
+  if (section === 'text' && issue.pairIndex !== undefined && issue.pairIndex !== null) {
     state.segmentEdit = { nodeId: id, kind: 'text', rtIndex: null, pairIndex: issue.pairIndex };
   }
   if (section === 'random' && issue.rtIndex !== undefined && issue.rtIndex !== null && issue.pairIndex !== undefined && issue.pairIndex !== null) {
@@ -6898,9 +6821,7 @@ function jumpToIssue(issue) {
   renderIssues();
   requestAnimationFrame(() => {
     let target = null;
-    if (section === 'text' && isQuickMode()) {
-      target = document.getElementById('text-quick-area');
-    } else if (section === 'text' && issue.pairIndex !== undefined && issue.pairIndex !== null) {
+    if (section === 'text' && issue.pairIndex !== undefined && issue.pairIndex !== null) {
       target = document.getElementById(`text-pair-${issue.pairIndex}`);
     } else if (section === 'random') {
       if (issue.rtIndex !== undefined && issue.rtIndex !== null && issue.pairIndex !== undefined && issue.pairIndex !== null) {
@@ -6914,9 +6835,7 @@ function jumpToIssue(issue) {
       target = document.getElementById(`effect-row-${issue.effectIndex}`);
     }
     let fieldEl = null;
-    if (section === 'text' && isQuickMode()) {
-      fieldEl = target;
-    } else if (issue.field) {
+    if (issue.field) {
       const sel = issueFieldSelector(issue.field);
       if (sel && target) fieldEl = target.matches(sel) ? target : target.querySelector(sel);
       if (!fieldEl) {
@@ -7026,11 +6945,6 @@ function openHelpModal() {
       ['拖动标签页 / 标题栏', '标签页左右拖动可重排；拖出标签栏或拖动面板标题栏，可按居中停靠指引停靠到左 / 右 / 底部、放回标签栏或浮动'],
       ['左上角工具栏', '撤回 / 回退 / 保存 · 预览 · 导入 / 导出 · 重新加载 / 主题 / 帮助'],
     ]),
-    card('编辑模式', [
-      ['快速模式', '只显示正文（整段）、选项与条件、效果，适合不熟悉文档结构的新手快速上手'],
-      ['专业模式', '显示全部字段：parameter、hide_bar、随机正文、引用与入边等'],
-      ['切换方式', '顶栏右侧「快速 / 专业」按钮，选择会记住；问题涉及高级字段时自动切到专业模式'],
-    ]),
     card('文本与指令', [
       ['text', '成对数组：[正文, code, 正文, code, …]'],
       ['\'', '用单引号分隔分词块，code 与正文块一一对应'],
@@ -7079,6 +6993,16 @@ function openHelpModal() {
       ['道具与文档', '右侧「道具」可查看文档、使用消耗品；使用消耗品会执行其 effects 并扣减数量'],
       ['结局与导出', '走到结局或中断后会显示结局卡片，可点「导出游玩数据」下载 JSON；顶栏「导出游玩数据」随时可导出当前记录'],
       ['网页游玩说明', '小游戏 / 回溯 / 文档显示等指令会记录在游玩数据中并给出提示，不实际打开游戏层；音乐指令只记录当前曲目，不播放音频'],
+    ]),
+    card('AI 助手（Agent）', [
+      ['打开方式', '右侧「AI 助手」标签页（与检查器同区，可拖动停靠 / 浮动）'],
+      ['配置接口', '点击面板内「设置」选择协议（OpenAI 兼容 Chat Completions / OpenAI Responses API / Anthropic Messages API）并填写 Base URL、API Key 与模型；提供 DeepSeek / OpenAI / OpenAI Responses / Kimi / 通义千问 / Claude / 本地 Ollama 预设'],
+      ['使用', '用自然语言描述想写的剧情并发送（Enter 发送，Shift+Enter 换行）；没有打开脚本时会自动新建「AI 剧本 N」；「清空」按钮重置对话与上下文'],
+      ['流式与 Markdown', '回复流式输出并逐行淡入，支持标题 / 列表 / 代码块 / 引用 / 表格 / 粗体 / 行内代码 / 链接；思考过程可折叠展开，工具卡片可点击展开参数、结果与校验'],
+      ['上下文', '输入框上方显示上下文用量估算（tokens / 百分比），接近上限变色；上限可在「设置」中调整（2k–256k），超出预算时自动裁剪最早的消息'],
+      ['实时编辑与校验', 'Agent 通过工具创建 / 修改 / 删除节点、设置起点、创建道具 / 成就 / 曲目；每次修改后自动运行校验并把错误反馈给 Agent 继续修复，工具卡片可展开查看校验结果并定位节点'],
+      ['撤回与停止', '每次工具修改都会记入撤销历史（Ctrl+Z 逐步撤回）；请求进行中可点「停止」中断；失败请求（429 / 5xx / 网络错误）会自动重试'],
+      ['隐私', '接口配置只保存在本机浏览器 localStorage；请求由浏览器直接发往你填写的接口地址，需要接口允许跨域（CORS）'],
     ]),
   );
   openModal({
@@ -7380,6 +7304,7 @@ const DOCK_PANELS = {
   variables: { title: '变量管理', def: 'center', tab: true },
   issues: { title: '问题与校验', def: 'center', tab: true },
   inspector: { title: '检查器', def: 'right', tab: true },
+  agent: { title: 'AI 助手', def: 'right', tab: true },
 };
 const DOCK_ZONES = ['center', 'left', 'right', 'bottom', 'float'];
 const SIDE_ZONES = ['left', 'right', 'bottom'];
@@ -7989,6 +7914,8 @@ function refreshTabContent(tab) {
     renderIssues();
   } else if (tab === 'inspector') {
     renderInspector();
+  } else if (tab === 'agent') {
+    if (typeof renderAgentPanel === 'function') renderAgentPanel();
   }
 }
 
@@ -9914,6 +9841,7 @@ function renderAllDerived() {
   if (panelShown('achievements')) renderAchievementsView();
   if (panelShown('variables')) refreshVarsView();
   if (panelShown('issues')) renderIssues();
+  if (panelShown('agent') && typeof agentUpdateBusyUI === 'function') agentUpdateBusyUI();
 }
 
 /* --------------------------------------------------------- load plot */
@@ -9977,6 +9905,7 @@ function resetEditorToEmpty() {
   updatePathUI();
   updateHistoryButtons();
   renderInspector();
+  if (typeof agentOnScriptChanged === 'function') agentOnScriptChanged();
 }
 
 async function listScripts() {
@@ -10434,6 +10363,7 @@ function applyScriptBundle(bundle, opts = {}) {
   resetHistory('加载');
   updatePathUI();
   updateChrome();
+  if (typeof agentOnScriptChanged === 'function') agentOnScriptChanged();
 }
 
 async function openCreatedScriptTab(id, name) {
@@ -10519,6 +10449,7 @@ async function switchScriptTab(id) {
     renderScriptTabs();
     updatePathUI();
     writeOpenScriptsStore();
+    if (typeof agentOnScriptChanged === 'function') agentOnScriptChanged();
     setStatus(`已切换到脚本「${state.scriptName}」`);
   } else {
     const bundle = await fetchScriptBundle(id);
@@ -10799,10 +10730,6 @@ function bindEvents() {
   $('#btnPreview').addEventListener('click', openPreviewModal);
   $('#btnTheme').addEventListener('click', toggleTheme);
   $('#btnHelp').addEventListener('click', openHelpModal);
-  const quickBtn = $('#btnModeQuick');
-  const proBtn = $('#btnModePro');
-  if (quickBtn) quickBtn.addEventListener('click', () => setEditorMode('quick'));
-  if (proBtn) proBtn.addEventListener('click', () => setEditorMode('pro'));
 
   // menus
   $('#btnViews').addEventListener('click', (e) => {
@@ -11203,39 +11130,6 @@ function toggleTheme() {
   applyTheme(cur === 'light' ? 'dark' : 'light');
 }
 
-function applyModeUI() {
-  const quick = isQuickMode();
-  document.documentElement.classList.toggle('quick-mode', quick);
-  if (document.body) document.body.classList.toggle('quick-mode', quick);
-  const q = $('#btnModeQuick');
-  const p = $('#btnModePro');
-  if (q) {
-    q.classList.toggle('active', quick);
-    q.setAttribute('aria-pressed', quick ? 'true' : 'false');
-  }
-  if (p) {
-    p.classList.toggle('active', !quick);
-    p.setAttribute('aria-pressed', !quick ? 'true' : 'false');
-  }
-}
-
-function setEditorMode(mode, opts = {}) {
-  const next = mode === 'quick' ? 'quick' : 'pro';
-  if (state.editorMode === next) {
-    applyModeUI();
-    return;
-  }
-  state.editorMode = next;
-  try { localStorage.setItem('plotEditorMode', next); } catch (e) { /* ignore */ }
-  applyModeUI();
-  const activeSection = inspectorSectionKeys().includes(state.inspDirActive)
-    ? state.inspDirActive : (next === 'quick' ? 'text' : 'basic');
-  focusInspectorSection(activeSection);
-  if (opts.rerender === false) return;
-  renderInspector();
-  toast(next === 'quick' ? '已切换到快速模式：只显示正文、选项、条件与效果' : '已切换到专业模式：显示完整字段与高级功能', 'ok');
-}
-
 const tooltipState = { timer: 0, pending: null, active: null };
 
 function clearTooltipTimer() {
@@ -11365,8 +11259,6 @@ function initTooltips() {
 async function init() {
   applyTheme(localStorage.getItem('plotEditorTheme') === 'light' ? 'light' : 'dark', false);
   state.collapsedNodes = loadCollapsedNodes();
-  state.editorMode = localStorage.getItem('plotEditorMode') === 'quick' ? 'quick' : 'pro';
-  applyModeUI();
   const savedAuto = localStorage.getItem('plotEditorAutoLayout');
   if (savedAuto === '0') $('#chkAutoLayout').checked = false;
   if (localStorage.getItem('plotEditorMinimap') === '0') {
