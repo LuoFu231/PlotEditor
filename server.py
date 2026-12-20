@@ -489,6 +489,15 @@ def migrate_legacy_data() -> None:
     write_scripts_index(index)
 
 
+def _mcp_module():
+    # 以 `python server.py` 直接运行时，本模块叫 __main__；mcp_server 内部 `import server` 会得到第二份副本，
+    # 导致两边路径/状态不同步。先给同一对象补上 `server` 别名再导入。
+    if "server" not in sys.modules:
+        sys.modules["server"] = sys.modules[__name__]
+    import mcp_server
+    return mcp_server
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "PlotEditor/0.1"
 
@@ -555,6 +564,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         route = parsed.path
+        if route in ("/mcp", "/mcp/"):
+            _mcp_module().handle_http(self, "GET")
+            return
         if route == "/api/health":
             self._json(200, {"ok": True, "name": "plot-editor", "scriptMode": not SINGLE_MODE})
             return
@@ -640,6 +652,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         route = parsed.path
+        if route in ("/mcp", "/mcp/"):
+            _mcp_module().handle_http(self, "POST")
+            return
         try:
             body = self._read_json()
         except Exception as exc:
@@ -847,6 +862,20 @@ class Handler(BaseHTTPRequestHandler):
 
         self._error(404, "not found")
 
+    def do_DELETE(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path in ("/mcp", "/mcp/"):
+            _mcp_module().handle_http(self, "DELETE")
+            return
+        self._error(404, "not found")
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path in ("/mcp", "/mcp/"):
+            _mcp_module().handle_http(self, "OPTIONS")
+            return
+        self._error(404, "not found")
+
 
 def find_free_port(start: int) -> int:
     import socket
@@ -913,6 +942,9 @@ def main() -> int:
         print(f"目标文件：{PLOT_PATH}")
     else:
         print(f"脚本目录：{scripts_dir()}")
+    mcp_url = f"http://{args.host}:{port}/mcp"
+    print(f"MCP 端点（外部 Agent 接入）：{mcp_url}")
+    print("  也可单独运行 `python mcp_server.py`（stdio）或 `python mcp_server.py --http` 启动 MCP 服务。")
     print("按 Ctrl+C 停止。")
     if not args.no_open:
         try:

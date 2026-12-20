@@ -3093,3 +3093,15 @@ button.agent-tool:hover { background: var(--vs-bg-input-hover); }
 .agent-context-setting { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .agent-context-setting input[type="number"] { width: 110px; flex: 0 0 auto; }
 .agent-context-setting .agent-preset-row { flex: 1 1 auto; }
+.agent-mcp-list { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+.agent-mcp-empty { font-size: 11px; color: var(--vs-text-3); padding: 6px 8px; border: 1px dashed var(--vs-border); border-radius: var(--vs-radius); }
+.agent-mcp-row { display: flex; flex-direction: column; gap: 5px; padding: 8px; border: 1px solid var(--vs-border); border-radius: var(--vs-radius); background: var(--vs-bg-input); }
+.agent-mcp-row input[type="text"] { width: 100%; }
+.agent-mcp-row-head { display: flex; align-items: center; gap: 6px; }
+.agent-mcp-row-head .agent-check { margin-top: 0; flex: 0 0 auto; white-space: nowrap; }
+.agent-mcp-row-head input[type="text"] { flex: 1 1 auto; min-width: 0; }
+.agent-mcp-row-foot { display: flex; align-items: flex-start; gap: 6px; }
+.agent-mcp-status { flex: 1 1 auto; min-width: 0; font-size: 10.8px; line-height: 1.45; color: var(--vs-text-3); word-break: break-word; }
+.agent-mcp-status.ok { color: var(--vs-success); }
+.agent-mcp-status.err { color: var(--vs-error); }
+.agent-mcp-row-foot .btn { flex: 0 0 auto; }

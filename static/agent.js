@@ -454,9 +454,10 @@ function agentLoadConfig() {
       verify: raw.verify !== false,
       contextTokens: agentClampContextTokens(raw.contextTokens),
       rules: typeof raw.rules === 'string' ? raw.rules : '',
+      mcpServers: agentMcpNormalizeServers(raw.mcpServers),
     };
   } catch (e) {
-    return { protocol: 'openai', baseUrl: '', apiKey: '', model: '', stream: true, verify: true, contextTokens: AGENT_DEFAULT_CONTEXT_TOKENS, rules: '' };
+    return { protocol: 'openai', baseUrl: '', apiKey: '', model: '', stream: true, verify: true, contextTokens: AGENT_DEFAULT_CONTEXT_TOKENS, rules: '', mcpServers: [] };
   }
 }
 
@@ -471,6 +472,7 @@ function agentSaveConfig(cfg) {
       verify: cfg.verify !== false,
       contextTokens: agentClampContextTokens(cfg.contextTokens),
       rules: String(cfg.rules || ''),
+      mcpServers: agentMcpNormalizeServers(cfg.mcpServers),
     }));
   } catch (e) { /* ignore storage errors */ }
 }
@@ -482,15 +484,23 @@ function agentIsConfigured(cfg = agentLoadConfig()) {
 }
 
 function agentSystemPrompt(cfg = agentLoadConfig()) {
-  const base = AGENT_SYSTEM_PROMPT;
+  let base = AGENT_SYSTEM_PROMPT;
+  if (agentMcpState.tools.length) {
+    const servers = [...new Set(agentMcpState.tools.map(t => t.serverName))].join('、');
+    base += `\n\nMCP 扩展工具：当前已连接 MCP 服务器（${servers}），它们的工具名以 mcp__ 开头，调用方式与内置工具相同。读写当前脚本仍优先使用内置工具；MCP 工具用于文件、搜索或其他外部服务。调用前确认参数，失败时阅读错误并调整。`;
+  }
   const rules = String((cfg && cfg.rules) || '').trim();
   if (!rules) return base;
   return `${base}\n\n用户限制（必须严格遵守；优先级高于以上所有默认工作方式。若与用户当前要求冲突，以用户限制为准；无法在限制内完成时先说明冲突并询问用户，不得擅自绕过）：\n${rules}`;
 }
 
 let agentToolsTokensCache = null;
+let agentToolsTokensEpoch = -1;
 function agentToolsTokens() {
-  if (agentToolsTokensCache === null) agentToolsTokensCache = agentEstimateTokens(AGENT_TOOLS);
+  if (agentToolsTokensCache === null || agentToolsTokensEpoch !== agentMcpState.epoch) {
+    agentToolsTokensCache = agentEstimateTokens(agentAllTools());
+    agentToolsTokensEpoch = agentMcpState.epoch;
+  }
   return agentToolsTokensCache;
 }
 
@@ -535,6 +545,7 @@ function agentContextUsage() {
   const limit = agentClampContextTokens(cfg.contextTokens);
   const live = Array.isArray(agentState.liveMessages) ? agentState.liveMessages : agentState.apiMessages;
   const messages = (live || []).filter(m => m && m.role !== 'system');
+  if (!messages.length) return { used: 0, limit, messages: 0, ratio: 0 };
   const used = agentEstimateTokens(agentSystemPrompt(cfg)) + agentToolsTokens() + messages.reduce((n, m) => n + agentMessageTokens(m), 0);
   return { used, limit, messages: messages.length, ratio: limit > 0 ? used / limit : 0 };
 }
@@ -617,6 +628,20 @@ function agentSetStatus(text) {
   if (node) node.textContent = text;
 }
 
+function agentUpdateStatusText() {
+  if (agentState.busy) return;
+  const node = $('#agentStatus');
+  if (!node) return;
+  const cfg = agentLoadConfig();
+  if (!agentIsConfigured(cfg)) {
+    node.textContent = '未配置接口';
+    return;
+  }
+  const mcpCount = agentMcpState.tools.length;
+  const servers = [...agentMcpState.clients.values()].filter(c => c.status === 'ready').length;
+  node.textContent = servers ? `${cfg.model} · MCP ${servers} 个服务器 / ${mcpCount} 个工具` : cfg.model;
+}
+
 function agentUpdateBusyUI() {
   const send = $('#btnAgentSend');
   const stop = $('#btnAgentStop');
@@ -635,9 +660,7 @@ function agentUpdateBusyUI() {
   }
   const panel = $('#view-agent');
   if (panel) panel.classList.toggle('is-busy', agentState.busy);
-  const cfg = agentLoadConfig();
-  const status = $('#agentStatus');
-  if (status && !agentState.busy) status.textContent = agentIsConfigured(cfg) ? cfg.model : '未配置接口';
+  agentUpdateStatusText();
   agentAutoResizeInput();
   agentUpdateContextUI();
 }
@@ -802,6 +825,7 @@ function agentBuildWelcome(configured) {
     ['上下文看得见', '圆环 + 百分比显示占用，上限可调（2k–256k），超出后自动裁剪最早的消息'],
     ['对话不会丢失', '按脚本分别保存，切换标签或刷新页面后自动恢复；所有修改都可用 Ctrl+Z 撤回'],
     ['输入框自适应', '随内容自动增高，多协议与常用服务预设开箱即用'],
+    ['支持 MCP（双向）', '内置 Agent 可连接外部 MCP 服务器（Streamable HTTP / HTTP+SSE）；PlotEditor 自身也可作为 MCP 服务器（server.py 的 /mcp 或 mcp_server.py），让 Claude Desktop / Cursor 等外部 Agent 调用 22 个工具从零构建脚本'],
   ];
   const grid = el('div', { class: 'agent-features' });
   for (const [title, desc] of features) {
@@ -1285,8 +1309,7 @@ function agentRenderMessages() {
       box.append(node);
     }
   }
-  const status = $('#agentStatus');
-  if (status && !agentState.busy) status.textContent = configured ? cfg.model : '未配置接口';
+  agentUpdateStatusText();
   agentUpdateContextUI();
   agentState.followBottom = true;
   requestAnimationFrame(() => {
@@ -1315,7 +1338,7 @@ function agentOpenSettings() {
   const cfg = agentLoadConfig();
   const body = el('div', { class: 'agent-settings' });
   body.append(el('p', { class: 'muted small' },
-    '支持 OpenAI 兼容（Chat Completions / Responses API）与 Anthropic Messages API，均带流式输出与工具调用。配置只保存在本机浏览器的 localStorage，请求从浏览器直接发往你填写的接口地址。'));
+    '支持 OpenAI 兼容（Chat Completions / Responses API）与 Anthropic Messages API，均带流式输出与工具调用；也支持连接 MCP 服务器扩展工具。配置只保存在本机浏览器的 localStorage，请求从浏览器直接发往你填写的接口地址。'));
   const protocolSelect = el('select', { class: 'agent-select' });
   for (const p of AGENT_PROTOCOLS) {
     protocolSelect.append(el('option', { value: p, selected: cfg.protocol === p }, AGENT_PROTOCOL_LABELS[p]));
@@ -1364,6 +1387,97 @@ function agentOpenSettings() {
     el('div', { class: 'agent-context-setting' }, ctxInput, ctxRow),
     el('p', { class: 'muted small' }, '本地 Ollama 等无需鉴权的接口可以把 API Key 留空。用户限制会追加到系统提示词里，Agent 必须优先遵守；上下文超出上限时会自动裁剪最早的消息，用量显示在输入框下方。'),
   );
+  const mcpServers = (cfg.mcpServers || []).map(s => ({
+    id: s.id,
+    name: s.name || '',
+    url: s.url || '',
+    headers: { ...(s.headers || {}) },
+    enabled: s.enabled !== false,
+    headersText: s.headers && Object.keys(s.headers).length ? JSON.stringify(s.headers) : '',
+  }));
+  const mcpList = el('div', { class: 'agent-mcp-list' });
+  const rebuildMcpRows = () => {
+    mcpList.textContent = '';
+    if (!mcpServers.length) {
+      mcpList.append(el('div', { class: 'agent-mcp-empty' }, '还没有 MCP 服务器。点击下方按钮添加。'));
+    }
+    mcpServers.forEach((srv, idx) => {
+      const row = el('div', { class: 'agent-mcp-row' });
+      const enabledInput = el('input', { type: 'checkbox', checked: srv.enabled !== false });
+      enabledInput.addEventListener('change', () => { srv.enabled = enabledInput.checked; });
+      const nameInput = el('input', { type: 'text', placeholder: '服务器名称（如 filesystem）', value: srv.name || '', spellcheck: 'false' });
+      nameInput.addEventListener('input', () => { srv.name = nameInput.value; });
+      const urlInput = el('input', { type: 'text', placeholder: 'https://example.com/mcp', value: srv.url || '', spellcheck: 'false' });
+      urlInput.addEventListener('input', () => { srv.url = urlInput.value; });
+      const headersInput = el('input', { type: 'text', placeholder: '可选请求头 JSON，如 {"Authorization":"Bearer xxx"}', value: srv.headersText || '', spellcheck: 'false' });
+      headersInput.addEventListener('input', () => { srv.headersText = headersInput.value; });
+      const status = el('span', { class: 'agent-mcp-status' });
+      const setStatus = (text, kind = '') => {
+        status.textContent = text;
+        status.className = `agent-mcp-status${kind ? ` ${kind}` : ''}`;
+      };
+      const runtime = agentMcpState.clients.get(srv.id);
+      if (runtime) {
+        if (runtime.status === 'ready') setStatus(`已连接 · ${runtime.tools.length} 个工具`, 'ok');
+        else if (runtime.status === 'connecting') setStatus('连接中…');
+        else if (runtime.status === 'error') setStatus(`连接失败：${runtime.error}`, 'err');
+      }
+      const testBtn = el('button', { class: 'btn small', type: 'button' }, '测试');
+      testBtn.addEventListener('click', async () => {
+        let parsed;
+        try {
+          parsed = agentMcpParseDraftServer(srv, idx, headersInput.value);
+        } catch (err) {
+          const msg = err && err.message ? err.message : String(err);
+          setStatus(msg, 'err');
+          toast(msg, 'err');
+          return;
+        }
+        setStatus('连接中…');
+        testBtn.disabled = true;
+        try {
+          const res = await agentMcpTestServer(parsed);
+          const names = res.tools.slice(0, 6).map(t => t.name).join('、');
+          setStatus(`已连接 · ${res.tools.length} 个工具${names ? `：${names}${res.tools.length > 6 ? '…' : ''}` : ''}`, 'ok');
+        } catch (err) {
+          setStatus(`连接失败：${err && err.message ? err.message : err}`, 'err');
+        } finally {
+          testBtn.disabled = false;
+        }
+      });
+      const removeBtn = el('button', { class: 'btn ghost small', type: 'button', title: '移除这个 MCP 服务器' }, '移除');
+      removeBtn.addEventListener('click', () => {
+        mcpServers.splice(idx, 1);
+        rebuildMcpRows();
+      });
+      row.append(
+        el('div', { class: 'agent-mcp-row-head' },
+          el('label', { class: 'agent-check' }, enabledInput, ' 启用'),
+          nameInput,
+          removeBtn,
+        ),
+        urlInput,
+        headersInput,
+        el('div', { class: 'agent-mcp-row-foot' }, status, testBtn),
+      );
+      mcpList.append(row);
+    });
+  };
+  rebuildMcpRows();
+  const addMcpBtn = el('button', { class: 'btn small', type: 'button' }, '＋ 添加 MCP 服务器');
+  addMcpBtn.addEventListener('click', () => {
+    let n = mcpServers.length + 1;
+    const usedIds = new Set(mcpServers.map(s => s.id));
+    while (usedIds.has(`mcp_${n}`)) n++;
+    mcpServers.push({ id: `mcp_${n}`, name: `MCP ${n}`, url: '', headers: {}, enabled: true, headersText: '' });
+    rebuildMcpRows();
+  });
+  body.append(
+    el('label', { class: 'field-label' }, 'MCP 服务器（可选，Streamable HTTP / HTTP+SSE）'),
+    el('p', { class: 'muted small' }, '连接后服务器提供的工具会自动加入 Agent 工具列表（名称形如 mcp__服务器__工具）。浏览器直接连接需要服务器允许跨域（CORS）；工具调用与脚本修改一样会显示在对话里。'),
+    mcpList,
+    addMcpBtn,
+  );
   const saveBtn = el('button', { class: 'btn primary', type: 'button' }, '保存');
   saveBtn.addEventListener('click', () => {
     const protocol = agentNormalizeProtocol(protocolSelect.value);
@@ -1384,10 +1498,25 @@ function agentOpenSettings() {
       baseInput.focus();
       return;
     }
-    agentSaveConfig({ protocol, baseUrl, apiKey, model, stream: streamInput.checked, verify: verifyInput.checked, contextTokens, rules });
+    const parsedServers = [];
+    try {
+      for (let i = 0; i < mcpServers.length; i++) {
+        const draft = mcpServers[i];
+        if (!String(draft.url || '').trim()) {
+          if (draft.enabled !== false) throw new Error(`MCP 服务器「${draft.name || `MCP ${i + 1}`}」缺少地址`);
+          continue;
+        }
+        parsedServers.push(agentMcpParseDraftServer(draft, i, draft.headersText));
+      }
+    } catch (err) {
+      toast(err && err.message ? err.message : String(err), 'err');
+      return;
+    }
+    agentSaveConfig({ protocol, baseUrl, apiKey, model, stream: streamInput.checked, verify: verifyInput.checked, contextTokens, rules, mcpServers: parsedServers });
     agentSyncProtocolHistory(protocol);
     closeModal();
     renderAgentPanel();
+    agentMcpReload(true);
     toast('Agent 设置已保存', 'ok');
   });
   openModal({
@@ -2154,9 +2283,19 @@ function agentToolValidateScript() {
   };
 }
 
-async function agentExecuteTool(name, args) {
+async function agentExecuteTool(name, args, signal) {
   agentBlurActive();
   const a = args && typeof args === 'object' ? args : {};
+  const mcp = agentMcpState.toolByName.get(name);
+  if (mcp) {
+    const res = await agentMcpCallTool(mcp, a, signal);
+    const formatted = agentMcpFormatResult(res);
+    if (formatted.isError) throw new Error(formatted.output || `MCP 工具 ${mcp.toolName} 返回错误`);
+    return {
+      summary: `MCP · ${mcp.serverName} · ${mcp.toolName}`,
+      result: { ok: true, server: mcp.serverName, tool: mcp.toolName, output: formatted.output },
+    };
+  }
   switch (name) {
     case 'get_script': return agentToolGetScript(a);
     case 'validate_script': return agentToolValidateScript();
@@ -2321,6 +2460,21 @@ function agentSummarizeArgs(name, args) {
   if (['delete_item', 'delete_achievement', 'delete_music_track'].includes(name)) {
     return args.id !== undefined && args.id !== '' ? String(args.id) : '';
   }
+  if (agentMcpState.toolByName.has(name)) {
+    const parts = [];
+    for (const [k, v] of Object.entries(args)) {
+      if (parts.length >= 3) break;
+      let text;
+      if (typeof v === 'string') text = v;
+      else if (v === null || v === undefined || typeof v === 'number' || typeof v === 'boolean') text = String(v);
+      else {
+        try { text = JSON.stringify(v); } catch (e) { text = String(v); }
+      }
+      if (text.length > 60) text = `${text.slice(0, 60)}…`;
+      parts.push(`${k}=${text}`);
+    }
+    return parts.join(' · ');
+  }
   return '';
 }
 
@@ -2412,13 +2566,14 @@ function agentPushToolResults(protocol, history, results) {
 
 function agentBuildRequestBody(cfg, protocol, history, stream) {
   const systemPrompt = agentSystemPrompt(cfg);
+  const tools = agentAllTools();
   if (protocol === 'anthropic') {
     return {
       model: cfg.model,
       max_tokens: 8192,
       system: systemPrompt,
       messages: history,
-      tools: AGENT_TOOLS.map(t => ({ name: t.function.name, description: t.function.description, input_schema: t.function.parameters })),
+      tools: tools.map(t => ({ name: t.function.name, description: t.function.description, input_schema: t.function.parameters })),
       stream,
     };
   }
@@ -2427,14 +2582,14 @@ function agentBuildRequestBody(cfg, protocol, history, stream) {
       model: cfg.model,
       instructions: systemPrompt,
       input: history,
-      tools: AGENT_TOOLS.map(t => ({ type: 'function', name: t.function.name, description: t.function.description, parameters: t.function.parameters })),
+      tools: tools.map(t => ({ type: 'function', name: t.function.name, description: t.function.description, parameters: t.function.parameters })),
       stream,
     };
   }
   return {
     model: cfg.model,
     messages: [{ role: 'system', content: systemPrompt }, ...history],
-    tools: AGENT_TOOLS,
+    tools,
     tool_choice: 'auto',
     temperature: 0.7,
     stream,
@@ -2810,7 +2965,7 @@ async function agentRunTurn(userText) {
       for (const tc of toolCalls) {
         if (controller.signal.aborted) return;
         const name = tc.name;
-        const label = AGENT_TOOL_LABELS[name] || name || '工具';
+        const label = AGENT_TOOL_LABELS[name] || agentMcpLabelFor(name) || name || '工具';
         agentSetStatus(`执行工具：${label}…`);
         let args = {};
         let argError = '';
@@ -2831,7 +2986,7 @@ async function agentRunTurn(userText) {
         let result;
         try {
           if (argError) throw new Error(argError);
-          const out = await agentExecuteTool(name, args);
+          const out = await agentExecuteTool(name, args, controller.signal);
           if (out && out.summary) entry.text = out.summary;
           if (out && out.focusNode) entry.focusNode = out.focusNode;
           result = out && out.result !== undefined ? out.result : { ok: true, summary: out && out.summary ? out.summary : '' };
@@ -2919,6 +3074,7 @@ async function agentSend() {
         return;
       }
     }
+    await agentMcpEnsureReady();
     await agentRunTurn(text);
   } catch (err) {
     if (!(err && err.name === 'AbortError')) {
@@ -2988,6 +3144,7 @@ function agentInit() {
   window.addEventListener('resize', agentAutoResizeInput);
   agentSyncProtocolHistory(agentLoadConfig().protocol);
   agentLoadConversation(agentCurrentChatKey());
+  agentMcpReload();
   agentRenderMessages();
   agentUpdateBusyUI();
   agentAutoResizeInput();

@@ -78,7 +78,106 @@
 - **多协议与流式输出**：支持 OpenAI 兼容 Chat Completions、OpenAI Responses API 与 Anthropic Messages API，内置 DeepSeek / OpenAI / Kimi / 通义千问 / Claude / 本地 Ollama 预设；回复支持 Markdown 渲染与逐行淡入。
 - **思考过程展示**：实时显示思考内容、工具调用卡片与自动校验；思考中自动展开，结束后自动折叠，用户手动展开过的会保持展开，展开后标题吸顶贴齐消息区顶部，折叠后顶部仍停在折叠按键处。
 - **上下文与对话管理**：输入框上方以圆环 + 百分比显示上下文占用，上限可在设置中调整（2k–256k），超出预算时自动裁剪最早消息；对话按脚本分别保存在浏览器 `localStorage`，切换脚本或刷新页面后自动恢复；输入框随内容自动增高。
-- **使用方式**：打开任意脚本（或直接让 Agent 自动新建「AI 剧本 N」）→ 点「AI 助手」→「设置」填写协议、Base URL、API Key 与模型 → 在输入框描述需求，例如「写一个从雨夜车站开始的短篇故事，两个选项、两个结局」。
+- **支持 MCP 扩展（双向）**：内置 Agent 可连接多个外部 MCP 服务器（Streamable HTTP，并自动回退兼容旧版 HTTP+SSE），支持自定义请求头；连接后自动发现 `tools/list` 并把远端工具并入 Agent 工具列表（名称形如 `mcp__服务器__工具`），调用 `tools/call` 的结果与错误会显示在工具卡片中。反过来，PlotEditor 自身也可作为 MCP 服务器（`mcp_server.py` 或 `server.py` 的 `/mcp` 端点），让 Claude Desktop / Cursor / VS Code Copilot 等外部 Agent 调用 22 个编辑工具从零构建脚本，详见下文。
+- **使用方式**：打开任意脚本（或直接让 Agent 自动新建「AI 剧本 N」）→ 点「AI 助手」→「设置」填写协议、Base URL、API Key 与模型（需要时在下方添加 MCP 服务器）→ 在输入框描述需求，例如「写一个从雨夜车站开始的短篇故事，两个选项、两个结局」。
+
+### 接入 MCP 服务器
+
+Agent 支持通过 MCP（Model Context Protocol）连接外部工具服务器，由浏览器直接与远程 MCP 服务器通信：
+
+1. 点「AI 助手」面板顶部「设置」→ 滚到「MCP 服务器」→ 点「＋ 添加 MCP 服务器」。
+2. 填写服务器信息：
+   - **名称**：例如 `filesystem`，会成为工具名前缀 `mcp__filesystem__…`。
+   - **地址**：MCP 服务器的 HTTP 端点，例如 `https://example.com/mcp` 或本机 `http://127.0.0.1:8000/mcp`。
+   - **请求头**（可选）：JSON 对象，例如 `{"Authorization":"Bearer <token>"}`，会附加到每个 MCP 请求上。
+3. 点「测试」确认连接成功并看到服务器提供的工具列表，再点「保存」。保存后 Agent 会自动连接并拉取工具，状态栏显示 `模型 · MCP N 个服务器 / M 个工具`。
+
+支持两种传输方式，自动选择：
+
+- **Streamable HTTP**（推荐）：向填写的地址 `POST` JSON-RPC，响应可以是 `application/json` 或 `text/event-stream`；自动携带 `Mcp-Session-Id` 与 `MCP-Protocol-Version` 请求头，关闭连接时发送 `DELETE`。
+- **旧版 HTTP+SSE**：Streamable HTTP 连接失败时自动回退——先 `GET` 地址获取 `endpoint` 事件，再 `POST` 到该 endpoint，响应通过 SSE 的 `message` 事件返回。
+
+连接流程为 `initialize` → `notifications/initialized` → `tools/list`（自动处理分页，最多 200 个工具）；模型调用时执行 `tools/call`，返回的文本、图片、音频、资源与 `structuredContent` 会显示在工具卡片里，`isError` 视为失败反馈给模型。发现到的工具名格式为 `mcp__<服务器名>__<工具名>`（非字母数字字符替换为 `_`，重名自动加 `_2` 后缀），并自动计入系统提示词与上下文 token 估算。
+
+注意事项：
+
+- 编辑器（包括 GitHub Pages 在线版）从**浏览器直接连接** MCP 服务器，服务器必须允许跨域（CORS）：允许 `POST` / `GET` / `DELETE` / `OPTIONS`，允许 `Content-Type`、`Authorization`、`Mcp-Session-Id`、`MCP-Protocol-Version` 请求头，并暴露 `Mcp-Session-Id` 响应头。
+- MCP 常见的 `stdio`（本地子进程）方式浏览器无法直接启动，需要先用代理转成 HTTP，例如用 [supergateway](https://github.com/supercorp-ai/supergateway)：
+  ```powershell
+  npx -y supergateway --stdio "npx -y @modelcontextprotocol/server-filesystem C:\path\to\dir" --port 8000
+  ```
+  然后把代理输出的地址（通常是 `http://127.0.0.1:8000/mcp`）填进「地址」。
+- 某个 MCP 服务器连接失败不会阻塞普通对话：失败原因会显示在设置行内，下一次发送消息时会自动重试，且错误提示不会重复刷屏。
+
+### 让外部 Agent 通过 MCP 连接编辑器（PlotEditor 作为 MCP 服务器）
+
+除了内置 Agent 连接外部 MCP 服务器，PlotEditor 本身也提供一个 **MCP 服务器**：Claude Desktop、Cursor、VS Code Copilot、Codex 等任何支持 MCP 的外部客户端都可以直接调用编辑器的 22 个工具，从零创建脚本、写节点、建道具 / 成就 / 曲目并校验，全程不需要打开内置 Agent（也不需要配置模型 API Key）。
+
+**方式一：stdio（推荐给桌面客户端，由客户端自动拉起子进程）**
+
+```json
+{
+  "mcpServers": {
+    "plot-editor": {
+      "command": "python",
+      "args": ["C:/path/to/PlotEditor/mcp_server.py"]
+    }
+  }
+}
+```
+
+上面的 `args` 只是示例，**路径必须换成你电脑上 `mcp_server.py` 的真实绝对路径**（客户端启动子进程时工作目录不一定是仓库，写相对路径经常找不到文件）：
+
+- Windows 推荐用正斜杠写路径（如 `C:/path/to/PlotEditor/mcp_server.py`），可以避免 JSON 里反斜杠转义写错；macOS / Linux 写 `/path/to/PlotEditor/mcp_server.py`。
+- `command` 也不一定是 `python`：Windows 上如果 `python` 不在 PATH 或指向 Microsoft Store 别名，可改成 `"command": "py", "args": ["-3", "C:/path/to/PlotEditor/mcp_server.py"]`，或直接填 `python.exe` 的绝对路径；macOS / Linux 通常写 `python3`。
+- 不同客户端的配置字段不一样：Claude Desktop、Cursor 用 `mcpServers`；VS Code Copilot 的 `.vscode/mcp.json` 用 `servers` 且需要 `"type": "stdio"`：
+
+  ```json
+  {
+    "servers": {
+      "plot-editor": {
+        "type": "stdio",
+        "command": "python",
+        "args": ["C:/path/to/PlotEditor/mcp_server.py"]
+      }
+    }
+  }
+  ```
+
+- 默认读写仓库的 `data/` 多脚本目录（与 `python server.py` 同一份数据）；数据在别处时在 `args` 里加 `--data-dir C:/path/to/data`，或加 `--plot C:/path/to/plot.json` 进入单文件模式。
+- 脚本只依赖 Python 标准库（拼音 / 分词可选依赖 `pypinyin`、`jieba`），不需要 `pip install` 本项目。
+- 如果不想在客户端里写本机路径，可以用下面的方式二（HTTP）：客户端只需要填 URL，但需要先启动本地服务。
+
+**方式二：Streamable HTTP（编辑器后端已经启动时可直接连接）**
+
+- 运行 `python server.py` 后，后端会同时暴露 `http://127.0.0.1:<端口>/mcp`（默认 `http://127.0.0.1:8765/mcp`，端口顺延以启动输出为准），客户端填这个地址即可；该端点支持 CORS、`OPTIONS` 与 `DELETE`。
+- 也可以单独启动只提供 MCP 的服务（不启动编辑器页面）：`python mcp_server.py --http`（默认 `127.0.0.1:8766`，可用 `--host` / `--port` 调整）。
+
+```json
+{
+  "mcpServers": {
+    "plot-editor": {
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+VS Code 的 `.vscode/mcp.json` 则写成 `"servers": { "plot-editor": { "type": "http", "url": "http://127.0.0.1:8765/mcp" } }`；端口如果顺延，以 `server.py` 启动时打印的地址为准。
+
+**可用工具（22 个）**
+
+- 脚本：`list_scripts`、`create_script`（`example=false` 建空脚本 / `true` 复制示例）、`open_script`、`rename_script`、`delete_script`。
+- 节点：`get_script`、`create_node`、`update_node`、`delete_node`、`rename_node`、`set_start_node`、`update_variable`、`validate_script`。
+- 道具 / 成就 / 曲目：`create_item`、`update_item`、`delete_item`、`create_achievement`、`update_achievement`、`delete_achievement`、`create_music_track`、`update_music_track`、`delete_music_track`。
+
+服务器会在 `initialize` 响应的 `instructions` 里附上完整写作规范（节点字段、指令、条件与效果语法、推荐流程），也随工具描述一起提供；外部 Agent 只要先调用 `list_scripts` / `create_script` / `get_script`，再创建节点与资源、最后调用 `validate_script` 自检，就能从零完成一份可玩脚本。正文会像编辑器里一样自动切句、分词并生成拼音，每次写操作都会备份并立即落盘。
+
+注意事项：
+
+- 只有本地 Python 后端能提供 MCP 服务；GitHub Pages 在线静态版没有后端，无法作为 MCP 服务器（但内置 Agent 仍可在浏览器里连接其他 MCP 服务器）。
+- 外部 Agent 修改的是磁盘文件，编辑器页面不会自动刷新：不要同时在页面里编辑并保存同一个脚本，编辑完成后刷新页面或重新打开脚本即可看到最新内容。
+- 默认只监听 `127.0.0.1` 且没有鉴权；如果把 `--host` 改成 `0.0.0.0`，同一网络里的任何人都能读写甚至删除脚本，请只在可信环境使用。
 
 ## 功能演示
 
@@ -144,7 +243,7 @@ python server.py
 - **预览**：模拟游戏内逐字播放（速度、对齐、前景 / 背景色、`parameter` 替换值、指令标签）。
 - **游玩**：点顶栏「▶ 游玩」直接运行当前脚本，无需离开编辑器或另配运行时。游玩从 `start_node` 开始，按节点 `effects`、`random_texts` 条件、正文 / 指令、`choices` 条件与 `to_id` 真实推进；右侧状态栏实时列出变量、道具（消耗品可使用、文档可查看）、成就、当前音乐与访问路径，并提示不支持的指令。支持点击选项或按数字键 `1–9` 选择，空格 / 回车继续自动跳转，`Esc` 退出（中途退出会确认）。走到结局（无出口 / 无可用选项）或目标节点缺失 / 自动跳转成环时给出结局卡片。顶栏或结局卡片上的「导出游玩数据」会下载一份 JSON 记录（格式 `plot-editor-playdata`，含脚本信息、起止时间、总耗时、每一步的节点、正文、随机正文、指令、实际生效的 effects、选项与选择结果、当时的变量 / 道具 / 成就 / 音乐快照、事件、提示、道具使用记录与结局信息）。游玩只读取当前脚本，不会修改脚本内容或未保存状态。
 - **导入 / 导出脚本**：不再单独导入导出 `plot.json`，而是以脚本文件夹为单位导入导出整个脚本（文件夹内包含 `plot.json`、`items.json`、`music.json`、`achievements.json`，均为 UTF-8 BOM + CRLF + 2 空格缩进）。导入时选择包含这些文件的文件夹（`plot.json` 必需，其余缺失按空白处理），多脚本模式下会创建为一个新脚本并打开，单文件模式下载入当前编辑器（需点「保存」写回）；导出时通过目录选择器把四个 JSON 直接写入目标文件夹（Chrome / Edge 等 Chromium 浏览器），不支持目录选择器的浏览器自动改为下载 ZIP。道具 / 音乐 / 成就页仍保留各自的单文件导入导出。
-- **AI 助手（Agent）**：右侧「AI 助手」标签页（默认与检查器同区）可以用自然语言对话驱动编辑。点面板内「设置」选择协议（OpenAI 兼容 Chat Completions / OpenAI Responses API / Anthropic Messages API）并填写 Base URL、API Key 与模型（内置 DeepSeek / OpenAI / OpenAI Responses / Kimi / 通义千问 / Claude / 本地 Ollama 预设，配置仅保存在本机浏览器 `localStorage`，请求由浏览器直接发往你填写的地址，需要接口允许跨域 CORS）。设置里可填写「用户限制 / 自定义规则」，它会追加到系统提示词并声明为最高优先级，Agent 在管理整个编辑器时必须遵守。回复支持流式输出并逐行淡入，Markdown 渲染标题、列表、代码块、引用、表格、粗体、行内代码与链接；思考过程实时展示（带旋转指示、等待占位与计时，思考中自动展开、结束后自动折叠，用户手动展开过的会保持展开，展开后标题吸顶并贴齐消息区顶部方便随时折叠，折叠时顶部仍停在折叠按键处（下方内容不足时才保持原位），内容不会被裁切），消息区自动跟随最新输出，手动向上滚动后不再被拉回底部并出现「↓ 最新」按钮；工具卡片可展开查看参数、结果与校验。Agent 通过 17 个工具全权管理当前脚本：读取 / 校验脚本、创建 / 更新 / 删除 / 重命名节点、设置起点、更新变量说明与初始值、创建 / 更新 / 删除道具 / 成就 / 曲目（读取脚本时同时返回节点 id 列表、变量清单、变量说明与当前校验问题，脚本过大时可按 `node_ids` 分批读取），正文会自动按当前分段规则切句并生成分词与拼音，每一步都会立即反映在剧情树、检查器与问题页；工具描述与系统提示词按编辑器真实语义编写（指令参数、条件 / 效果语法、节点与资源字段），每次修改后自动运行校验并把错误反馈给 Agent 继续修复。对话记录按脚本分别保存在浏览器 `localStorage`，切换脚本标签或刷新页面后自动恢复对应脚本的对话与上下文。输入框会随内容自动增高（最多约三分之一屏高，超出后内部滚动）。上下文用量以圆环 + 百分比显示在输入框上方，并列出估算 tokens / 上限与消息条数，上限可在设置中调整（2k–256k），估算包含系统提示词、用户限制、工具定义与历史消息，超出预算时自动裁剪最早的消息。没有打开脚本时会自动新建「AI 剧本 N」；每次工具修改都记入撤销历史（`Ctrl+Z` 可逐步撤回），请求进行中可点「停止」中断，「清空」可重置当前脚本的对话与上下文。
+- **AI 助手（Agent）**：右侧「AI 助手」标签页（默认与检查器同区）可以用自然语言对话驱动编辑。点面板内「设置」选择协议（OpenAI 兼容 Chat Completions / OpenAI Responses API / Anthropic Messages API）并填写 Base URL、API Key 与模型（内置 DeepSeek / OpenAI / OpenAI Responses / Kimi / 通义千问 / Claude / 本地 Ollama 预设，配置仅保存在本机浏览器 `localStorage`，请求由浏览器直接发往你填写的地址，需要接口允许跨域 CORS）。设置里可填写「用户限制 / 自定义规则」，它会追加到系统提示词并声明为最高优先级，Agent 在管理整个编辑器时必须遵守。回复支持流式输出并逐行淡入，Markdown 渲染标题、列表、代码块、引用、表格、粗体、行内代码与链接；思考过程实时展示（带旋转指示、等待占位与计时，思考中自动展开、结束后自动折叠，用户手动展开过的会保持展开，展开后标题吸顶并贴齐消息区顶部方便随时折叠，折叠时顶部仍停在折叠按键处（下方内容不足时才保持原位），内容不会被裁切），消息区自动跟随最新输出，手动向上滚动后不再被拉回底部并出现「↓ 最新」按钮；工具卡片可展开查看参数、结果与校验。Agent 通过 17 个工具全权管理当前脚本：读取 / 校验脚本、创建 / 更新 / 删除 / 重命名节点、设置起点、更新变量说明与初始值、创建 / 更新 / 删除道具 / 成就 / 曲目（读取脚本时同时返回节点 id 列表、变量清单、变量说明与当前校验问题，脚本过大时可按 `node_ids` 分批读取），正文会自动按当前分段规则切句并生成分词与拼音，每一步都会立即反映在剧情树、检查器与问题页；工具描述与系统提示词按编辑器真实语义编写（指令参数、条件 / 效果语法、节点与资源字段），每次修改后自动运行校验并把错误反馈给 Agent 继续修复。对话记录按脚本分别保存在浏览器 `localStorage`，切换脚本标签或刷新页面后自动恢复对应脚本的对话与上下文。设置里还可以添加 MCP 服务器（Streamable HTTP / 旧版 HTTP+SSE，支持自定义请求头）：连接成功后自动拉取 `tools/list`，把远端工具以 `mcp__服务器__工具` 的名字并入 Agent 工具列表（系统提示词、工具定义 token 估算与上下文预算会同步计入）；模型调用时通过 `tools/call` 执行，结果（文本 / 图片 / 资源 / structuredContent）与错误会展示在工具卡片里。MCP 服务器由浏览器直接连接，需要服务器允许跨域（CORS）访问。输入框会随内容自动增高（最多约三分之一屏高，超出后内部滚动）。上下文用量以圆环 + 百分比显示在输入框上方，并列出估算 tokens / 上限与消息条数，上限可在设置中调整（2k–256k），估算包含系统提示词、用户限制、工具定义与历史消息，超出预算时自动裁剪最早的消息。没有打开脚本时会自动新建「AI 剧本 N」；每次工具修改都记入撤销历史（`Ctrl+Z` 可逐步撤回），请求进行中可点「停止」中断，「清空」可重置当前脚本的对话与上下文。
 - **帮助**：顶栏左上角工具栏的帮助按钮，或按 `F1` 打开。
 - **界面风格**：采用 Visual Studio 2026 风格控件与设计令牌（深色为默认）。顶栏左上角参考 VS2026 快捷工具栏，以纯 CSS 经典图标按钮分组展示常用操作：撤回 / 回退 · 保存 · 预览 / 游玩 · 导入 / 导出 · 重新加载 / 主题 / 帮助；检查器默认加宽，目录与内容区比例、面板留白与输入间距更紧凑，减少嵌套卡片。浅色主题可通过工具栏主题按钮切换，选择会保存在浏览器本地。全编辑器统一使用 Cascadia Code 字体（随编辑器打包 woff2 子集，中文回退到系统字体），许可证与版权声明位于 `static/fonts/LICENSE-CascadiaCode.txt`；界面图标均为手写内联 SVG 几何图形或 Unicode 字符，不使用 Visual Studio / Codicons 等专有图标资源。鼠标悬浮说明使用统一的自定义气泡（深色模式为深色圆角样式）。
 - **撤回 / 回退**：编辑正文、选项、效果、变量、道具、曲库、变量说明与初始值、未应用的整段草稿，以及删除节点、连线、导入与布局调整均记录历史（约 80 步），可用顶栏图标按钮或 `Ctrl+Z` / `Ctrl+Y` 撤回 / 回退；输入框内撤回后会保留焦点与光标位置，未提交的局部输入（如条件构建器、节点 id 输入中）保留原生文字撤回；保存后未再修改时不会标记为未保存。
@@ -192,9 +291,10 @@ python server.py
 
 ## 文件说明
 
-- `server.py`：API 与静态服务、plot.json 读写 / 备份、条件 / 指令辅助。
+- `server.py`：API 与静态服务、plot.json 读写 / 备份、条件 / 指令辅助，并挂载 `/mcp` 端点。
+- `mcp_server.py`：PlotEditor 的 MCP 服务器（stdio / Streamable HTTP 两种传输），向外部 Agent 暴露 22 个脚本 / 节点 / 道具 / 成就 / 曲目工具与完整写作规范，可独立运行也可由 `server.py` 挂载。
 - `static/py/tokenizer.py`：分词与拼音实现，本地服务与 Pages 静态模式共用。
-- `static/index.html`、`style.css`、`app.js`、`play.js`、`agent.js`：单页前端、游玩运行时（`play.js`）与 AI 助手（`agent.js`，多协议流式工具调用 + Markdown 逐行淡入 + 上下文管理）。
+- `static/index.html`、`style.css`、`app.js`、`play.js`、`agent.js`、`agent_mcp.js`：单页前端、游玩运行时（`play.js`）、AI 助手（`agent.js`，多协议流式工具调用 + Markdown 逐行淡入 + 上下文管理）与 MCP 客户端（`agent_mcp.js`，Streamable HTTP / HTTP+SSE 工具发现与调用）。
 - `static/vendor/`：Pages 静态模式使用的 `jieba` / `pypinyin` wheel（固定版本）。
 - `static/example/`：示例数据（`plot.json`、`items.json`、`music.json`、`achievements.json`）；新建脚本勾选「载入示例脚本」时使用（静态模式从站点读取，本地模式由 `server.py` 复制到新脚本目录）。
 - `docs/demos/`：上方的功能演示 GIF。
