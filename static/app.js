@@ -22,6 +22,8 @@ const STATIC_ITEMS_KEY = 'plotEditorStaticItems';
 const STATIC_MUSIC_KEY = 'plotEditorStaticMusic';
 const STATIC_ACH_KEY = 'plotEditorStaticAchievements';
 const STATIC_WORKSPACE_KEY = 'plotEditorStaticWorkspace';
+const SCRIPTS_KEY = 'plotEditorScripts';
+const OPEN_SCRIPTS_KEY = 'plotEditorOpenScripts';
 const PYODIDE_VERSION = '0.27.7';
 const PYODIDE_CDN = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
 const PYODIDE_WHEELS = [
@@ -33,22 +35,6 @@ const KNOWN_DIRECTIVES = new Set([
   'fcl', 'bcl', 'stc', 'sts', 'stl', 'cls', 'sgm', 'fbk', 'doc', 'get', 'msc', 'ach', 'clk',
 ]);
 const ITEM_TYPES = ['物品', '文档', '卡牌盒', '消耗品'];
-
-const BUILTIN_VARS = {
-  is_game_1_win: { type: 'bool', desc: '小游戏 1 通关结果（C++ 写入）' },
-  is_game_2_0_win: { type: 'bool', desc: '卡牌对战 TR-1 胜负（C++ 写入）' },
-  is_game_2_1_win: { type: 'bool', desc: '卡牌对战 BS-1 胜负（C++ 写入）' },
-  is_game_2_3_win: { type: 'bool', desc: '卡牌对战 newBS-2 胜负（C++ 写入）' },
-  is_game_2_5_win: { type: 'bool', desc: '卡牌对战 BS-3 胜负（C++ 写入）' },
-  is_game_3_win: { type: 'bool', desc: '小游戏 3 通关结果（C++ 写入）' },
-  is_game_5_win: { type: 'bool', desc: '小游戏 5 通关结果（C++ 写入）' },
-  no_game_4_dorm_boy: { type: 'string', desc: '小游戏 4 男生寝室报错房号（C++ 写入）' },
-  no_game_4_dorm_girl: { type: 'string', desc: '小游戏 4 女生寝室报错房号（C++ 写入）' },
-  state_game_4_dorm_boy: { type: 'int', desc: '小游戏 4 男生寝室结果状态（C++ 写入）' },
-  state_game_4_dorm_girl: { type: 'int', desc: '小游戏 4 女生寝室结果状态（C++ 写入）' },
-  times_game_4_dorm_boy_lose: { type: 'int', desc: '小游戏 4 男生寝室报错次数（C++ 自增，封顶 2）' },
-  times_game_4_dorm_girl_lose: { type: 'int', desc: '小游戏 4 女生寝室报错次数（C++ 自增，封顶 2）' },
-};
 
 const state = {
   data: { nodes: {}, start_node: '' },
@@ -66,6 +52,12 @@ const state = {
   savedAt: '',
   loaded: false,
   staticMode: false,
+  scriptMode: false,
+  scriptName: '',
+  currentScriptId: null,
+  scripts: [],
+  openScripts: [],
+  tabSnapshots: new Map(),
   dirty: false,
   layout: {},
   varMeta: {},
@@ -637,6 +629,7 @@ function updateChrome() {
   $('#btnMusicSave')?.classList.toggle('primary', state.musicDirty);
   $('#btnAchSave')?.classList.toggle('primary', state.achDirty);
   updateHistoryButtons();
+  updateScriptTabDirtyUI();
 }
 
 function updateSelInfo() {
@@ -832,18 +825,20 @@ async function saveMusic() {
   const endActivity = beginActivity('保存曲库…');
   try {
     validateMusicData(state.musicData);
+    let result = null;
     if (state.staticMode) {
-      localStorage.setItem(STATIC_MUSIC_KEY, JSON.stringify({ data: state.musicData, savedAt: new Date().toISOString() }));
+      if (state.currentScriptId) updateStaticScript(state.currentScriptId, { music: state.musicData });
+      else localStorage.setItem(STATIC_MUSIC_KEY, JSON.stringify({ data: state.musicData, savedAt: new Date().toISOString() }));
       setStatus('曲库已保存到浏览器本地');
     } else {
-      const result = await fetchJSON('/api/music', { method: 'POST', body: { data: state.musicData } });
+      result = await fetchJSON('/api/music', { method: 'POST', body: { data: state.musicData } });
       setStatus(`已保存到 ${result.path}`);
     }
     state.musicDirty = false;
     state.savedMusicJson = JSON.stringify(state.musicData);
     updateChrome();
     $('#btnMusicSave')?.classList.remove('primary');
-    toast(state.staticMode ? '曲库已保存到浏览器本地；导出可下载 music.json' : '已保存 data/music.json', 'ok');
+    toast(state.staticMode ? '曲库已保存到浏览器本地；导出可下载 music.json' : `已保存 ${result?.path || 'music.json'}`, 'ok');
     return true;
   } catch (err) {
     setStatus('曲库保存失败');
@@ -1059,18 +1054,20 @@ async function saveAchievements() {
   const endActivity = beginActivity('保存成就表…');
   try {
     validateAchievementsData(state.achData);
+    let result = null;
     if (state.staticMode) {
-      localStorage.setItem(STATIC_ACH_KEY, JSON.stringify({ data: state.achData, savedAt: new Date().toISOString() }));
+      if (state.currentScriptId) updateStaticScript(state.currentScriptId, { achievements: state.achData });
+      else localStorage.setItem(STATIC_ACH_KEY, JSON.stringify({ data: state.achData, savedAt: new Date().toISOString() }));
       setStatus('成就表已保存到浏览器本地');
     } else {
-      const result = await fetchJSON('/api/achievements', { method: 'POST', body: { data: state.achData } });
+      result = await fetchJSON('/api/achievements', { method: 'POST', body: { data: state.achData } });
       setStatus(`已保存到 ${result.path}`);
     }
     state.achDirty = false;
     state.savedAchJson = JSON.stringify(state.achData);
     updateChrome();
     $('#btnAchSave')?.classList.remove('primary');
-    toast(state.staticMode ? '成就表已保存到浏览器本地；导出可下载 achievements.json' : '已保存 data/achievements.json', 'ok');
+    toast(state.staticMode ? '成就表已保存到浏览器本地；导出可下载 achievements.json' : `已保存 ${result?.path || 'achievements.json'}`, 'ok');
     return true;
   } catch (err) {
     setStatus('成就表保存失败');
@@ -1900,18 +1897,20 @@ async function saveItems() {
   const endActivity = beginActivity('保存道具表…');
   try {
     validateItemsData(state.itemsData);
+    let result = null;
     if (state.staticMode) {
-      localStorage.setItem(STATIC_ITEMS_KEY, JSON.stringify({ data: state.itemsData, savedAt: new Date().toISOString() }));
+      if (state.currentScriptId) updateStaticScript(state.currentScriptId, { items: state.itemsData });
+      else localStorage.setItem(STATIC_ITEMS_KEY, JSON.stringify({ data: state.itemsData, savedAt: new Date().toISOString() }));
       setStatus('道具表已保存到浏览器本地');
     } else {
-      const result = await fetchJSON('/api/items', { method: 'POST', body: { data: state.itemsData } });
+      result = await fetchJSON('/api/items', { method: 'POST', body: { data: state.itemsData } });
       setStatus(`已保存到 ${result.path}`);
     }
     state.itemsDirty = false;
     state.savedItemsJson = JSON.stringify(state.itemsData);
     updateChrome();
     $('#btnItemSave')?.classList.remove('primary');
-    toast(state.staticMode ? '道具表已保存到浏览器本地；导出可下载 items.json' : '已保存 data/items.json', 'ok');
+    toast(state.staticMode ? '道具表已保存到浏览器本地；导出可下载 items.json' : `已保存 ${result?.path || 'items.json'}`, 'ok');
     return true;
   } catch (err) {
     setStatus('道具表保存失败');
@@ -2071,125 +2070,151 @@ function loadScriptOnce(src) {
   });
 }
 
-async function detectStaticMode() {
+async function detectMode() {
   try {
     const res = await fetch('/api/health', { cache: 'no-store' });
     if (res.ok) {
       const data = await res.json().catch(() => null);
-      if (data && data.ok) return false;
+      if (data && data.ok) {
+        state.staticMode = false;
+        state.scriptMode = data.scriptMode !== false;
+        return;
+      }
     }
   } catch (e) { /* 无后端时按静态模式处理 */ }
-  return true;
+  state.staticMode = true;
+  state.scriptMode = true;
 }
 
-function readStaticWorkspace() {
+function blankPlotData() { return { start_node: '', nodes: {} }; }
+function blankItemsData() { return { items: [] }; }
+function blankMusicData() { return { tracks: [], default_track: 0 }; }
+function blankAchData() { return { achievements: [] }; }
+
+function makeScriptId() {
+  return 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+function normalizePlotData(data) {
+  const out = data && typeof data === 'object' && !Array.isArray(data) ? { ...data } : blankPlotData();
+  if (!out.nodes || typeof out.nodes !== 'object' || Array.isArray(out.nodes)) out.nodes = {};
+  if (!out.start_node || typeof out.start_node !== 'string') out.start_node = Object.keys(out.nodes)[0] || '';
+  return out;
+}
+
+function readScriptStore() {
   try {
-    const raw = localStorage.getItem(STATIC_WORKSPACE_KEY);
+    const raw = localStorage.getItem(SCRIPTS_KEY);
     if (raw) {
       const obj = JSON.parse(raw);
-      if (obj && typeof obj === 'object') {
-        return {
-          layout: obj.layout && typeof obj.layout === 'object' ? obj.layout : {},
-          varMeta: obj.varMeta && typeof obj.varMeta === 'object' ? obj.varMeta : {},
-        };
+      if (obj && typeof obj === 'object' && obj.scripts && typeof obj.scripts === 'object' && !Array.isArray(obj.scripts)) {
+        const activeId = typeof obj.activeId === 'string' && obj.scripts[obj.activeId] ? obj.activeId : null;
+        return { version: 1, activeId, scripts: obj.scripts };
       }
     }
   } catch (e) { /* ignore */ }
-  return { layout: {}, varMeta: {} };
+  return { version: 1, activeId: null, scripts: {} };
+}
+
+function writeScriptStore(store) {
+  localStorage.setItem(SCRIPTS_KEY, JSON.stringify(store));
+}
+
+function staticScriptList(store = readScriptStore()) {
+  return Object.values(store.scripts).map(rec => ({
+    id: rec.id,
+    name: rec.name || '未命名脚本',
+    createdAt: rec.createdAt || '',
+    updatedAt: rec.updatedAt || '',
+    nodeCount: Object.keys(rec.plot && rec.plot.nodes ? rec.plot.nodes : {}).length,
+  }));
+}
+
+function migrateLegacyStaticStore() {
+  const store = readScriptStore();
+  if (Object.keys(store.scripts).length) return store;
+  let plotSaved = null;
+  try { plotSaved = JSON.parse(localStorage.getItem(STATIC_PLOT_KEY) || 'null'); } catch (e) { /* ignore */ }
+  if (!plotSaved || !plotSaved.data) return store;
+  let items = null, music = null, ach = null, ws = null;
+  try { items = JSON.parse(localStorage.getItem(STATIC_ITEMS_KEY) || 'null'); } catch (e) { /* ignore */ }
+  try { music = JSON.parse(localStorage.getItem(STATIC_MUSIC_KEY) || 'null'); } catch (e) { /* ignore */ }
+  try { ach = JSON.parse(localStorage.getItem(STATIC_ACH_KEY) || 'null'); } catch (e) { /* ignore */ }
+  try { ws = JSON.parse(localStorage.getItem(STATIC_WORKSPACE_KEY) || 'null'); } catch (e) { /* ignore */ }
+  const id = makeScriptId();
+  const now = new Date().toISOString();
+  store.scripts[id] = {
+    id,
+    name: '默认脚本',
+    createdAt: now,
+    updatedAt: now,
+    plot: plotSaved.data,
+    items: items && items.data ? items.data : blankItemsData(),
+    music: music && music.data ? music.data : blankMusicData(),
+    achievements: ach && ach.data ? ach.data : blankAchData(),
+    workspace: ws && typeof ws === 'object'
+      ? { layout: ws.layout && typeof ws.layout === 'object' ? ws.layout : {}, varMeta: ws.varMeta && typeof ws.varMeta === 'object' ? ws.varMeta : {} }
+      : { layout: {}, varMeta: {} },
+  };
+  store.activeId = id;
+  writeScriptStore(store);
+  return store;
+}
+
+function activeStaticScript() {
+  const store = readScriptStore();
+  return store.activeId ? store.scripts[store.activeId] || null : null;
+}
+
+function updateStaticScript(id, patch) {
+  if (!id) return;
+  const store = readScriptStore();
+  const rec = store.scripts[id];
+  if (!rec) return;
+  Object.assign(rec, patch, { updatedAt: new Date().toISOString() });
+  writeScriptStore(store);
 }
 
 function writeStaticWorkspace() {
-  try {
-    localStorage.setItem(STATIC_WORKSPACE_KEY, JSON.stringify({ layout: state.layout, varMeta: state.varMeta }));
-  } catch (e) { /* ignore */ }
-}
-
-function readStaticPlot() {
-  try {
-    const raw = localStorage.getItem(STATIC_PLOT_KEY);
-    if (raw) {
-      const obj = JSON.parse(raw);
-      if (obj && obj.data && typeof obj.data === 'object') return obj;
-    }
-  } catch (e) { /* ignore */ }
-  return null;
-}
-
-async function loadStaticPlot() {
-  const saved = readStaticPlot();
-  if (saved) return { data: saved.data, path: saved.path || 'plot.json', absPath: '', savedAt: saved.savedAt || '' };
-  const res = await fetch(new URL('../plot.json', SCRIPT_BASE_URL), { cache: 'no-store' });
-  if (res.ok) return { data: await res.json(), path: 'plot.json', absPath: '', savedAt: '' };
-  if (res.status !== 404) throw new Error(`无法读取站点根目录的 plot.json（HTTP ${res.status}）`);
-  // 站点没有自带 plot.json 时直接打开随编辑器打包的示例，首次使用不再弹导入提示
-  const example = await fetch(new URL('example/plot.json', SCRIPT_BASE_URL), { cache: 'no-store' });
-  if (example.ok) {
-    return { data: await example.json(), path: 'plot.json（示例）', absPath: '', savedAt: '', example: true };
+  if (!state.staticMode) return;
+  if (state.currentScriptId) {
+    updateStaticScript(state.currentScriptId, { workspace: { layout: state.layout, varMeta: state.varMeta } });
   }
-  if (example.status !== 404) throw new Error(`无法读取示例 plot.json（HTTP ${example.status}）`);
-  return { data: { start_node: '', nodes: {} }, path: 'plot.json', absPath: '', savedAt: '', missing: true };
 }
 
-async function loadStaticItems() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(STATIC_ITEMS_KEY) || 'null');
-    if (saved && saved.data) return validateItemsData(saved.data);
-  } catch (err) {
-    throw new Error(`读取浏览器本地道具表失败：${err.message}`);
+async function fetchExampleBundle() {
+  const files = { plot: 'plot.json', items: 'items.json', music: 'music.json', achievements: 'achievements.json' };
+  const out = {};
+  for (const [key, file] of Object.entries(files)) {
+    const res = await fetch(new URL(`example/${file}`, SCRIPT_BASE_URL), { cache: 'no-store' });
+    if (!res.ok) throw new Error(`无法读取示例 ${file}（HTTP ${res.status}）`);
+    out[key] = await res.json();
   }
-  const res = await fetch(new URL('../items.json', SCRIPT_BASE_URL), { cache: 'no-store' });
-  if (res.ok) return validateItemsData(await res.json());
-  if (res.status !== 404) throw new Error(`无法读取 items.json（HTTP ${res.status}）`);
-  const example = await fetch(new URL('example/items.json', SCRIPT_BASE_URL), { cache: 'no-store' });
-  if (example.ok) return validateItemsData(await example.json());
-  if (example.status === 404) return { items: [] };
-  throw new Error(`无法读取 items.json（HTTP ${example.status}）`);
-}
-
-async function loadStaticMusic() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(STATIC_MUSIC_KEY) || 'null');
-    if (saved && saved.data) return validateMusicData(saved.data);
-  } catch (err) {
-    throw new Error(`读取浏览器本地曲库失败：${err.message}`);
-  }
-  const res = await fetch(new URL('../music.json', SCRIPT_BASE_URL), { cache: 'no-store' });
-  if (res.ok) return validateMusicData(await res.json());
-  if (res.status !== 404) throw new Error(`无法读取 music.json（HTTP ${res.status}）`);
-  const example = await fetch(new URL('example/music.json', SCRIPT_BASE_URL), { cache: 'no-store' });
-  if (example.ok) return validateMusicData(await example.json());
-  if (example.status === 404) return { tracks: [], default_track: 0 };
-  throw new Error(`无法读取 music.json（HTTP ${example.status}）`);
-}
-
-async function loadStaticAchievements() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(STATIC_ACH_KEY) || 'null');
-    if (saved && saved.data) return validateAchievementsData(saved.data);
-  } catch (err) {
-    throw new Error(`读取浏览器本地成就表失败：${err.message}`);
-  }
-  const res = await fetch(new URL('../achievements.json', SCRIPT_BASE_URL), { cache: 'no-store' });
-  if (res.ok) return validateAchievementsData(await res.json());
-  if (res.status !== 404) throw new Error(`无法读取 achievements.json（HTTP ${res.status}）`);
-  const example = await fetch(new URL('example/achievements.json', SCRIPT_BASE_URL), { cache: 'no-store' });
-  if (example.ok) return validateAchievementsData(await example.json());
-  if (example.status === 404) return { achievements: [] };
-  throw new Error(`无法读取 achievements.json（HTTP ${example.status}）`);
+  return out;
 }
 
 function updatePathUI() {
   const pathEl = $('#filePath');
   if (pathEl) {
-    if (state.staticMode) {
-      const hasData = Object.keys(state.data.nodes || {}).length > 0;
-      pathEl.textContent = hasData ? `${state.path || 'plot.json'} · 浏览器本地` : '未加载 plot.json · 浏览器本地';
+    if (state.scriptMode) {
+      if (state.loaded && state.scriptName) {
+        pathEl.textContent = state.staticMode ? `${state.scriptName} · 浏览器本地` : `${state.scriptName} · 本地数据`;
+      } else {
+        pathEl.textContent = state.staticMode ? '未打开脚本 · 浏览器本地' : '未打开脚本';
+      }
+    } else if (state.staticMode) {
+      pathEl.textContent = state.path || 'plot.json';
     } else {
       pathEl.textContent = state.path;
     }
   }
   const refreshBtn = $('#btnRefresh');
   if (refreshBtn) refreshBtn.title = state.staticMode ? '重新加载（浏览器本地）' : '从磁盘重新加载';
+  for (const id of ['#btnNewScript', '#btnOpenScript']) {
+    const btn = $(id);
+    if (btn) btn.classList.toggle('hidden', !state.scriptMode);
+  }
+  renderScriptTabs();
 }
 
 function ensurePyodide() {
@@ -2241,7 +2266,13 @@ async function staticPinyinRequest(body) {
 
 /* --------------------------------------------------------- workspace API */
 
-const saveWorkspaceDebounced = debounce(async () => {
+let workspaceSaveTimer = 0;
+
+async function saveWorkspaceNow() {
+  if (workspaceSaveTimer) {
+    clearTimeout(workspaceSaveTimer);
+    workspaceSaveTimer = 0;
+  }
   if (!state.loaded) return;
   if (state.staticMode) {
     writeStaticWorkspace();
@@ -2256,10 +2287,21 @@ const saveWorkspaceDebounced = debounce(async () => {
   } catch (e) {
     // 工作区只是布局与变量说明，网络失败不打断编辑
   }
-}, 500);
+}
+
+function cancelScheduledWorkspaceSave() {
+  if (workspaceSaveTimer) {
+    clearTimeout(workspaceSaveTimer);
+    workspaceSaveTimer = 0;
+  }
+}
 
 function scheduleWorkspaceSave() {
-  saveWorkspaceDebounced();
+  if (workspaceSaveTimer) clearTimeout(workspaceSaveTimer);
+  workspaceSaveTimer = setTimeout(() => {
+    workspaceSaveTimer = 0;
+    saveWorkspaceNow();
+  }, 500);
 }
 
 /* --------------------------------------------------------- layout & view */
@@ -3759,12 +3801,12 @@ function renderInspector(inspOpts = {}) {
     }
     const hasPlaceholder = texts.some(s => String(s || '').split("'").includes('parameter'));
     const info = (varAnalysis || (varAnalysis = analyzeVariables())).byName.get(name);
-    const defined = info && (info.writes.length || BUILTIN_VARS[name]);
+    const defined = info && info.writes.length;
     if (!hasPlaceholder) {
       paramHint.textContent = `⚠ 这一节点没有任何段落包含单独的 parameter 占位块，parameter="${name}" 目前不会生效。`;
       paramHint.className = 'sec-hint token-mismatch';
     } else if (!defined) {
-      paramHint.textContent = `⚠ 变量 ${name} 还没有在任何 effects / 游戏逻辑中赋值。`;
+      paramHint.textContent = `⚠ 变量 ${name} 还没有在任何 effects 中赋值。`;
       paramHint.className = 'sec-hint token-mismatch';
     } else {
       paramHint.textContent = `✓ parameter 会替换为变量 ${name} 的运行期值。`;
@@ -6213,15 +6255,10 @@ function analyzeVariables() {
   const byName = new Map();
   const ensure = (name) => {
     if (!byName.has(name)) {
-      byName.set(name, { name, writes: [], reads: [], types: new Set(), builtin: BUILTIN_VARS[name] || null });
+      byName.set(name, { name, writes: [], reads: [], types: new Set() });
     }
     return byName.get(name);
   };
-  for (const [name, info] of Object.entries(BUILTIN_VARS)) {
-    const v = ensure(name);
-    v.builtin = info;
-    v.types.add(info.type);
-  }
   for (const [nid, node] of Object.entries(state.data.nodes || {})) {
     if (!node || typeof node !== 'object') continue;
     if (Array.isArray(node.effects)) {
@@ -6299,8 +6336,7 @@ function analyzeVariables() {
   return { byName, allNames };
 }
 
-function varTypeLabel(types, builtin) {
-  if (builtin) return builtin.type;
+function varTypeLabel(types) {
   if (!types.size) return 'unknown';
   return [...types].join(' / ');
 }
@@ -6311,13 +6347,11 @@ function renderVarsSide() {
   const stats = $('#varStats');
   stats.textContent = '';
   const all = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
-  const builtinCount = all.filter(v => v.builtin).length;
   const definedCount = all.filter(v => v.writes.length).length;
-  const readOnly = all.filter(v => !v.writes.length && !v.builtin && v.reads.length).length;
+  const readOnly = all.filter(v => !v.writes.length && v.reads.length).length;
   stats.append(
     el('span', { class: 'badge' }, `共 ${all.length}`),
     el('span', { class: 'badge' }, `effects 定义 ${definedCount}`),
-    el('span', { class: 'badge' }, `内置 ${builtinCount}`),
   );
   if (readOnly) {
     stats.append(el('span', { class: 'badge', style: { color: 'var(--vs-warning)' } }, `仅条件引用 ${readOnly}`));
@@ -6336,9 +6370,9 @@ function renderVarsSide() {
   }
   for (const v of shown) {
     const meta = state.varMeta[v.name] || {};
-    const type = varTypeLabel(v.types, v.builtin);
+    const type = varTypeLabel(v.types);
     const metaText = [
-      v.builtin ? '内置' : (v.writes.length ? `写 ${v.writes.length}` : '未赋值'),
+      v.writes.length ? `写 ${v.writes.length}` : '未赋值',
       v.reads.length ? `读 ${v.reads.length}` : null,
       meta.description ? '已填说明' : null,
     ].filter(Boolean).join(' · ');
@@ -6371,25 +6405,21 @@ function renderVarsMain() {
     return;
   }
   const meta = state.varMeta[name] || {};
-  const type = varTypeLabel(v.types, v.builtin);
+  const type = varTypeLabel(v.types);
   main.append(el('div', { class: 'row gap', style: { marginBottom: '10px', flexWrap: 'wrap' } },
     el('h2', { style: { margin: '0', fontFamily: 'var(--vs-mono)', fontSize: '18px' } }, name),
     el('span', { class: `type-badge type-${type.split(' ')[0]}` }, type),
-    v.builtin ? el('span', { class: 'pill' }, '游戏内置') : null,
     v.writes.length ? el('span', { class: 'pill ok' }, `effects 写 ${v.writes.length}`) : el('span', { class: 'pill warn' }, '从未赋值'),
     el('span', { class: 'pill' }, `引用 ${v.reads.length}`),
   ));
-  if (v.builtin) {
-    main.append(el('div', { class: 'notice info' }, el('b', null, '内置变量：'), v.builtin.desc, '（由游戏 C++ 逻辑写入，不需要在 effects 里定义。）'));
-  }
-  if (v.types.size > 1 && !v.builtin) {
+  if (v.types.size > 1) {
     main.append(el('div', { class: 'notice' },
-      el('b', null, '⚠ 类型不一致：'), `这个变量在不同地方被写成了 ${[...v.types].join(' / ')}，游戏运行期按 C++ 模板类型读取，混用可能取到默认值。`));
+      el('b', null, '⚠ 类型不一致：'), `这个变量在不同地方被写成了 ${[...v.types].join(' / ')}，混用可能取到默认值。`));
   }
   const metaSection = el('div', { class: 'var-section' });
   metaSection.append(el('h4', null, '变量说明（随编辑器保存在工作区，不写入 plot.json）'));
   const descInput = el('textarea', { rows: 3, placeholder: '这个变量代表什么？什么时候会被改变？' });
-  descInput.value = meta.description || (v.builtin ? v.builtin.desc : '');
+  descInput.value = meta.description || '';
   descInput.addEventListener('input', () => {
     state.varMeta[name] = { ...(state.varMeta[name] || {}), description: descInput.value };
     recordHistory('修改变量说明', { mergeKey: `var-desc:${name}` });
@@ -6439,12 +6469,10 @@ function renderVarsMain() {
   if (!selectedNode) {
     extra.append(el('div', { class: 'empty-list' }, '先在剧情树里选中一个节点。'));
   } else {
-    const blocked = Boolean(v.builtin);
-    const addBtn = el('button', { class: 'btn small primary', disabled: blocked }, `为节点 ${state.selectedId} 添加「设置 ${name} = …」`);
-    addBtn.title = blocked ? '内置变量由游戏逻辑写入，一般不需要在 effects 里覆盖' : '';
+    const addBtn = el('button', { class: 'btn small primary' }, `为节点 ${state.selectedId} 添加「设置 ${name} = …」`);
     addBtn.addEventListener('click', () => {
       if (!Array.isArray(selectedNode.effects)) selectedNode.effects = [];
-      selectedNode.effects.push({ op: 'set', key: name, value: v.builtin ? 'true' : (v.types.has('bool') ? true : v.types.has('int') ? 0 : '') });
+      selectedNode.effects.push({ op: 'set', key: name, value: v.types.has('bool') ? true : v.types.has('int') ? 0 : '' });
       markDirty(); scheduleTreeRender(); scheduleValidate(); renderInspector(); refreshVarsView();
       toast(`已为 ${state.selectedId} 添加效果`, 'ok');
     });
@@ -6617,8 +6645,8 @@ function validateAll() {
       const hasToken = texts.some(s => s.split("'").includes('parameter'));
       if (!hasToken) push('warning', id, 'basic', `设置了 parameter="${node.parameter}"，但没有任何段落包含单独的 parameter 占位块。`, { field: 'parameter' });
       const pInfo = allVars.get(node.parameter);
-      if (pInfo && !pInfo.writes.length && !pInfo.builtin) {
-        push('warning', id, 'basic', `parameter 引用的变量 ${node.parameter} 没有被任何 effects 或游戏逻辑赋值。`, { field: 'parameter' });
+      if (pInfo && !pInfo.writes.length) {
+        push('warning', id, 'basic', `parameter 引用的变量 ${node.parameter} 没有被任何 effects 赋值。`, { field: 'parameter' });
       }
     }
     if (node.hide_bar !== undefined && typeof node.hide_bar !== 'boolean') {
@@ -6709,10 +6737,9 @@ function validateAll() {
   }
   // 未赋值变量（按变量聚合，提示一次）
   for (const v of allVars.values()) {
-    if (v.builtin) continue;
     if (v.reads.length && !v.writes.length) {
       const first = v.reads[0];
-      push('warning', first.nodeId, first.section || 'basic', `变量 ${v.name} 只在条件/parameter 中被读取，从未被任何 effects 或游戏逻辑赋值，运行期会取默认值 / 条件不成立。`, refExtra(first));
+      push('warning', first.nodeId, first.section || 'basic', `变量 ${v.name} 只在条件/parameter 中被读取，从未被任何 effects 赋值，运行期会取默认值 / 条件不成立。`, refExtra(first));
     }
     if (v.types.size > 1) {
       const first = (v.writes[0] || v.reads[0]);
@@ -7795,6 +7822,7 @@ function setPanelDock(id, zone, opts = {}) {
   }
   applyDockLayout();
   saveDockState();
+  persistCurrentScriptPage();
   if (!opts.silent) {
     refreshTabContent(id);
     if (state.dock.activeCenter && state.dock.activeCenter !== id && state.dock.activeCenter !== prevActiveCenter) {
@@ -7823,6 +7851,7 @@ function switchTab(tab) {
   state.activePanel = tab;
   applyDockLayout();
   saveDockState();
+  persistCurrentScriptPage();
   refreshTabContent(tab);
 }
 
@@ -8052,6 +8081,7 @@ function startPanelDrag(panelId, startEvent, opts = {}) {
         }
         applyDockLayout();
         saveDockState();
+        persistCurrentScriptPage();
         refreshTabContent(panelId);
         return;
       }
@@ -8252,7 +8282,8 @@ async function savePlot() {
     if (state.staticMode) {
       const savedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
       try {
-        localStorage.setItem(STATIC_PLOT_KEY, JSON.stringify({ data: state.data, savedAt, path: state.path }));
+        if (state.currentScriptId) updateStaticScript(state.currentScriptId, { plot: state.data });
+        else localStorage.setItem(STATIC_PLOT_KEY, JSON.stringify({ data: state.data, savedAt, path: state.path }));
       } catch (err) {
         setStatus('保存失败');
         toast(`保存失败：${err.message}`, 'err');
@@ -8265,7 +8296,7 @@ async function savePlot() {
       updateChrome();
       updateHistoryButtons();
       setStatus('已保存到浏览器本地');
-      toast('已保存到浏览器本地（导出可下载 plot.json）', 'ok');
+      toast('已保存到浏览器本地（导出可写入脚本文件夹）', 'ok');
       return true;
     }
     const res = await fetchJSON('/api/plot', { method: 'POST', body: { data: state.data } });
@@ -8299,122 +8330,322 @@ async function saveAll() {
   if (state.achDirty) await saveAchievements();
 }
 
+function collectFolderFiles(fileList) {
+  const map = new Map();
+  let folderName = '';
+  for (const file of Array.from(fileList || [])) {
+    const rel = String(file.webkitRelativePath || file.name || '');
+    const parts = rel.split('/').filter(Boolean);
+    if (parts.length > 2) continue;
+    if (parts.length === 2 && !folderName) folderName = parts[0];
+    const base = (parts[parts.length - 1] || '').toLowerCase();
+    if (base && !map.has(base)) map.set(base, file);
+  }
+  return { map, folderName };
+}
+
+async function parseScriptBundleFolder(fileList) {
+  const { map, folderName } = collectFolderFiles(fileList);
+  const readJsonFile = async (name, required) => {
+    const file = map.get(name);
+    if (!file) {
+      if (required) throw new Error(`文件夹中缺少 ${name}`);
+      return null;
+    }
+    let text = await file.text();
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    try {
+      return JSON.parse(text);
+    } catch (err) {
+      throw new Error(`${name} 不是合法 JSON：${err.message}`);
+    }
+  };
+  const plotRaw = await readJsonFile('plot.json', true);
+  if (!plotRaw || typeof plotRaw !== 'object' || Array.isArray(plotRaw) || !plotRaw.nodes || typeof plotRaw.nodes !== 'object' || Array.isArray(plotRaw.nodes)) {
+    throw new Error('plot.json 顶层需要是对象，且包含 nodes 对象');
+  }
+  const plot = normalizePlotData(plotRaw);
+  const itemsRaw = await readJsonFile('items.json', false);
+  const items = itemsRaw ? validateItemsData(itemsRaw) : blankItemsData();
+  const musicRaw = await readJsonFile('music.json', false);
+  const music = musicRaw ? validateMusicData(musicRaw) : blankMusicData();
+  const achRaw = await readJsonFile('achievements.json', false);
+  const achievements = achRaw ? validateAchievementsData(achRaw) : blankAchData();
+  return {
+    name: folderName || '导入的脚本',
+    bundle: { plot, items, music, achievements },
+  };
+}
+
+function applyImportedBundleToCurrent(bundle) {
+  state.data = normalizePlotData(bundle.plot);
+  state.itemsData = validateItemsData(bundle.items || blankItemsData());
+  state.musicData = validateMusicData(bundle.music || blankMusicData());
+  state.achData = validateAchievementsData(bundle.achievements || blankAchData());
+  state.selectedId = null;
+  state.selectedItemIndex = state.itemsData.items.length ? 0 : -1;
+  state.selectedMusicIndex = state.musicData.tracks.length ? 0 : -1;
+  state.selectedAchIndex = state.achData.achievements.length ? 0 : -1;
+  state.wholeDrafts = {};
+  wholeDraftMeta.clear();
+  state.searchHits.clear();
+  state.segmentEdit = null;
+  state.issues = [];
+  state.nodeIssues = new Map();
+  state.dirty = true;
+  state.itemsDirty = true;
+  state.musicDirty = true;
+  state.achDirty = true;
+  for (const id of Object.keys(state.layout)) if (!state.data.nodes[id]) delete state.layout[id];
+  ensurePositions(false);
+  recordHistory('导入脚本', { forceNew: true });
+  validateAll();
+  renderAllDerived();
+  renderTree();
+  renderInspector();
+  fitViewToNodes();
+  updateChrome();
+  updatePathUI();
+}
+
+async function importScriptBundleFolder(fileList) {
+  const { name, bundle } = await parseScriptBundleFolder(fileList);
+  if (!state.scriptMode) {
+    applyImportedBundleToCurrent(bundle);
+    return name;
+  }
+  if (state.loaded) {
+    await saveWorkspaceNow();
+    saveActiveTabSnapshot();
+  } else {
+    cancelScheduledWorkspaceSave();
+  }
+  const id = await createScript({ name, bundle });
+  await openCreatedScriptTab(id, name);
+  return name;
+}
+
+function buildScriptBundleTexts() {
+  return [
+    { name: 'plot.json', text: serializeForExport(state.data) },
+    { name: 'items.json', text: serializeForExport(state.itemsData) },
+    { name: 'music.json', text: serializeForExport(state.musicData) },
+    { name: 'achievements.json', text: serializeForExport(state.achData) },
+  ];
+}
+
+function safeScriptFolderName() {
+  const raw = String(state.scriptName || state.path || '脚本').replace(/[\\/:*?"<>|]/g, '_').trim();
+  return raw || '脚本';
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = CRC32_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+function buildZipBlob(entries) {
+  const enc = new TextEncoder();
+  const now = new Date();
+  const dosTime = ((now.getHours() & 31) << 11) | ((now.getMinutes() & 63) << 5) | ((now.getSeconds() >> 1) & 31);
+  const dosDate = (((now.getFullYear() - 1980) & 127) << 9) | (((now.getMonth() + 1) & 15) << 5) | (now.getDate() & 31);
+  const chunks = [];
+  const central = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const nameBytes = enc.encode(entry.name);
+    const dataBytes = enc.encode(entry.text);
+    const crc = crc32(dataBytes);
+    const local = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(local.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true);
+    lv.setUint16(10, dosTime, true);
+    lv.setUint16(12, dosDate, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, dataBytes.length, true);
+    lv.setUint32(22, dataBytes.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    local.set(nameBytes, 30);
+    chunks.push(local, dataBytes);
+    const cen = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cen.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, dosTime, true);
+    cv.setUint16(14, dosDate, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, dataBytes.length, true);
+    cv.setUint32(24, dataBytes.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    cen.set(nameBytes, 46);
+    central.push(cen);
+    offset += local.length + dataBytes.length;
+  }
+  const centralSize = central.reduce((sum, c) => sum + c.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+  return new Blob([...chunks, ...central, eocd], { type: 'application/zip' });
+}
+
+function downloadScriptBundleZip() {
+  try {
+    const files = buildScriptBundleTexts();
+    const folder = safeScriptFolderName();
+    const blob = buildZipBlob(files.map(f => ({ name: `${folder}/${f.name}`, text: f.text })));
+    const url = URL.createObjectURL(blob);
+    const a = el('a', { href: url, download: `${folder}.zip` });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast(`已下载 ${folder}.zip`, 'ok');
+  } catch (err) {
+    toast(`导出脚本失败：${err.message}`, 'err');
+  }
+}
+
+async function exportScriptBundleToFolder() {
+  if (!state.loaded) { toast('当前没有可导出的脚本', 'err'); return; }
+  if (typeof window.showDirectoryPicker !== 'function') {
+    toast('当前浏览器不支持选择文件夹，已改为下载 ZIP', '');
+    downloadScriptBundleZip();
+    return;
+  }
+  let dir;
+  try {
+    dir = await window.showDirectoryPicker({ mode: 'readwrite' });
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    toast(`选择文件夹失败：${err.message}`, 'err');
+    return;
+  }
+  try {
+    const files = buildScriptBundleTexts();
+    for (const file of files) {
+      const handle = await dir.getFileHandle(file.name, { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(file.text);
+      await writable.close();
+    }
+    toast(`已导出 ${files.length} 个 JSON 文件到「${dir.name || '所选文件夹'}」`, 'ok');
+  } catch (err) {
+    toast(`导出脚本失败：${err.message}`, 'err');
+  }
+}
+
 function openImportModal() {
   const body = el('div');
   body.append(
-    el('p', null, state.staticMode
-      ? '导入一个 plot.json（仅改变编辑器内存数据；点「保存」会存到浏览器本地，导出可下载文件）。'
-      : '导入一个 plot.json（不会立刻覆盖磁盘文件；导入后请检查并在需要时点「保存」写回当前目标文件）。'),
-    el('label', { class: 'field-label' }, '选择文件'),
+    el('p', null, state.scriptMode
+      ? '选择一个脚本文件夹（包含 plot.json，以及可选的 items.json / music.json / achievements.json），导入为一个新脚本并打开；当前脚本不会被覆盖。'
+      : '选择一个脚本文件夹（包含 plot.json，以及可选的 items.json / music.json / achievements.json），载入当前编辑器；导入后需要点「保存」写回磁盘。'),
+    el('label', { class: 'field-label' }, '脚本文件夹'),
   );
-  const fileInput = el('input', { class: 'file-picker-input', type: 'file', accept: '.json,application/json', 'aria-label': '选择 plot.json 文件' });
-  const fileName = el('span', { class: 'file-picker-name' }, '未选择文件');
+  const fileInput = el('input', {
+    class: 'file-picker-input',
+    type: 'file',
+    webkitdirectory: '',
+    multiple: '',
+    'aria-label': '选择脚本文件夹',
+  });
+  const fileName = el('span', { class: 'file-picker-name' }, '未选择文件夹');
   const filePicker = el('div', { class: 'file-picker' },
     el('label', { class: 'btn file-picker-button' },
       el('span', { class: 'css-icon icon-import', 'aria-hidden': 'true' }),
-      el('span', null, '选择 JSON 文件'),
+      el('span', null, '选择脚本文件夹'),
       fileInput,
     ),
     fileName,
   );
   body.append(filePicker);
-  body.append(el('label', { class: 'field-label' }, '或直接粘贴 plot.json 内容'));
-  const area = el('textarea', { placeholder: '在此粘贴 plot.json 内容…' });
-  body.append(area);
-  fileInput.addEventListener('change', () => {
-    const f = fileInput.files && fileInput.files[0];
-    if (!f) return;
-    fileName.textContent = f.name;
-    const reader = new FileReader();
-    reader.onload = () => { area.value = String(reader.result || ''); };
-    reader.readAsText(f, 'utf-8');
-  });
-  const doImport = () => {
+  body.append(el('p', { class: 'muted small' }, '文件夹内需要的文件：plot.json（必需）、items.json、music.json、achievements.json。'));
+  fileInput.addEventListener('change', async () => {
+    const files = fileInput.files;
+    if (!files || !files.length) return;
+    const { folderName } = collectFolderFiles(files);
+    fileName.textContent = folderName || `${files.length} 个文件`;
+    const endActivity = beginActivity('正在导入脚本…');
     try {
-      let text = area.value.trim();
-      if (!text) { toast('请选择文件或粘贴 JSON 内容', 'err'); return; }
-      if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
-      const obj = JSON.parse(text);
-      if (!obj || typeof obj !== 'object' || Array.isArray(obj) || !obj.nodes || typeof obj.nodes !== 'object' || Array.isArray(obj.nodes)) {
-        throw new Error('顶层需要是对象，且包含 nodes 对象');
-      }
-      if (!obj.start_node || typeof obj.start_node !== 'string') obj.start_node = Object.keys(obj.nodes)[0] || '';
-      state.data = { ...obj, nodes: obj.nodes };
-      pruneCollapsedNodes();
-      state.wholeDrafts = {};
-      wholeDraftMeta.clear();
-      if (state.staticMode) state.path = 'plot.json';
-      state.selectedId = null;
-      state.searchHits.clear();
-      state.segmentEdit = null;
-      state.dirty = true;
-      state.issues = [];
-      // 仅保留仍存在的节点布局，其余交给自动布局
-      for (const id of Object.keys(state.layout)) if (!state.data.nodes[id]) delete state.layout[id];
-      ensurePositions(false);
-      recordHistory('导入 plot.json', { forceNew: true });
-      validateAll();
-      renderAllDerived();
-      renderTree();
-      renderInspector();
-      fitViewToNodes();
-      updatePathUI();
-      if (state.staticMode) setStatus(`已导入 ${Object.keys(state.data.nodes).length} 个节点（点「保存」存到浏览器本地）`);
+      const name = await importScriptBundleFolder(files);
       closeModal();
-      toast(`已导入 ${Object.keys(state.data.nodes).length} 个节点`, 'ok');
+      toast(`已从脚本文件夹导入「${name}」`, 'ok');
     } catch (err) {
       toast(`导入失败：${err.message}`, 'err');
+      fileInput.value = '';
+    } finally {
+      endActivity();
     }
-  };
+  });
   const bodyWrap = el('div');
   bodyWrap.append(body);
   openModal({
-    title: '导入 plot.json',
+    title: '导入脚本',
     body: bodyWrap,
     wide: true,
     buttons: [
       el('button', { class: 'btn ghost', on: { click: closeModal } }, '取消'),
-      el('button', { class: 'btn primary', on: { click: doImport } }, '导入到编辑器'),
     ],
   });
 }
 
 function openExportModal() {
-  const text = serializeForExport(state.data);
+  if (!state.loaded) { toast('当前没有可导出的脚本', 'err'); return; }
+  const files = buildScriptBundleTexts();
+  const list = el('div', { class: 'export-file-list' });
+  for (const file of files) {
+    list.append(el('div', { class: 'export-file-row' },
+      el('span', { class: 'mono' }, file.name),
+      el('span', { class: 'muted small' }, `${file.text.length} 字符`),
+    ));
+  }
   const body = el('div');
-  body.append(el('p', null, `当前剧情共 ${nodeIds().length} 个节点。导出为可直接交给游戏的 plot.json（UTF-8 BOM + CRLF + 2 空格缩进，与仓库内格式一致）。`));
-  const area = el('textarea', { readonly: true });
-  area.value = text.replace(/^\ufeff/, '');
-  body.append(area);
-  const download = () => {
-    const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = el('a', { href: url, download: 'plot.json' });
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    toast('已下载 plot.json', 'ok');
-  };
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text.replace(/^\ufeff/, ''));
-      toast('已复制 JSON 到剪贴板', 'ok');
-    } catch (err) {
-      area.focus(); area.select();
-      toast('无法访问剪贴板，已全选文本，可手动复制', 'err');
-    }
-  };
+  body.append(
+    el('p', null, `将当前脚本「${state.scriptName || state.path || '未命名'}」导出为脚本文件夹：`),
+    list,
+    el('p', { class: 'muted small' }, '选择文件夹后会写入 plot.json、items.json、music.json、achievements.json（同名文件会被覆盖，均为 UTF-8 BOM + CRLF + 2 空格缩进）。浏览器不支持选择文件夹时可下载 ZIP。'),
+  );
   const bodyWrap = el('div');
   bodyWrap.append(body);
   openModal({
-    title: '导出 plot.json',
+    title: '导出脚本',
     body: bodyWrap,
     wide: true,
     buttons: [
       el('button', { class: 'btn ghost', on: { click: closeModal } }, '关闭'),
-      el('button', { class: 'btn', on: { click: copy } }, '复制文本'),
-      el('button', { class: 'btn primary', on: { click: download } }, '下载 plot.json'),
+      el('button', { class: 'btn', on: { click: downloadScriptBundleZip } }, '下载 ZIP'),
+      el('button', { class: 'btn primary', on: { click: exportScriptBundleToFolder } }, '选择文件夹导出'),
     ],
   });
 }
@@ -8469,6 +8700,179 @@ function askConfirm(title, message, okLabel = '确定', danger = false) {
         el('button', { class: `btn ${danger ? 'danger' : 'primary'}`, on: { click: () => finish(true) } }, okLabel),
       ],
     });
+  });
+}
+
+/* --------------------------------------------------------- scripts */
+
+function defaultScriptName() {
+  const names = new Set((state.scripts || []).map(s => s.name));
+  let n = 1;
+  while (names.has(`新脚本 ${n}`)) n++;
+  return `新脚本 ${n}`;
+}
+
+async function openNewScriptModal() {
+  const body = el('div');
+  body.append(el('p', null, '创建一个新脚本。默认是空白脚本，也可以勾选下方选项载入内置示例剧情。'));
+  body.append(el('label', { class: 'field-label' }, '脚本名称'));
+  const nameInput = el('input', { type: 'text', value: defaultScriptName(), placeholder: '例如：主线剧情' });
+  body.append(nameInput);
+  const exampleCheck = el('input', { type: 'checkbox' });
+  body.append(el('label', { class: 'item-check', style: { marginTop: '12px' } }, exampleCheck, '载入示例脚本（5 个节点 + 道具 / 曲库 / 成就示例）'));
+  const bodyWrap = el('div');
+  bodyWrap.append(body);
+  let busy = false;
+  const createBtn = el('button', { class: 'btn primary' }, '创建脚本');
+  createBtn.addEventListener('click', async () => {
+    if (busy) return;
+    const name = nameInput.value.trim();
+    if (!name) { toast('请输入脚本名称', 'err'); nameInput.focus(); return; }
+    busy = true;
+    createBtn.disabled = true;
+    const endActivity = beginActivity('正在创建脚本…');
+    try {
+      if (state.loaded) {
+        await saveWorkspaceNow();
+        saveActiveTabSnapshot();
+      } else {
+        cancelScheduledWorkspaceSave();
+      }
+      const id = await createScript({ name, example: exampleCheck.checked });
+      await openCreatedScriptTab(id, name);
+      closeModal();
+      toast(exampleCheck.checked ? `已创建脚本「${name}」（含示例剧情）` : `已创建空白脚本「${name}」`, 'ok');
+    } catch (err) {
+      toast(`新建脚本失败：${err.message}`, 'err');
+      createBtn.disabled = false;
+      busy = false;
+    } finally {
+      endActivity();
+    }
+  });
+  openModal({
+    title: '新建脚本',
+    body: bodyWrap,
+    buttons: [
+      el('button', { class: 'btn ghost', on: { click: closeModal } }, '取消'),
+      createBtn,
+    ],
+  });
+  setTimeout(() => { nameInput.focus(); nameInput.select(); }, 0);
+}
+
+async function openOpenScriptModal() {
+  let info;
+  try {
+    info = await listScripts();
+  } catch (err) {
+    toast(`读取脚本列表失败：${err.message}`, 'err');
+    return;
+  }
+  state.scripts = info.scripts;
+  const body = el('div');
+  body.append(el('p', null, '选择一个脚本打开；也可以从本地脚本文件夹导入为新脚本。'));
+  const list = el('div', { class: 'script-list' });
+  const scripts = [...info.scripts].sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  if (!scripts.length) {
+    list.append(el('div', { class: 'empty-list' }, '还没有脚本，先新建一个吧。'));
+  }
+  const doOpen = async (id, name) => {
+    if (state.currentScriptId === id) {
+      closeModal();
+      toast(`脚本「${state.scriptName}」已在当前标签页`, 'ok');
+      return;
+    }
+    const endActivity = beginActivity('正在打开脚本…');
+    try {
+      await openScriptTab(id, { name });
+      closeModal();
+      toast(`已打开脚本「${state.scriptName}」`, 'ok');
+    } catch (err) {
+      toast(`打开脚本失败：${err.message}`, 'err');
+    } finally {
+      endActivity();
+    }
+  };
+  const doDelete = async (item) => {
+    const ok = await askConfirm('删除脚本', `确定要删除脚本「${item.name}」吗？此操作不可撤销。`, '删除', true);
+    if (!ok) return;
+    try {
+      const wasActive = state.currentScriptId === item.id;
+      if (wasActive) cancelScheduledWorkspaceSave();
+      await deleteScript(item.id);
+      toast(`已删除脚本「${item.name}」`, 'ok');
+      closeModal();
+      await afterScriptDeleted(item.id, wasActive);
+      await openOpenScriptModal();
+    } catch (err) {
+      toast(`删除脚本失败：${err.message}`, 'err');
+    }
+  };
+  for (const item of scripts) {
+    const active = item.id === state.currentScriptId;
+    const opened = state.openScripts.some(t => t.id === item.id);
+    const row = el('div', { class: 'script-row' + (active ? ' active' : '') });
+    const infoCol = el('div', { class: 'script-info' });
+    const title = el('div', { class: 'script-name' }, item.name,
+      active
+        ? el('span', { class: 'pill ok', style: { marginLeft: '8px' } }, '当前')
+        : (opened ? el('span', { class: 'pill', style: { marginLeft: '8px' } }, '已打开') : null));
+    const metaParts = [`${item.nodeCount ?? 0} 节点`];
+    if (item.updatedAt) metaParts.push(`更新于 ${String(item.updatedAt).replace('T', ' ').slice(0, 19)}`);
+    infoCol.append(title, el('div', { class: 'script-meta' }, metaParts.join(' · ')));
+    const actions = el('div', { class: 'script-actions' });
+    const openBtn = el('button', { class: 'btn small' + (active ? '' : ' primary') }, active ? '当前' : (opened ? '切换' : '打开'));
+    openBtn.addEventListener('click', () => doOpen(item.id, item.name));
+    const delBtn = el('button', { class: 'btn small danger' }, '删除');
+    delBtn.addEventListener('click', () => doDelete(item));
+    actions.append(openBtn, delBtn);
+    row.append(infoCol, actions);
+    list.append(row);
+  }
+  body.append(list);
+  body.append(el('label', { class: 'field-label' }, '从脚本文件夹导入为新脚本'));
+  const fileInput = el('input', {
+    class: 'file-picker-input',
+    type: 'file',
+    webkitdirectory: '',
+    multiple: '',
+    'aria-label': '选择脚本文件夹',
+  });
+  const fileName = el('span', { class: 'file-picker-name' }, '未选择文件夹');
+  const filePicker = el('div', { class: 'file-picker' },
+    el('label', { class: 'btn file-picker-button' },
+      el('span', { class: 'css-icon icon-import', 'aria-hidden': 'true' }),
+      el('span', null, '选择脚本文件夹'),
+      fileInput,
+    ),
+    fileName,
+  );
+  fileInput.addEventListener('change', async () => {
+    const files = fileInput.files;
+    if (!files || !files.length) return;
+    const { folderName } = collectFolderFiles(files);
+    fileName.textContent = folderName || `${files.length} 个文件`;
+    const endActivity = beginActivity('正在导入脚本…');
+    try {
+      const name = await importScriptBundleFolder(files);
+      closeModal();
+      toast(`已从脚本文件夹导入新脚本「${name}」`, 'ok');
+    } catch (err) {
+      toast(`导入失败：${err.message}`, 'err');
+      fileInput.value = '';
+    } finally {
+      endActivity();
+    }
+  });
+  body.append(filePicker);
+  const bodyWrap = el('div');
+  bodyWrap.append(body);
+  openModal({
+    title: '打开脚本',
+    body: bodyWrap,
+    wide: true,
+    buttons: [el('button', { class: 'btn ghost', on: { click: closeModal } }, '关闭')],
   });
 }
 
@@ -9230,9 +9634,9 @@ function refreshDatalists() {
     document.body.append(varList);
   }
   varList.textContent = '';
-  const names = new Set([...Object.keys(BUILTIN_VARS), ...analyzeVariables().byName.keys()]);
+  const names = analyzeVariables().byName.keys();
   for (const name of [...names].sort()) {
-    const desc = (BUILTIN_VARS[name] && BUILTIN_VARS[name].desc) || state.varMeta[name]?.description || '';
+    const desc = state.varMeta[name]?.description || '';
     varList.append(el('option', { value: name, label: desc ? `${name} · ${desc}` : name }));
   }
 }
@@ -9250,76 +9654,792 @@ function renderAllDerived() {
 
 /* --------------------------------------------------------- load plot */
 
-async function loadPlot() {
-  const endActivity = beginActivity('加载 plot.json…');
+function hasUnsavedChanges() {
+  return Boolean(state.dirty || state.itemsDirty || state.musicDirty || state.achDirty || hasPendingWholeDrafts());
+}
+
+async function confirmDiscard(actionLabel) {
+  if (!state.loaded || !hasUnsavedChanges()) return true;
+  return askConfirm('有未保存的修改', `当前脚本还有未保存的修改，${actionLabel}会丢弃它们。是否继续？`, '继续', true);
+}
+
+function setEmptyScriptVisible(visible) {
+  const overlay = $('#scriptEmpty');
+  if (overlay) overlay.classList.toggle('hidden', !visible);
+}
+
+function resetEditorToEmpty() {
+  state.loaded = false;
+  state.data = blankPlotData();
+  state.itemsData = blankItemsData();
+  state.musicData = blankMusicData();
+  state.achData = blankAchData();
+  state.itemsDirty = false;
+  state.musicDirty = false;
+  state.achDirty = false;
+  state.dirty = false;
+  state.layout = {};
+  state.varMeta = {};
+  state.selectedId = null;
+  state.issues = [];
+  state.nodeIssues = new Map();
+  state.searchHits.clear();
+  state.path = '';
+  state.absPath = '';
+  state.savedAt = '';
+  state.scriptName = '';
+  state.currentScriptId = null;
+  state.history = [];
+  state.historyIndex = -1;
+  state.savedHistoryIndex = -1;
+  state.historyMergeKey = '';
+  state.historyTime = 0;
+  state.wholeDrafts = {};
+  wholeDraftMeta.clear();
+  state.savedPlotJson = JSON.stringify(state.data);
+  state.savedItemsJson = JSON.stringify(state.itemsData);
+  state.savedMusicJson = JSON.stringify(state.musicData);
+  state.savedAchJson = JSON.stringify(state.achData);
+  for (const [, card] of state.cardEls) card.remove();
+  state.cardEls.clear();
+  state.cardRects.clear();
+  state.portOffsets.clear();
+  const edgeLayer = $('#edgeLayer');
+  if (edgeLayer) edgeLayer.textContent = '';
+  const tempEdge = $('#tempEdgeLayer');
+  if (tempEdge) tempEdge.textContent = '';
+  updateChrome();
+  updateSelInfo();
+  updatePathUI();
+  updateHistoryButtons();
+  renderInspector();
+}
+
+async function listScripts() {
+  if (state.staticMode) {
+    const store = migrateLegacyStaticStore();
+    return { active: store.activeId, scripts: staticScriptList(store) };
+  }
+  const res = await fetchJSON('/api/scripts');
+  return { active: res.active || null, scripts: Array.isArray(res.scripts) ? res.scripts : [] };
+}
+
+async function createScript({ name, example = false, plotData = null, bundle = null }) {
+  const finalName = String(name || '').trim() || '未命名脚本';
+  if (state.staticMode) {
+    let dataBundle;
+    if (bundle) {
+      dataBundle = {
+        plot: normalizePlotData(bundle.plot),
+        items: validateItemsData(bundle.items || blankItemsData()),
+        music: validateMusicData(bundle.music || blankMusicData()),
+        achievements: validateAchievementsData(bundle.achievements || blankAchData()),
+      };
+    } else if (plotData) {
+      dataBundle = { plot: normalizePlotData(plotData), items: blankItemsData(), music: blankMusicData(), achievements: blankAchData() };
+    } else if (example) {
+      const raw = await fetchExampleBundle();
+      dataBundle = {
+        plot: normalizePlotData(raw.plot),
+        items: validateItemsData(raw.items),
+        music: validateMusicData(raw.music),
+        achievements: validateAchievementsData(raw.achievements),
+      };
+    } else {
+      dataBundle = { plot: blankPlotData(), items: blankItemsData(), music: blankMusicData(), achievements: blankAchData() };
+    }
+    const store = readScriptStore();
+    const id = makeScriptId();
+    const now = new Date().toISOString();
+    store.scripts[id] = {
+      id,
+      name: finalName,
+      createdAt: now,
+      updatedAt: now,
+      plot: dataBundle.plot,
+      items: dataBundle.items,
+      music: dataBundle.music,
+      achievements: dataBundle.achievements,
+      workspace: { layout: {}, varMeta: {} },
+    };
+    store.activeId = id;
+    writeScriptStore(store);
+    return id;
+  }
+  const prevActive = state.currentScriptId;
+  const res = await fetchJSON('/api/scripts', { method: 'POST', body: { name: finalName, example: Boolean(example) && !bundle && !plotData } });
+  const id = res.script?.id || res.active;
   try {
-    state.staticMode = await detectStaticMode();
-    let plot;
-    let ws = { layout: {}, varMeta: {} };
-    if (state.staticMode) {
-      plot = await loadStaticPlot();
-      ws = readStaticWorkspace();
-      state.itemsData = await loadStaticItems();
-      state.musicData = await loadStaticMusic();
-      state.achData = await loadStaticAchievements();
-    } else {
-      plot = await fetchJSON('/api/plot');
-      try { ws = await fetchJSON('/api/workspace'); } catch (e) { /* ignore */ }
-      const items = await fetchJSON('/api/items');
-      state.itemsData = validateItemsData(items.data);
-      const music = await fetchJSON('/api/music');
-      state.musicData = validateMusicData(music.data);
-      const ach = await fetchJSON('/api/achievements');
-      state.achData = validateAchievementsData(ach.data);
+    if (bundle) {
+      await fetchJSON('/api/plot', { method: 'POST', body: { data: normalizePlotData(bundle.plot) } });
+      await fetchJSON('/api/items', { method: 'POST', body: { data: validateItemsData(bundle.items || blankItemsData()) } });
+      await fetchJSON('/api/music', { method: 'POST', body: { data: validateMusicData(bundle.music || blankMusicData()) } });
+      await fetchJSON('/api/achievements', { method: 'POST', body: { data: validateAchievementsData(bundle.achievements || blankAchData()) } });
+    } else if (plotData) {
+      await fetchJSON('/api/plot', { method: 'POST', body: { data: normalizePlotData(plotData) } });
     }
-    state.itemsDirty = false;
-    state.musicDirty = false;
-    state.achDirty = false;
-    state.selectedItemIndex = itemList().length ? 0 : -1;
-    state.selectedMusicIndex = musicTracks().length ? 0 : -1;
-    state.selectedAchIndex = achievementsList().length ? 0 : -1;
-    const data = plot.data;
-    if (!data.nodes || typeof data.nodes !== 'object' || Array.isArray(data.nodes)) data.nodes = {};
-    if (typeof data.start_node !== 'string') data.start_node = Object.keys(data.nodes)[0] || '';
-    state.data = data;
-    pruneCollapsedNodes();
-    state.path = plot.path || 'plot.json';
-    state.absPath = plot.absPath || '';
-    state.savedAt = plot.savedAt || '';
-    state.layout = ws.layout && typeof ws.layout === 'object' ? ws.layout : {};
-    state.varMeta = ws.varMeta && typeof ws.varMeta === 'object' ? ws.varMeta : {};
-    state.selectedId = null;
-    state.searchHits.clear();
-    state.issues = [];
-    state.dirty = false;
-    state.wholeDrafts = {};
-    wholeDraftMeta.clear();
-    state.savedPlotJson = JSON.stringify(state.data);
-    state.savedItemsJson = JSON.stringify(state.itemsData);
-    state.savedMusicJson = JSON.stringify(state.musicData);
-    state.savedAchJson = JSON.stringify(state.achData);
-    state.loaded = true;
-    state.segmentEdit = null;
-    state.rowOpen.clear();
-    state.randomOpen.clear();
-    ensurePositions(false);
-    validateAll();
-    renderAllDerived();
-    renderTree();
-    renderInspector();
-    fitViewToNodes();
-    resetHistory('加载');
-    if (plot.missing) {
-      setStatus('静态模式：尚未加载 plot.json，请点击「导入」选择本地 plot.json');
-    } else if (plot.example) {
-      setStatus(`已加载示例剧情 · ${nodeIds().length} 个节点（从顶栏「导入」可替换为你的 plot.json）`);
-    } else {
-      setStatus(`已加载 ${nodeIds().length} 个节点 · ${state.path}${state.staticMode ? '（静态模式）' : ''}`);
+  } catch (err) {
+    try { await deleteScript(id); } catch (e) { /* ignore */ }
+    if (prevActive) { try { await openScript(prevActive); } catch (e) { /* ignore */ } }
+    throw err;
+  }
+  return id;
+}
+
+async function openScript(id) {
+  if (state.staticMode) {
+    const store = readScriptStore();
+    if (!store.scripts[id]) throw new Error('脚本不存在');
+    store.activeId = id;
+    writeScriptStore(store);
+    return;
+  }
+  await fetchJSON('/api/scripts/open', { method: 'POST', body: { id } });
+}
+
+async function deleteScript(id) {
+  if (state.staticMode) {
+    const store = readScriptStore();
+    delete store.scripts[id];
+    if (store.activeId === id) store.activeId = null;
+    writeScriptStore(store);
+    return;
+  }
+  await fetchJSON('/api/scripts/delete', { method: 'POST', body: { id } });
+}
+
+/* --------------------------------------------------------- script tabs */
+
+function normalizeCenterTabId(id) {
+  if (!id || !DOCK_PANELS[id] || !DOCK_PANELS[id].tab) return null;
+  if (state.dock && panelZone(id) !== 'center') return null;
+  return id;
+}
+
+function defaultCenterTabId() {
+  const tabs = Object.keys(DOCK_PANELS).filter(id => DOCK_PANELS[id].tab && panelZone(id) === 'center');
+  return tabs.includes('tree') ? 'tree' : (tabs[0] || null);
+}
+
+function rememberCurrentScriptPage() {
+  if (!state.scriptMode || !state.currentScriptId || !state.dock) return;
+  const tab = state.openScripts.find(t => t.id === state.currentScriptId);
+  if (!tab) return;
+  const center = normalizeCenterTabId(state.dock.activeCenter);
+  if (center) tab.page = center;
+}
+
+function persistCurrentScriptPage() {
+  if (!state.scriptMode || !state.currentScriptId) return;
+  rememberCurrentScriptPage();
+  writeOpenScriptsStore();
+}
+
+function applyScriptPage(page, opts = {}) {
+  if (!state.dock) state.dock = defaultDockState();
+  const target = normalizeCenterTabId(page) || defaultCenterTabId();
+  if (!target) return null;
+  state.dock.activeCenter = target;
+  state.activeTab = target;
+  state.activePanel = target;
+  applyDockLayout();
+  saveDockState();
+  if (opts.remember) persistCurrentScriptPage();
+  if (opts.refresh) refreshTabContent(target);
+  return target;
+}
+
+function readOpenScriptsStore() {
+  try {
+    const raw = localStorage.getItem(OPEN_SCRIPTS_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== 'object' || !Array.isArray(obj.tabs)) return null;
+    const seen = new Set();
+    const tabs = [];
+    for (const t of obj.tabs) {
+      if (!t || typeof t.id !== 'string' || seen.has(t.id)) continue;
+      seen.add(t.id);
+      tabs.push({
+        id: t.id,
+        name: typeof t.name === 'string' ? t.name : t.id,
+        page: typeof t.page === 'string' ? t.page : null,
+      });
     }
+    return { activeId: typeof obj.activeId === 'string' ? obj.activeId : null, tabs };
+  } catch (e) {
+    return null;
+  }
+}
+
+function writeOpenScriptsStore() {
+  rememberCurrentScriptPage();
+  try {
+    localStorage.setItem(OPEN_SCRIPTS_KEY, JSON.stringify({
+      version: 1,
+      activeId: state.currentScriptId || null,
+      tabs: (state.openScripts || []).map(t => ({ id: t.id, name: t.name || t.id, page: t.page || null })),
+    }));
+  } catch (e) { /* ignore */ }
+}
+
+function tabHasUnsavedChanges(id) {
+  if (!id) return false;
+  if (id === state.currentScriptId) return hasUnsavedChanges();
+  const snap = state.tabSnapshots.get(id);
+  if (!snap) return false;
+  return Boolean(snap.dirty || snap.itemsDirty || snap.musicDirty || snap.achDirty || snap.hasPendingWholeDrafts);
+}
+
+function updateScriptTabDirtyUI() {
+  const bar = $('#scriptTabs');
+  if (!bar) return;
+  for (const node of $$('.script-tab', bar)) {
+    const dirty = tabHasUnsavedChanges(node.dataset.scriptId);
+    node.classList.toggle('dirty', dirty);
+    const dot = node.querySelector('.script-tab-dirty');
+    if (dot) dot.classList.toggle('hidden', !dirty);
+  }
+}
+
+function renderScriptTabs() {
+  const bar = $('#scriptTabBar');
+  const list = $('#scriptTabs');
+  if (!bar || !list) return;
+  bar.classList.toggle('hidden', !state.scriptMode);
+  if (!state.scriptMode) {
+    list.textContent = '';
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const tab of state.openScripts) {
+    const active = tab.id === state.currentScriptId;
+    const dirty = tabHasUnsavedChanges(tab.id);
+    const dotEl = el('span', { class: 'script-tab-dirty' + (dirty ? '' : ' hidden'), title: '未保存' });
+    const nameEl = el('span', { class: 'script-tab-name' }, tab.name || tab.id);
+    const closeBtn = el('button', {
+      class: 'script-tab-close',
+      type: 'button',
+      title: '关闭脚本标签页',
+      'aria-label': `关闭 ${tab.name || tab.id}`,
+    }, '×');
+    closeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeScriptTab(tab.id);
+    });
+    const node = el('div', {
+      class: `script-tab${active ? ' active' : ''}${dirty ? ' dirty' : ''}`,
+      role: 'tab',
+      tabindex: '0',
+      'aria-selected': active ? 'true' : 'false',
+      title: tab.name || tab.id,
+      dataset: { scriptId: tab.id },
+    }, dotEl, nameEl, closeBtn);
+    node.addEventListener('click', () => {
+      if (tab.id === state.currentScriptId) return;
+      switchScriptTab(tab.id).catch(err => toast(`切换脚本失败：${err.message}`, 'err'));
+    });
+    node.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        node.click();
+      }
+    });
+    frag.append(node);
+  }
+  list.replaceChildren(frag);
+}
+
+function captureScriptSnapshot() {
+  return {
+    dataJson: JSON.stringify(state.data),
+    layoutJson: JSON.stringify(state.layout),
+    varMetaJson: JSON.stringify(state.varMeta),
+    itemsJson: JSON.stringify(state.itemsData),
+    musicJson: JSON.stringify(state.musicData),
+    achJson: JSON.stringify(state.achData),
+    dirty: state.dirty,
+    itemsDirty: state.itemsDirty,
+    musicDirty: state.musicDirty,
+    achDirty: state.achDirty,
+    savedPlotJson: state.savedPlotJson,
+    savedItemsJson: state.savedItemsJson,
+    savedMusicJson: state.savedMusicJson,
+    savedAchJson: state.savedAchJson,
+    path: state.path,
+    absPath: state.absPath,
+    savedAt: state.savedAt,
+    selectedId: state.selectedId,
+    selectedItemIndex: state.selectedItemIndex,
+    selectedMusicIndex: state.selectedMusicIndex,
+    selectedAchIndex: state.selectedAchIndex,
+    varsSelected: state.varsSelected,
+    activeCenter: state.dock ? state.dock.activeCenter : null,
+    view: { ...state.view },
+    collapsedNodes: [...state.collapsedNodes],
+    history: deepClone(state.history),
+    historyIndex: state.historyIndex,
+    savedHistoryIndex: state.savedHistoryIndex,
+    historyMergeKey: state.historyMergeKey,
+    historyTime: state.historyTime,
+    wholeDraftsJson: JSON.stringify(state.wholeDrafts),
+    wholeDraftMeta: [...wholeDraftMeta.entries()].map(([k, v]) => [k, { ...v }]),
+    hasPendingWholeDrafts: hasPendingWholeDrafts(),
+  };
+}
+
+function saveActiveTabSnapshot() {
+  if (!state.scriptMode || !state.currentScriptId || !state.loaded) return;
+  state.tabSnapshots.set(state.currentScriptId, captureScriptSnapshot());
+}
+
+function restoreScriptSnapshot(snap) {
+  state.data = JSON.parse(snap.dataJson);
+  state.layout = JSON.parse(snap.layoutJson || '{}');
+  state.varMeta = JSON.parse(snap.varMetaJson || '{}');
+  state.itemsData = JSON.parse(snap.itemsJson || '{"items":[]}');
+  state.musicData = JSON.parse(snap.musicJson || '{"tracks":[]}');
+  state.achData = JSON.parse(snap.achJson || '{"achievements":[]}');
+  state.wholeDrafts = JSON.parse(snap.wholeDraftsJson || '{}');
+  wholeDraftMeta.clear();
+  for (const [k, v] of snap.wholeDraftMeta || []) wholeDraftMeta.set(k, v);
+  state.dirty = Boolean(snap.dirty);
+  state.itemsDirty = Boolean(snap.itemsDirty);
+  state.musicDirty = Boolean(snap.musicDirty);
+  state.achDirty = Boolean(snap.achDirty);
+  state.savedPlotJson = snap.savedPlotJson || JSON.stringify(state.data);
+  state.savedItemsJson = snap.savedItemsJson || JSON.stringify(state.itemsData);
+  state.savedMusicJson = snap.savedMusicJson || JSON.stringify(state.musicData);
+  state.savedAchJson = snap.savedAchJson || JSON.stringify(state.achData);
+  state.path = snap.path || 'plot.json';
+  state.absPath = snap.absPath || '';
+  state.savedAt = snap.savedAt || '';
+  state.selectedId = snap.selectedId && getNode(snap.selectedId) ? snap.selectedId : null;
+  const itemCount = itemList().length;
+  state.selectedItemIndex = itemCount
+    ? clamp(Number.isFinite(snap.selectedItemIndex) ? snap.selectedItemIndex : 0, 0, itemCount - 1)
+    : -1;
+  const trackCount = musicTracks().length;
+  state.selectedMusicIndex = trackCount
+    ? clamp(Number.isFinite(snap.selectedMusicIndex) ? snap.selectedMusicIndex : 0, 0, trackCount - 1)
+    : -1;
+  const achCount = achievementsList().length;
+  state.selectedAchIndex = achCount
+    ? clamp(Number.isFinite(snap.selectedAchIndex) ? snap.selectedAchIndex : 0, 0, achCount - 1)
+    : -1;
+  state.varsSelected = snap.varsSelected || null;
+  if (snap.view && typeof snap.view === 'object') {
+    state.view = {
+      x: Number.isFinite(Number(snap.view.x)) ? Number(snap.view.x) : state.view.x,
+      y: Number.isFinite(Number(snap.view.y)) ? Number(snap.view.y) : state.view.y,
+      k: Number.isFinite(Number(snap.view.k)) && Number(snap.view.k) > 0 ? Number(snap.view.k) : state.view.k,
+    };
+  }
+  state.collapsedNodes = new Set(Array.isArray(snap.collapsedNodes) ? snap.collapsedNodes : []);
+  state.history = Array.isArray(snap.history) ? deepClone(snap.history) : [];
+  state.historyIndex = Number.isInteger(snap.historyIndex) ? snap.historyIndex : -1;
+  state.savedHistoryIndex = Number.isInteger(snap.savedHistoryIndex) ? snap.savedHistoryIndex : -1;
+  state.historyMergeKey = snap.historyMergeKey || '';
+  state.historyTime = Number(snap.historyTime) || 0;
+  applyScriptPage(snap.activeCenter || defaultCenterTabId());
+  state.loaded = true;
+  state.issues = [];
+  state.nodeIssues = new Map();
+  state.searchHits.clear();
+  state.segmentEdit = null;
+  state.rowOpen.clear();
+  state.randomOpen.clear();
+  pruneCollapsedNodes();
+  ensurePositions(false);
+  validateAll();
+  renderAllDerived();
+  renderTree();
+  renderInspector();
+  updateSelInfo();
+  updateHistoryButtons();
+  updateChrome();
+}
+
+async function refreshScriptsMeta() {
+  try {
+    const info = await listScripts();
+    state.scripts = Array.isArray(info.scripts) ? info.scripts : [];
+    for (const tab of state.openScripts) {
+      const meta = state.scripts.find(s => s.id === tab.id);
+      if (meta && meta.name) tab.name = meta.name;
+    }
+    if (state.currentScriptId) {
+      const meta = state.scripts.find(s => s.id === state.currentScriptId);
+      if (meta && meta.name) state.scriptName = meta.name;
+    }
+    renderScriptTabs();
     updatePathUI();
+  } catch (e) { /* ignore */ }
+}
+
+async function fetchScriptBundle(id) {
+  if (state.staticMode) {
+    const store = readScriptStore();
+    const rec = store.scripts[id];
+    if (!rec) throw new Error('脚本不存在');
+    return {
+      scriptId: id,
+      scriptName: rec.name || '未命名脚本',
+      plot: {
+        data: normalizePlotData(rec.plot),
+        path: rec.name || '未命名脚本',
+        savedAt: rec.updatedAt ? new Date(rec.updatedAt).toLocaleTimeString('zh-CN', { hour12: false }) : '',
+      },
+      ws: rec.workspace && typeof rec.workspace === 'object'
+        ? {
+          layout: rec.workspace.layout && typeof rec.workspace.layout === 'object' ? rec.workspace.layout : {},
+          varMeta: rec.workspace.varMeta && typeof rec.workspace.varMeta === 'object' ? rec.workspace.varMeta : {},
+        }
+        : { layout: {}, varMeta: {} },
+      itemsData: validateItemsData(rec.items || blankItemsData()),
+      musicData: validateMusicData(rec.music || blankMusicData()),
+      achData: validateAchievementsData(rec.achievements || blankAchData()),
+    };
+  }
+  const meta = state.scripts.find(s => s.id === id);
+  const tab = state.openScripts.find(t => t.id === id);
+  const plot = await fetchJSON('/api/plot');
+  let ws = { layout: {}, varMeta: {} };
+  try { ws = await fetchJSON('/api/workspace'); } catch (e) { /* ignore */ }
+  const items = await fetchJSON('/api/items');
+  const music = await fetchJSON('/api/music');
+  const ach = await fetchJSON('/api/achievements');
+  return {
+    scriptId: id,
+    scriptName: (meta && meta.name) || (tab && tab.name) || state.scriptName || id,
+    plot,
+    ws,
+    itemsData: validateItemsData(items.data),
+    musicData: validateMusicData(music.data),
+    achData: validateAchievementsData(ach.data),
+  };
+}
+
+function applyScriptBundle(bundle, opts = {}) {
+  const plot = bundle.plot || {};
+  const ws = bundle.ws || { layout: {}, varMeta: {} };
+  state.currentScriptId = bundle.scriptId || null;
+  state.scriptName = bundle.scriptName || '';
+  setEmptyScriptVisible(false);
+  state.itemsData = bundle.itemsData || blankItemsData();
+  state.musicData = bundle.musicData || blankMusicData();
+  state.achData = bundle.achData || blankAchData();
+  state.itemsDirty = false;
+  state.musicDirty = false;
+  state.achDirty = false;
+  state.selectedItemIndex = itemList().length ? 0 : -1;
+  state.selectedMusicIndex = musicTracks().length ? 0 : -1;
+  state.selectedAchIndex = achievementsList().length ? 0 : -1;
+  const data = plot.data || blankPlotData();
+  if (!data.nodes || typeof data.nodes !== 'object' || Array.isArray(data.nodes)) data.nodes = {};
+  if (typeof data.start_node !== 'string') data.start_node = Object.keys(data.nodes)[0] || '';
+  state.data = data;
+  pruneCollapsedNodes();
+  state.path = plot.path || 'plot.json';
+  state.absPath = plot.absPath || '';
+  state.savedAt = plot.savedAt || '';
+  state.layout = ws.layout && typeof ws.layout === 'object' ? ws.layout : {};
+  state.varMeta = ws.varMeta && typeof ws.varMeta === 'object' ? ws.varMeta : {};
+  state.selectedId = null;
+  state.searchHits.clear();
+  state.issues = [];
+  state.nodeIssues = new Map();
+  state.dirty = false;
+  state.wholeDrafts = {};
+  wholeDraftMeta.clear();
+  state.savedPlotJson = JSON.stringify(state.data);
+  state.savedItemsJson = JSON.stringify(state.itemsData);
+  state.savedMusicJson = JSON.stringify(state.musicData);
+  state.savedAchJson = JSON.stringify(state.achData);
+  if (opts.page !== undefined) applyScriptPage(opts.page);
+  state.loaded = true;
+  state.segmentEdit = null;
+  state.rowOpen.clear();
+  state.randomOpen.clear();
+  ensurePositions(false);
+  validateAll();
+  renderAllDerived();
+  renderTree();
+  renderInspector();
+  if (opts.fitView !== false) fitViewToNodes();
+  resetHistory('加载');
+  updatePathUI();
+  updateChrome();
+}
+
+async function openCreatedScriptTab(id, name) {
+  let tab = state.openScripts.find(t => t.id === id);
+  if (!tab) {
+    tab = { id, name: name || id, page: 'tree' };
+    state.openScripts.push(tab);
+  } else if (name) {
+    tab.name = name;
+  }
+  if (!tab.page) tab.page = 'tree';
+  const info = await listScripts();
+  state.scripts = Array.isArray(info.scripts) ? info.scripts : [];
+  state.currentScriptId = id;
+  state.scriptName = tab.name;
+  state.tabSnapshots.delete(id);
+  const bundle = await fetchScriptBundle(id);
+  applyScriptBundle(bundle, { fitView: true, page: tab.page || 'tree' });
+  tab.name = state.scriptName || tab.name;
+  setEmptyScriptVisible(false);
+  renderScriptTabs();
+  updatePathUI();
+  writeOpenScriptsStore();
+}
+
+function removeOpenScriptEntry(id) {
+  state.openScripts = state.openScripts.filter(t => t.id !== id);
+  state.tabSnapshots.delete(id);
+}
+
+async function afterScriptDeleted(id, wasActive) {
+  removeOpenScriptEntry(id);
+  if (!wasActive) {
+    renderScriptTabs();
+    updatePathUI();
+    writeOpenScriptsStore();
+    return;
+  }
+  cancelScheduledWorkspaceSave();
+  state.currentScriptId = null;
+  state.scriptName = '';
+  const next = state.openScripts[0] || null;
+  if (next) {
+    try {
+      await switchScriptTab(next.id);
+    } catch (err) {
+      toast(`切换脚本失败：${err.message}`, 'err');
+      resetEditorToEmpty();
+      setEmptyScriptVisible(true);
+      renderScriptTabs();
+      updatePathUI();
+      writeOpenScriptsStore();
+    }
+  } else {
+    resetEditorToEmpty();
+    setEmptyScriptVisible(true);
+    renderScriptTabs();
+    updatePathUI();
+    writeOpenScriptsStore();
+  }
+}
+
+async function switchScriptTab(id) {
+  const target = state.openScripts.find(t => t.id === id);
+  if (!target) return;
+  if (id === state.currentScriptId) {
+    updatePathUI();
+    return;
+  }
+  const prevId = state.currentScriptId;
+  if (prevId && state.loaded) {
+    await saveWorkspaceNow();
+    rememberCurrentScriptPage();
+    saveActiveTabSnapshot();
+  }
+  await openScript(id);
+  state.currentScriptId = id;
+  state.scriptName = target.name || id;
+  const snap = state.tabSnapshots.get(id);
+  if (snap) {
+    restoreScriptSnapshot(snap);
+    setEmptyScriptVisible(false);
+    renderScriptTabs();
+    updatePathUI();
+    writeOpenScriptsStore();
+    setStatus(`已切换到脚本「${state.scriptName}」`);
+  } else {
+    const bundle = await fetchScriptBundle(id);
+    applyScriptBundle(bundle, { fitView: true, page: target.page || 'tree' });
+    setEmptyScriptVisible(false);
+    renderScriptTabs();
+    updatePathUI();
+    writeOpenScriptsStore();
+    setStatus(`已打开脚本「${state.scriptName}」· ${nodeIds().length} 个节点${state.staticMode ? '（浏览器本地）' : ''}`);
+  }
+}
+
+async function openScriptTab(id, opts = {}) {
+  const meta = state.scripts.find(s => s.id === id);
+  let tab = state.openScripts.find(t => t.id === id);
+  if (!tab) {
+    tab = { id, name: opts.name || (meta && meta.name) || id, page: opts.page || null };
+    state.openScripts.push(tab);
+  } else if (opts.name) {
+    tab.name = opts.name;
+  } else if (meta && meta.name) {
+    tab.name = meta.name;
+  }
+  if (state.currentScriptId === id) {
+    renderScriptTabs();
+    updatePathUI();
+    writeOpenScriptsStore();
+    return;
+  }
+  await switchScriptTab(id);
+}
+
+async function closeScriptTab(id) {
+  const idx = state.openScripts.findIndex(t => t.id === id);
+  if (idx < 0) return;
+  const tab = state.openScripts[idx];
+  if (tabHasUnsavedChanges(id)) {
+    const ok = await askConfirm('关闭脚本', `脚本「${tab.name}」有未保存的修改，关闭标签页会丢弃它们。是否继续？`, '关闭', true);
+    if (!ok) return;
+  }
+  const wasActive = id === state.currentScriptId;
+  if (wasActive) {
+    await saveWorkspaceNow();
+    cancelScheduledWorkspaceSave();
+  }
+  state.openScripts.splice(idx, 1);
+  state.tabSnapshots.delete(id);
+  if (!wasActive) {
+    renderScriptTabs();
+    writeOpenScriptsStore();
+    setStatus(`已关闭脚本「${tab.name}」`);
+    return;
+  }
+  state.currentScriptId = null;
+  state.scriptName = '';
+  const next = state.openScripts[Math.min(idx, state.openScripts.length - 1)] || null;
+  if (next) {
+    try {
+      await switchScriptTab(next.id);
+      setStatus(`已关闭脚本「${tab.name}」，切换到「${state.scriptName}」`);
+    } catch (err) {
+      toast(`切换脚本失败：${err.message}`, 'err');
+    }
+  } else {
+    resetEditorToEmpty();
+    setEmptyScriptVisible(true);
+    renderScriptTabs();
+    updatePathUI();
+    writeOpenScriptsStore();
+    setStatus('尚未打开脚本：点击「新建脚本」或「打开脚本」开始');
+  }
+}
+
+async function loadScriptTabsOnStart() {
+  let scriptsMeta = [];
+  let serverActive = null;
+  if (state.staticMode) {
+    const store = migrateLegacyStaticStore();
+    scriptsMeta = staticScriptList(store);
+    serverActive = store.activeId || null;
+  } else {
+    const list = await fetchJSON('/api/scripts');
+    scriptsMeta = Array.isArray(list.scripts) ? list.scripts : [];
+    serverActive = list.active || null;
+  }
+  state.scripts = scriptsMeta;
+  const byId = new Map(scriptsMeta.map(s => [s.id, s]));
+  const persisted = readOpenScriptsStore();
+  let open;
+  if (persisted) {
+    open = persisted.tabs
+      .filter(t => byId.has(t.id))
+      .map(t => ({ id: t.id, name: byId.get(t.id).name || t.name || t.id, page: t.page || null }));
+  } else {
+    open = serverActive && byId.has(serverActive)
+      ? [{ id: serverActive, name: byId.get(serverActive).name || serverActive, page: null }]
+      : [];
+  }
+  const openIds = new Set(open.map(t => t.id));
+  let activeId = null;
+  if (open.length) {
+    if (persisted && persisted.activeId && openIds.has(persisted.activeId)) activeId = persisted.activeId;
+    else if (serverActive && openIds.has(serverActive)) activeId = serverActive;
+    else activeId = open[0].id;
+  }
+  state.openScripts = open;
+  state.tabSnapshots = new Map();
+  if (!activeId) {
+    state.currentScriptId = null;
+    state.scriptName = '';
+    resetEditorToEmpty();
+    state.scripts = scriptsMeta;
+    setEmptyScriptVisible(true);
+    renderScriptTabs();
+    updatePathUI();
+    writeOpenScriptsStore();
+    setStatus('尚未打开脚本：点击「新建脚本」或「打开脚本」开始');
+    return;
+  }
+  const activeTab = open.find(t => t.id === activeId);
+  state.currentScriptId = activeId;
+  state.scriptName = (activeTab && activeTab.name) || (byId.get(activeId) && byId.get(activeId).name) || activeId;
+  if (serverActive !== activeId) await openScript(activeId);
+  const bundle = await fetchScriptBundle(activeId);
+  const initialPage = activeTab?.page || (state.dock && state.dock.activeCenter) || 'tree';
+  applyScriptBundle(bundle, { fitView: true, page: initialPage });
+  setEmptyScriptVisible(false);
+  renderScriptTabs();
+  updatePathUI();
+  writeOpenScriptsStore();
+  setStatus(`已打开脚本「${state.scriptName}」· ${nodeIds().length} 个节点${state.staticMode ? '（浏览器本地）' : ''}`);
+}
+
+async function reloadCurrentScriptTab() {
+  if (!state.scriptMode || !state.currentScriptId) {
+    await loadPlot();
+    return;
+  }
+  const id = state.currentScriptId;
+  const page = (state.dock && state.dock.activeCenter) || 'tree';
+  cancelScheduledWorkspaceSave();
+  state.tabSnapshots.delete(id);
+  await openScript(id);
+  await refreshScriptsMeta();
+  const bundle = await fetchScriptBundle(id);
+  applyScriptBundle(bundle, { fitView: true, page });
+  setEmptyScriptVisible(false);
+  renderScriptTabs();
+  updatePathUI();
+  writeOpenScriptsStore();
+  setStatus(`已打开脚本「${state.scriptName}」· ${nodeIds().length} 个节点${state.staticMode ? '（浏览器本地）' : ''}`);
+}
+
+async function loadPlot() {
+  const endActivity = beginActivity('加载脚本…');
+  try {
+    await detectMode();
+    if (state.scriptMode) {
+      await loadScriptTabsOnStart();
+      return;
+    }
+    const plot = await fetchJSON('/api/plot');
+    let ws = { layout: {}, varMeta: {} };
+    try { ws = await fetchJSON('/api/workspace'); } catch (e) { /* ignore */ }
+    const items = await fetchJSON('/api/items');
+    const music = await fetchJSON('/api/music');
+    const ach = await fetchJSON('/api/achievements');
+    state.scripts = [];
+    state.openScripts = [];
+    state.tabSnapshots = new Map();
+    state.currentScriptId = null;
+    state.scriptName = '';
+    applyScriptBundle({
+      plot,
+      ws,
+      scriptId: null,
+      scriptName: '',
+      itemsData: validateItemsData(items.data),
+      musicData: validateMusicData(music.data),
+      achData: validateAchievementsData(ach.data),
+    }, { fitView: true });
+    setStatus(`已加载 ${nodeIds().length} 个节点 · ${state.path}${state.staticMode ? '（静态模式）' : ''}`);
   } catch (err) {
     setStatus('加载失败');
-    toast(`加载 plot.json 失败：${err.message}`, 'err');
+    toast(`加载脚本失败：${err.message}`, 'err');
   } finally {
     endActivity();
   }
@@ -9351,6 +10471,12 @@ function toggleMenu(menuId, btnId) {
 function bindEvents() {
   // topbar
   $('#btnSave').addEventListener('click', saveAll);
+  $('#btnNewScript').addEventListener('click', openNewScriptModal);
+  $('#btnOpenScript').addEventListener('click', openOpenScriptModal);
+  const btnNewScriptTab = $('#btnNewScriptTab');
+  if (btnNewScriptTab) btnNewScriptTab.addEventListener('click', openNewScriptModal);
+  $('#btnNewScriptEmpty').addEventListener('click', openNewScriptModal);
+  $('#btnOpenScriptEmpty').addEventListener('click', openOpenScriptModal);
   $('#btnItemAdd').addEventListener('click', addItem);
   $('#btnItemSave').addEventListener('click', saveItems);
   $('#btnItemImport').addEventListener('click', () => $('#itemFileInput').click());
@@ -9393,7 +10519,7 @@ function bindEvents() {
       const ok = await askConfirm('重新加载', msg, '丢弃并重新加载', true);
       if (!ok) return;
     }
-    await loadPlot();
+    await reloadCurrentScriptTab();
     toast(state.staticMode ? '已重新加载' : '已从磁盘重新加载', 'ok');
   });
   $('#btnImport').addEventListener('click', openImportModal);

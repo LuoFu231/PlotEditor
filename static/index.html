@@ -8,7 +8,7 @@
   <meta http-equiv="Expires" content="0">
   <title>PlotEditor · 剧情编辑器</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="static/style.css?v=20261220-1435">
+  <link rel="stylesheet" href="static/style.css?v=20261220-1550">
 </head>
 <body>
   <header id="topbar">
@@ -21,14 +21,17 @@
         </div>
       </div>
       <div class="top-quick" role="toolbar" aria-label="快捷操作">
+        <button id="btnNewScript" class="btn ghost small hidden" title="新建脚本" type="button">新建脚本</button>
+        <button id="btnOpenScript" class="btn ghost small hidden" title="打开脚本" type="button">打开脚本</button>
+        <span class="vs-toolbar__sep" aria-hidden="true"></span>
         <button id="btnUndo" class="btn ghost icon-btn" title="撤回 (Ctrl+Z)" aria-label="撤回" disabled><span class="css-icon icon-undo"></span></button>
         <button id="btnRedo" class="btn ghost icon-btn" title="回退 / 重做 (Ctrl+Y)" aria-label="回退" disabled><span class="css-icon icon-redo"></span></button>
         <span class="vs-toolbar__sep" aria-hidden="true"></span>
         <button id="btnSave" class="btn primary icon-btn" title="保存剧情、道具与音乐 (Ctrl+S)" aria-label="保存"><span class="css-icon icon-save"></span></button>
         <span class="vs-toolbar__sep" aria-hidden="true"></span>
         <button id="btnPreview" class="btn ghost icon-btn" title="预览节点（模拟游戏内播放）" aria-label="预览节点"><span class="css-icon icon-preview"></span></button>
-        <button id="btnImport" class="btn ghost icon-btn" title="导入 plot.json" aria-label="导入 plot.json"><span class="css-icon icon-import"></span></button>
-        <button id="btnExport" class="btn ghost icon-btn" title="导出 plot.json" aria-label="导出 plot.json"><span class="css-icon icon-export"></span></button>
+        <button id="btnImport" class="btn ghost icon-btn" title="导入脚本（选择脚本文件夹）" aria-label="导入脚本"><span class="css-icon icon-import"></span></button>
+        <button id="btnExport" class="btn ghost icon-btn" title="导出脚本（写入脚本文件夹）" aria-label="导出脚本"><span class="css-icon icon-export"></span></button>
         <span class="vs-toolbar__sep" aria-hidden="true"></span>
         <button id="btnRefresh" class="btn ghost icon-btn" title="从磁盘重新加载" aria-label="从磁盘重新加载"><span class="css-icon icon-refresh"></span></button>
         <button id="btnTheme" class="btn ghost icon-btn" title="切换主题" aria-label="切换主题"><span class="css-icon icon-theme"></span></button>
@@ -53,7 +56,11 @@
         <div id="dockLeft" class="dock-area dock-left hidden"></div>
         <div id="dockLeftSplit" class="dock-splitter vertical hidden" title="拖动调整左侧宽度（双击恢复默认）"></div>
         <div id="dockCenter" class="dock-center">
-          <nav id="tabs" class="vs-tabs">
+          <div id="scriptTabBar" class="script-tabs-bar hidden">
+            <nav id="scriptTabs" class="script-tabs" role="tablist" aria-label="已打开的脚本"></nav>
+            <button id="btnNewScriptTab" class="script-tab-add" type="button" title="新建脚本" aria-label="新建脚本">＋</button>
+          </div>
+          <nav id="tabs" class="vs-tabs panel-tabs">
             <button class="tab active" data-tab="tree">剧情树</button>
             <button class="tab" data-tab="items">道具</button>
             <button class="tab" data-tab="music">音乐</button>
@@ -329,6 +336,17 @@
         <div id="dockDropHint" class="dock-drop-hint hidden"></div>
       </div>
     </div>
+    <div id="scriptEmpty" class="script-empty hidden">
+      <div class="script-empty-card">
+        <div class="script-empty-mark">＋</div>
+        <h2>还没有打开脚本</h2>
+        <p>新建一个空白脚本，或打开已有的脚本继续编辑。</p>
+        <div class="script-empty-actions">
+          <button id="btnNewScriptEmpty" class="btn primary" type="button">新建脚本</button>
+          <button id="btnOpenScriptEmpty" class="btn" type="button">打开脚本</button>
+        </div>
+      </div>
+    </div>
   </main>
 
   <footer id="statusbar">
@@ -358,6 +376,6 @@
     </div>
   </div>
 
-  <script src="static/app.js?v=20261220-1435"></script>
+  <script src="static/app.js?v=20261220-1550"></script>
 </body>
 </html>

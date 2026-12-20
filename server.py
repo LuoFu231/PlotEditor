@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import sys
 import threading
@@ -35,6 +36,7 @@ MUSIC_PATH = DATA_DIR / "music.json"
 ACHIEVEMENTS_PATH = DATA_DIR / "achievements.json"
 
 PLOT_PATH = DEFAULT_PLOT
+SINGLE_MODE = False
 LOCK = threading.Lock()
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -295,6 +297,198 @@ def workspace_entry() -> dict:
     }
 
 
+# ---------- 多脚本管理 ----------
+
+SCRIPT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+SCRIPT_FILES = ("plot.json", "items.json", "music.json", "achievements.json")
+
+
+def scripts_dir() -> Path:
+    return DATA_DIR / "scripts"
+
+
+def scripts_index_path() -> Path:
+    return scripts_dir() / "index.json"
+
+
+def script_dir(script_id: str) -> Path:
+    if not isinstance(script_id, str) or not SCRIPT_ID_RE.fullmatch(script_id):
+        raise ValueError("脚本 id 不合法")
+    return scripts_dir() / script_id
+
+
+def write_plain_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, ensure_ascii=False, indent=2).replace("\r\n", "\n").replace("\n", "\r\n")
+    path.write_bytes(("\ufeff" + text).encode("utf-8"))
+
+
+def ensure_script_files(folder: Path) -> None:
+    defaults = {
+        "plot.json": {"start_node": "", "nodes": {}},
+        "items.json": {"items": []},
+        "music.json": {"tracks": [], "default_track": 0},
+        "achievements.json": {"achievements": []},
+    }
+    for fname, data in defaults.items():
+        p = folder / fname
+        if not p.is_file():
+            write_plain_json(p, data)
+
+
+def read_scripts_index() -> dict:
+    index_file = scripts_index_path()
+    if not index_file.is_file():
+        return {"version": 1, "active": None, "scripts": []}
+    try:
+        data = json.loads(index_file.read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict) and isinstance(data.get("scripts"), list):
+            scripts = [
+                s for s in data["scripts"]
+                if isinstance(s, dict) and isinstance(s.get("id"), str) and SCRIPT_ID_RE.fullmatch(s["id"])
+            ]
+            active = data.get("active") if isinstance(data.get("active"), str) else None
+            return {"version": 1, "active": active, "scripts": scripts}
+    except Exception:
+        pass
+    return {"version": 1, "active": None, "scripts": []}
+
+
+def write_scripts_index(index: dict) -> None:
+    folder = scripts_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    target = scripts_index_path()
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def script_summary(entry: dict) -> dict:
+    sid = entry.get("id")
+    node_count = 0
+    try:
+        plot_file = script_dir(sid) / "plot.json"
+        if plot_file.is_file():
+            node_count = len(read_plot(plot_file).get("nodes", {}))
+    except Exception:
+        node_count = 0
+    return {
+        "id": sid,
+        "name": entry.get("name") or sid,
+        "createdAt": entry.get("createdAt") or "",
+        "updatedAt": entry.get("updatedAt") or "",
+        "nodeCount": node_count,
+    }
+
+
+def apply_script_paths(script_id) -> None:
+    global PLOT_PATH, ITEMS_PATH, MUSIC_PATH, ACHIEVEMENTS_PATH
+    if SINGLE_MODE:
+        return
+    base = script_dir(script_id) if script_id else (scripts_dir() / "_none")
+    PLOT_PATH = base / "plot.json"
+    ITEMS_PATH = base / "items.json"
+    MUSIC_PATH = base / "music.json"
+    ACHIEVEMENTS_PATH = base / "achievements.json"
+
+
+def sync_active_script() -> dict:
+    if SINGLE_MODE:
+        return {"version": 1, "active": None, "scripts": []}
+    index = read_scripts_index()
+    active = index.get("active")
+    if active:
+        try:
+            if not script_dir(active).is_dir():
+                active = None
+        except ValueError:
+            active = None
+    apply_script_paths(active)
+    index["active"] = active
+    return index
+
+
+def new_script_id() -> str:
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    while True:
+        sid = f"{stamp}-{secrets.token_hex(2)}"
+        if not (scripts_dir() / sid).exists():
+            return sid
+
+
+def create_script_record(name: str, example: bool = False) -> dict:
+    clean = (name or "").strip() or "未命名脚本"
+    sid = new_script_id()
+    folder = script_dir(sid)
+    folder.mkdir(parents=True, exist_ok=False)
+    if example and EXAMPLE_DIR.is_dir():
+        for fname in SCRIPT_FILES:
+            src = EXAMPLE_DIR / fname
+            if src.is_file():
+                shutil.copy2(src, folder / fname)
+    ensure_script_files(folder)
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    entry = {"id": sid, "name": clean, "createdAt": now, "updatedAt": now}
+    index = read_scripts_index()
+    index["scripts"].append(entry)
+    index["active"] = sid
+    write_scripts_index(index)
+    return entry
+
+
+def delete_script_record(script_id: str) -> dict:
+    index = read_scripts_index()
+    before = len(index["scripts"])
+    index["scripts"] = [e for e in index["scripts"] if e.get("id") != script_id]
+    if len(index["scripts"]) == before:
+        raise ValueError("脚本不存在")
+    folder = script_dir(script_id)
+    if folder.is_dir():
+        shutil.rmtree(folder, ignore_errors=True)
+    if index.get("active") == script_id:
+        index["active"] = None
+    write_scripts_index(index)
+    return index
+
+
+def touch_active_script() -> None:
+    if SINGLE_MODE:
+        return
+    index = read_scripts_index()
+    active = index.get("active")
+    if not active:
+        return
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    for entry in index["scripts"]:
+        if entry.get("id") == active:
+            entry["updatedAt"] = now
+            write_scripts_index(index)
+            return
+
+
+def migrate_legacy_data() -> None:
+    if scripts_index_path().is_file():
+        return
+    legacy_plot = DATA_DIR / "plot.json"
+    if not legacy_plot.is_file():
+        return
+    sid = new_script_id()
+    folder = script_dir(sid)
+    folder.mkdir(parents=True, exist_ok=False)
+    for fname in SCRIPT_FILES:
+        src = DATA_DIR / fname
+        if src.is_file():
+            shutil.move(str(src), str(folder / fname))
+    ensure_script_files(folder)
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    index = {
+        "version": 1,
+        "active": sid,
+        "scripts": [{"id": sid, "name": "默认脚本", "createdAt": now, "updatedAt": now}],
+    }
+    write_scripts_index(index)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "PlotEditor/0.1"
 
@@ -362,10 +556,24 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         route = parsed.path
         if route == "/api/health":
-            self._json(200, {"ok": True, "name": "plot-editor"})
+            self._json(200, {"ok": True, "name": "plot-editor", "scriptMode": not SINGLE_MODE})
+            return
+        if route == "/api/scripts":
+            with LOCK:
+                if SINGLE_MODE:
+                    self._json(200, {"ok": True, "singleMode": True, "active": None, "scripts": []})
+                    return
+                index = sync_active_script()
+                self._json(200, {
+                    "ok": True,
+                    "singleMode": False,
+                    "active": index.get("active"),
+                    "scripts": [script_summary(e) for e in index["scripts"]],
+                })
             return
         if route == "/api/plot":
             with LOCK:
+                sync_active_script()
                 try:
                     data = read_plot(PLOT_PATH)
                 except FileNotFoundError:
@@ -386,6 +594,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route == "/api/items":
             with LOCK:
+                sync_active_script()
                 try:
                     data = read_items()
                 except Exception as exc:
@@ -395,6 +604,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route == "/api/music":
             with LOCK:
+                sync_active_script()
                 try:
                     data = read_music()
                 except Exception as exc:
@@ -404,6 +614,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route == "/api/achievements":
             with LOCK:
+                sync_active_script()
                 try:
                     data = read_achievements()
                 except Exception as exc:
@@ -413,6 +624,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route == "/api/workspace":
             with LOCK:
+                sync_active_script()
                 try:
                     entry = workspace_entry()
                 except Exception as exc:
@@ -434,11 +646,90 @@ class Handler(BaseHTTPRequestHandler):
             self._error(400, f"请求不是合法 JSON：{exc}")
             return
 
+        if route == "/api/scripts":
+            if SINGLE_MODE:
+                self._error(400, "当前为单文件模式，不支持多脚本")
+                return
+            name = body.get("name")
+            if not isinstance(name, str) or not name.strip():
+                self._error(400, "脚本名称不能为空")
+                return
+            example = bool(body.get("example"))
+            with LOCK:
+                try:
+                    entry = create_script_record(name, example)
+                except Exception as exc:
+                    self._error(500, f"新建脚本失败：{exc}")
+                    return
+                index = read_scripts_index()
+                self._json(200, {
+                    "ok": True,
+                    "script": script_summary(entry),
+                    "active": index.get("active"),
+                    "scripts": [script_summary(e) for e in index["scripts"]],
+                })
+            return
+
+        if route == "/api/scripts/open":
+            if SINGLE_MODE:
+                self._error(400, "当前为单文件模式，不支持多脚本")
+                return
+            sid = body.get("id")
+            if not isinstance(sid, str) or not sid:
+                self._error(400, "缺少脚本 id")
+                return
+            with LOCK:
+                try:
+                    index = read_scripts_index()
+                    target = next((e for e in index["scripts"] if e.get("id") == sid), None)
+                    if not target or not script_dir(sid).is_dir():
+                        self._error(404, "脚本不存在")
+                        return
+                    index["active"] = sid
+                    write_scripts_index(index)
+                    sync_active_script()
+                    self._json(200, {
+                        "ok": True,
+                        "script": script_summary(target),
+                        "active": sid,
+                        "scripts": [script_summary(e) for e in index["scripts"]],
+                    })
+                except Exception as exc:
+                    self._error(400, f"打开脚本失败：{exc}")
+            return
+
+        if route == "/api/scripts/delete":
+            if SINGLE_MODE:
+                self._error(400, "当前为单文件模式，不支持多脚本")
+                return
+            sid = body.get("id")
+            if not isinstance(sid, str) or not sid:
+                self._error(400, "缺少脚本 id")
+                return
+            with LOCK:
+                try:
+                    index = delete_script_record(sid)
+                except Exception as exc:
+                    self._error(400, f"删除脚本失败：{exc}")
+                    return
+                sync_active_script()
+                self._json(200, {
+                    "ok": True,
+                    "active": index.get("active"),
+                    "scripts": [script_summary(e) for e in index["scripts"]],
+                })
+            return
+
         if route == "/api/plot":
             with LOCK:
+                active = sync_active_script().get("active")
+                if not SINGLE_MODE and not active:
+                    self._error(400, "尚未打开脚本")
+                    return
                 try:
                     data = body.get("data")
                     write_plot(PLOT_PATH, data)
+                    touch_active_script()
                     saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
                 except Exception as exc:
                     self._error(500, f"保存失败：{exc}")
@@ -448,8 +739,13 @@ class Handler(BaseHTTPRequestHandler):
 
         if route == "/api/items":
             with LOCK:
+                active = sync_active_script().get("active")
+                if not SINGLE_MODE and not active:
+                    self._error(400, "尚未打开脚本")
+                    return
                 try:
                     write_items(body.get("data"))
+                    touch_active_script()
                     saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
                 except Exception as exc:
                     self._error(400, f"保存 items.json 失败：{exc}")
@@ -459,8 +755,13 @@ class Handler(BaseHTTPRequestHandler):
 
         if route == "/api/music":
             with LOCK:
+                active = sync_active_script().get("active")
+                if not SINGLE_MODE and not active:
+                    self._error(400, "尚未打开脚本")
+                    return
                 try:
                     write_music(body.get("data"))
+                    touch_active_script()
                     saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
                 except Exception as exc:
                     self._error(400, f"保存 music.json 失败：{exc}")
@@ -470,8 +771,13 @@ class Handler(BaseHTTPRequestHandler):
 
         if route == "/api/achievements":
             with LOCK:
+                active = sync_active_script().get("active")
+                if not SINGLE_MODE and not active:
+                    self._error(400, "尚未打开脚本")
+                    return
                 try:
                     write_achievements(body.get("data"))
+                    touch_active_script()
                     saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
                 except Exception as exc:
                     self._error(400, f"保存 achievements.json 失败：{exc}")
@@ -481,6 +787,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if route == "/api/workspace":
             with LOCK:
+                active = sync_active_script().get("active")
+                if not SINGLE_MODE and not active:
+                    self._error(400, "尚未打开脚本")
+                    return
                 try:
                     ws = read_workspace()
                     key = plot_key(PLOT_PATH)
@@ -552,34 +862,43 @@ def find_free_port(start: int) -> int:
 
 
 def main() -> int:
-    global PLOT_PATH, DATA_DIR, DEFAULT_PLOT, ITEMS_PATH, MUSIC_PATH, ACHIEVEMENTS_PATH
+    global PLOT_PATH, DATA_DIR, DEFAULT_PLOT, ITEMS_PATH, MUSIC_PATH, ACHIEVEMENTS_PATH, SINGLE_MODE
     parser = argparse.ArgumentParser(description="PlotEditor · plot.json 可视化剧情编辑器")
-    parser.add_argument("--plot", default=None, help="要编辑的 plot.json 路径（默认 data/plot.json）")
-    parser.add_argument("--data-dir", default=None, help="items.json / music.json / achievements.json 所在目录（默认与 plot.json 同目录）")
+    parser.add_argument("--plot", default=None, help="单文件模式：只编辑指定的 plot.json（默认多脚本模式）")
+    parser.add_argument("--data-dir", default=None, help="数据目录（默认 data/；单文件模式下为 plot.json 同目录）")
     parser.add_argument("--port", type=int, default=8765, help="本地服务端口（默认 8765，占用时自动顺延）")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅本机）")
     parser.add_argument("--no-open", action="store_true", help="不要自动打开浏览器")
     parser.add_argument("--quiet", action="store_true", help="不打印请求日志")
     args = parser.parse_args()
 
-    PLOT_PATH = Path(args.plot).resolve() if args.plot else DEFAULT_PLOT
-    DATA_DIR = Path(args.data_dir).resolve() if args.data_dir else PLOT_PATH.parent
-    DEFAULT_PLOT = DATA_DIR / "plot.json"
-    ITEMS_PATH = DATA_DIR / "items.json"
-    MUSIC_PATH = DATA_DIR / "music.json"
-    ACHIEVEMENTS_PATH = DATA_DIR / "achievements.json"
-
-    if not PLOT_PATH.is_file() and seed_example_data(DATA_DIR, PLOT_PATH):
-        print(f"[提示] 已用内置示例初始化数据目录：{DATA_DIR}")
-    if not PLOT_PATH.is_file():
-        print(f"[错误] 找不到剧情文件：{PLOT_PATH}", file=sys.stderr)
-        return 1
-
-    try:
-        read_plot(PLOT_PATH)
-    except Exception as exc:
-        print(f"[错误] 读取 {PLOT_PATH} 失败：{exc}", file=sys.stderr)
-        return 1
+    if args.plot:
+        SINGLE_MODE = True
+        PLOT_PATH = Path(args.plot).resolve()
+        DATA_DIR = Path(args.data_dir).resolve() if args.data_dir else PLOT_PATH.parent
+        DEFAULT_PLOT = DATA_DIR / "plot.json"
+        ITEMS_PATH = DATA_DIR / "items.json"
+        MUSIC_PATH = DATA_DIR / "music.json"
+        ACHIEVEMENTS_PATH = DATA_DIR / "achievements.json"
+        if not PLOT_PATH.is_file() and seed_example_data(DATA_DIR, PLOT_PATH):
+            print(f"[提示] 已用内置示例初始化数据目录：{DATA_DIR}")
+        if not PLOT_PATH.is_file():
+            print(f"[错误] 找不到剧情文件：{PLOT_PATH}", file=sys.stderr)
+            return 1
+        try:
+            read_plot(PLOT_PATH)
+        except Exception as exc:
+            print(f"[错误] 读取 {PLOT_PATH} 失败：{exc}", file=sys.stderr)
+            return 1
+    else:
+        SINGLE_MODE = False
+        DATA_DIR = Path(args.data_dir).resolve() if args.data_dir else DATA_DIR
+        DEFAULT_PLOT = DATA_DIR / "plot.json"
+        ITEMS_PATH = DATA_DIR / "items.json"
+        MUSIC_PATH = DATA_DIR / "music.json"
+        ACHIEVEMENTS_PATH = DATA_DIR / "achievements.json"
+        migrate_legacy_data()
+        sync_active_script()
 
     port = args.port
     try:
@@ -590,7 +909,10 @@ def main() -> int:
     server.quiet = args.quiet
     url = f"http://{args.host}:{port}/"
     print(f"PlotEditor · 剧情编辑器已启动：{url}")
-    print(f"目标文件：{PLOT_PATH}")
+    if SINGLE_MODE:
+        print(f"目标文件：{PLOT_PATH}")
+    else:
+        print(f"脚本目录：{scripts_dir()}")
     print("按 Ctrl+C 停止。")
     if not args.no_open:
         try:
