@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+  <meta http-equiv="Pragma" content="no-cache">
+  <meta http-equiv="Expires" content="0">
+  <title>PlotEditor · 剧情编辑器</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="static/style.css?v=20261220-1435">
+</head>
+<body>
+  <header id="topbar">
+    <div class="top-left">
+      <div class="brand">
+        <span class="brand-mark">P</span>
+        <div class="brand-text">
+          <strong>PlotEditor · 剧情编辑器</strong>
+          <span id="filePath" class="muted mono">data/plot.json</span>
+        </div>
+      </div>
+      <div class="top-quick" role="toolbar" aria-label="快捷操作">
+        <button id="btnUndo" class="btn ghost icon-btn" title="撤回 (Ctrl+Z)" aria-label="撤回" disabled><span class="css-icon icon-undo"></span></button>
+        <button id="btnRedo" class="btn ghost icon-btn" title="回退 / 重做 (Ctrl+Y)" aria-label="回退" disabled><span class="css-icon icon-redo"></span></button>
+        <span class="vs-toolbar__sep" aria-hidden="true"></span>
+        <button id="btnSave" class="btn primary icon-btn" title="保存剧情、道具与音乐 (Ctrl+S)" aria-label="保存"><span class="css-icon icon-save"></span></button>
+        <span class="vs-toolbar__sep" aria-hidden="true"></span>
+        <button id="btnPreview" class="btn ghost icon-btn" title="预览节点（模拟游戏内播放）" aria-label="预览节点"><span class="css-icon icon-preview"></span></button>
+        <button id="btnImport" class="btn ghost icon-btn" title="导入 plot.json" aria-label="导入 plot.json"><span class="css-icon icon-import"></span></button>
+        <button id="btnExport" class="btn ghost icon-btn" title="导出 plot.json" aria-label="导出 plot.json"><span class="css-icon icon-export"></span></button>
+        <span class="vs-toolbar__sep" aria-hidden="true"></span>
+        <button id="btnRefresh" class="btn ghost icon-btn" title="从磁盘重新加载" aria-label="从磁盘重新加载"><span class="css-icon icon-refresh"></span></button>
+        <button id="btnTheme" class="btn ghost icon-btn" title="切换主题" aria-label="切换主题"><span class="css-icon icon-theme"></span></button>
+        <button id="btnHelp" class="btn ghost icon-btn" title="快捷键与格式说明 (F1)" aria-label="帮助"><span class="css-icon icon-help"></span></button>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="nodeCount" class="badge" title="节点数量">0 节点</span>
+      <span id="dirtyBadge" class="badge dirty hidden">未保存</span>
+      <span id="saveAt" class="muted small"></span>
+      <button id="btnValidate" class="btn ghost" title="校验当前剧情 (F8 跳到下一处问题)">✓ 校验 <span id="issueCount" class="pill">0</span></button>
+      <div id="modeSwitch" class="seg mode-switch" role="group" aria-label="编辑模式">
+        <button id="btnModeQuick" class="seg-btn" type="button" title="快速模式：只显示正文、选项、条件与效果等基本组件" aria-pressed="false">快速</button>
+        <button id="btnModePro" class="seg-btn active" type="button" title="专业模式：显示完整字段与高级功能" aria-pressed="true">专业</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <div id="dockRoot" class="dock-root">
+      <div id="dockTopRow" class="dock-toprow">
+        <div id="dockLeft" class="dock-area dock-left hidden"></div>
+        <div id="dockLeftSplit" class="dock-splitter vertical hidden" title="拖动调整左侧宽度（双击恢复默认）"></div>
+        <div id="dockCenter" class="dock-center">
+          <nav id="tabs" class="vs-tabs">
+            <button class="tab active" data-tab="tree">剧情树</button>
+            <button class="tab" data-tab="items">道具</button>
+            <button class="tab" data-tab="music">音乐</button>
+            <button class="tab" data-tab="achievements">成就</button>
+            <button class="tab" data-tab="variables">变量管理</button>
+            <button class="tab" data-tab="issues">问题 <span id="tabIssueCount" class="pill">0</span></button>
+            <button class="tab hidden" data-tab="inspector">检查器</button>
+            <div class="menu-wrap tab-view-wrap">
+              <button id="btnViews" class="tab-view-btn" title="切换 / 管理面板视图" aria-haspopup="true" aria-expanded="false">视图 <span class="caret"></span></button>
+              <div id="viewsMenu" class="popover-menu hidden" role="menu"></div>
+            </div>
+            <div id="tabDropIndicator" class="tab-drop-indicator hidden" aria-hidden="true"></div>
+          </nav>
+          <div id="centerHost" class="dock-center-host">
+            <!-- 剧情树 -->
+            <section id="view-tree" class="view active dock-panel" data-panel="tree">
+              <div class="panel-titlebar" data-drag-panel="tree">
+                <span class="panel-grip" aria-hidden="true"></span>
+                <span class="panel-title">剧情树</span>
+                <span class="panel-dock-tag" data-dock-tag></span>
+                <span class="spacer"></span>
+                <button class="panel-icon-btn" data-panel-action="float" title="浮动 / 停靠"><span class="css-icon icon-float"></span></button>
+                <button class="panel-icon-btn" data-panel-action="tab" title="放回标签栏"><span class="css-icon icon-tab"></span></button>
+              </div>
+              <div id="treeHost" class="tree-host">
+        <div id="treeViewport" class="tree-viewport">
+          <div id="treeWorld" class="tree-world">
+            <svg id="treeSvg" class="tree-svg" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--vs-edge)"></path>
+                </marker>
+                <marker id="arrowHot" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--vs-accent-hover)"></path>
+                </marker>
+                <marker id="arrowStart" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--vs-success)"></path>
+                </marker>
+              </defs>
+              <g id="edgeLayer"></g>
+              <g id="tempEdgeLayer"></g>
+            </svg>
+          </div>
+        </div>
+        <div class="tree-tools">
+          <button id="btnAddNode" class="btn small ghost icon-btn" title="在视图中心新增节点">＋</button>
+          <button id="btnFit" class="btn small ghost" title="适应全部可见节点">适应</button>
+          <button id="btnExpandCollapsed" class="btn small ghost" title="展开全部折叠节点" disabled>展开折叠</button>
+          <span class="zoom-tools">
+            <button id="btnZoomOut" class="btn small ghost icon-btn" title="缩小">−</button>
+            <span class="zoom-label" id="zoomLabel">100%</span>
+            <button id="btnZoomIn" class="btn small ghost icon-btn" title="放大">＋</button>
+          </span>
+          <span class="vs-toolbar__sep" aria-hidden="true"></span>
+          <button id="btnFind" class="btn small ghost" title="搜索节点 (Ctrl+K)">搜索</button>
+          <button id="btnLayout" class="btn small ghost" title="自动整理布局">整理</button>
+          <button id="btnClearLayout" class="btn small ghost" title="清除节点位置并重新布局">清除位置</button>
+          <label class="tree-check" title="自动布局未定位节点"><input type="checkbox" id="chkAutoLayout" checked>自动布局</label>
+          <label class="tree-check" title="显示小地图"><input type="checkbox" id="chkMinimap" checked>小地图</label>
+        </div>
+        <canvas id="minimap" title="小地图（点击可跳转）"></canvas>
+        <div id="findBox" class="find-box hidden">
+          <input id="findInput" type="text" placeholder="搜索节点 id / 正文 / 选项…" autocomplete="off" data-native-undo>
+          <div id="findResults" class="find-results"></div>
+        </div>
+        </div>
+      </section>
+
+    <!-- 变量管理 -->
+    <section id="view-variables" class="view dock-panel" data-panel="variables">
+      <div class="panel-titlebar" data-drag-panel="variables">
+        <span class="panel-grip" aria-hidden="true"></span>
+        <span class="panel-title">变量管理</span>
+        <span class="panel-dock-tag" data-dock-tag></span>
+        <span class="spacer"></span>
+        <button class="panel-icon-btn" data-panel-action="float" title="浮动 / 停靠"><span class="css-icon icon-float"></span></button>
+        <button class="panel-icon-btn" data-panel-action="tab" title="放回标签栏"><span class="css-icon icon-tab"></span></button>
+      </div>
+      <div class="vars-layout">
+        <div class="vars-side">
+          <div class="panel-head">
+            <h2>统一变量管理</h2>
+            <p class="muted small">自动汇总 effects 里的赋值、conditions 里的引用，以及游戏 C++ 逻辑写入的内置变量。</p>
+          </div>
+          <div class="field">
+            <input id="varFilter" type="text" placeholder="搜索变量名 / 说明" data-native-undo>
+          </div>
+          <div class="var-stats" id="varStats"></div>
+          <div class="var-list" id="varList"></div>
+        </div>
+        <div class="vars-main" id="varsMain">
+          <div class="empty-panel">在左侧选择一个变量查看类型、引用和说明。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 道具管理 -->
+    <section id="view-items" class="view dock-panel" data-panel="items">
+      <div class="panel-titlebar" data-drag-panel="items">
+        <span class="panel-grip" aria-hidden="true"></span>
+        <span class="panel-title">道具管理</span>
+        <span class="panel-dock-tag" data-dock-tag></span>
+        <span class="spacer"></span>
+        <button class="panel-icon-btn" data-panel-action="float" title="浮动 / 停靠"><span class="css-icon icon-float"></span></button>
+        <button class="panel-icon-btn" data-panel-action="tab" title="放回标签栏"><span class="css-icon icon-tab"></span></button>
+      </div>
+      <div class="items-layout">
+        <aside class="items-side">
+          <div class="panel-head">
+            <h2>道具表 <span id="itemCount" class="pill">0</span></h2>
+            <p class="muted small">编辑 data/items.json；道具编号会被剧情指令、效果与条件引用。</p>
+          </div>
+          <div class="field"><input id="itemFilter" type="text" placeholder="筛选编号 / 名称 / 类型" data-native-undo></div>
+          <div class="row gap wrap item-toolbar">
+            <button id="btnItemAdd" class="btn primary small" title="新增道具" aria-label="新增道具">＋</button>
+            <button id="btnItemSave" class="btn small">保存</button>
+            <button id="btnItemImport" class="btn small" type="button" title="选择 items.json 导入"><span class="css-icon icon-import"></span>导入 JSON</button>
+            <button id="btnItemExport" class="btn small">导出</button>
+            <input id="itemFileInput" type="file" accept=".json,application/json" class="hidden">
+          </div>
+          <div id="itemList" class="item-list"></div>
+        </aside>
+        <main id="itemMain" class="items-main">
+          <div class="empty-panel">选择道具查看和编辑属性，或新增道具。</div>
+        </main>
+      </div>
+    </section>
+
+    <!-- 音乐曲库 -->
+    <section id="view-music" class="view dock-panel" data-panel="music">
+      <div class="panel-titlebar" data-drag-panel="music">
+        <span class="panel-grip" aria-hidden="true"></span>
+        <span class="panel-title">音乐曲库</span>
+        <span class="panel-dock-tag" data-dock-tag></span>
+        <span class="spacer"></span>
+        <button class="panel-icon-btn" data-panel-action="float" title="浮动 / 停靠"><span class="css-icon icon-float"></span></button>
+        <button class="panel-icon-btn" data-panel-action="tab" title="放回标签栏"><span class="css-icon icon-tab"></span></button>
+      </div>
+      <div class="items-layout">
+        <aside class="items-side">
+          <div class="panel-head">
+            <h2>曲目表 <span id="musicCount" class="pill">0</span></h2>
+            <p class="muted small">编辑 data/music.json；剧情中使用 #(msc,编号) 切换，0 表示停止。</p>
+          </div>
+          <div class="field"><input id="musicFilter" type="text" placeholder="筛选编号 / 名称 / 文件路径" data-native-undo></div>
+          <div class="row gap wrap item-toolbar">
+            <button id="btnMusicAdd" class="btn primary small" title="新增曲目" aria-label="新增曲目">＋</button>
+            <button id="btnMusicSave" class="btn small">保存</button>
+            <button id="btnMusicImport" class="btn small" type="button" title="选择 music.json 导入"><span class="css-icon icon-import"></span>导入 JSON</button>
+            <button id="btnMusicExport" class="btn small">导出</button>
+            <input id="musicFileInput" type="file" accept=".json,application/json" class="hidden">
+          </div>
+          <div id="musicList" class="item-list"></div>
+        </aside>
+        <main id="musicMain" class="items-main">
+          <div class="empty-panel">选择曲目查看和编辑属性，或新增曲目。</div>
+        </main>
+      </div>
+    </section>
+
+    <!-- 成就 -->
+    <section id="view-achievements" class="view dock-panel" data-panel="achievements">
+      <div class="panel-titlebar" data-drag-panel="achievements">
+        <span class="panel-grip" aria-hidden="true"></span>
+        <span class="panel-title">成就</span>
+        <span class="panel-dock-tag" data-dock-tag></span>
+        <span class="spacer"></span>
+        <button class="panel-icon-btn" data-panel-action="float" title="浮动 / 停靠"><span class="css-icon icon-float"></span></button>
+        <button class="panel-icon-btn" data-panel-action="tab" title="放回标签栏"><span class="css-icon icon-tab"></span></button>
+      </div>
+      <div class="items-layout">
+        <aside class="items-side">
+          <div class="panel-head">
+            <h2>成就表 <span id="achCount" class="pill">0</span></h2>
+            <p class="muted small">编辑 data/achievements.json；剧情中使用 #(ach,编号) 解锁，也可用条件或 ending 标记自动解锁。</p>
+          </div>
+          <div class="field"><input id="achFilter" type="text" placeholder="筛选编号 / 名称 / 描述 / 条件" data-native-undo></div>
+          <div class="row gap wrap item-toolbar">
+            <button id="btnAchAdd" class="btn primary small" title="新增成就" aria-label="新增成就">＋</button>
+            <button id="btnAchSave" class="btn small">保存</button>
+            <button id="btnAchImport" class="btn small" type="button" title="选择 achievements.json 导入"><span class="css-icon icon-import"></span>导入 JSON</button>
+            <button id="btnAchExport" class="btn small">导出</button>
+            <input id="achFileInput" type="file" accept=".json,application/json" class="hidden">
+          </div>
+          <div id="achList" class="item-list"></div>
+        </aside>
+        <main id="achMain" class="items-main">
+          <div class="empty-panel">选择成就查看和编辑属性，或新增成就。</div>
+        </main>
+      </div>
+    </section>
+
+    <!-- 问题 -->
+    <section id="view-issues" class="view dock-panel" data-panel="issues">
+      <div class="panel-titlebar" data-drag-panel="issues">
+        <span class="panel-grip" aria-hidden="true"></span>
+        <span class="panel-title">问题与校验</span>
+        <span class="panel-dock-tag" data-dock-tag></span>
+        <span class="spacer"></span>
+        <button class="panel-icon-btn" data-panel-action="float" title="浮动 / 停靠"><span class="css-icon icon-float"></span></button>
+        <button class="panel-icon-btn" data-panel-action="tab" title="放回标签栏"><span class="css-icon icon-tab"></span></button>
+      </div>
+      <div class="issues-wrap">
+        <div class="panel-head">
+          <h2>问题与校验</h2>
+          <p class="muted small">校验与游戏运行时一致的规则：条件语法、悬空连线、effects、指令拼写、未定义变量、不可达节点等。点击任意问题会跳转到对应节点、展开并高亮具体字段。</p>
+        </div>
+        <div class="issues-toolbar">
+          <button id="btnRevalidate" class="btn small primary">重新校验</button>
+          <div class="seg" id="issueFilter" role="group" aria-label="问题筛选">
+            <button class="seg-btn active" data-filter="all">全部</button>
+            <button class="seg-btn" data-filter="error">错误</button>
+            <button class="seg-btn" data-filter="warning">警告</button>
+          </div>
+          <button id="btnIssuePrev" class="btn small" title="上一处问题 (Shift+F8)">↑ 上一处</button>
+          <button id="btnIssueNext" class="btn small" title="下一处问题 (F8)">↓ 下一处</button>
+          <span id="issueSummary" class="muted small"></span>
+        </div>
+        <div id="issuesList" class="issues-list"></div>
+      </div>
+    </section>
+
+            <div id="dockCenterEmpty" class="dock-empty hidden">
+              <div>
+                <strong>没有停靠在标签栏的视图</strong>
+                <p>把侧栏面板拖到这里，或从右上角「视图」菜单放回标签栏 / 切换面板。</p>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div id="dockRightSplit" class="dock-splitter vertical" title="拖动调整右侧宽度（双击恢复默认）"></div>
+        <div id="dockRight" class="dock-area dock-right">
+          <aside id="inspector" class="inspector dock-panel" data-panel="inspector">
+            <div class="panel-titlebar" data-drag-panel="inspector">
+              <span class="panel-grip" aria-hidden="true"></span>
+              <span class="panel-title">检查器</span>
+              <span class="panel-dock-tag" data-dock-tag></span>
+              <span class="spacer"></span>
+              <button class="panel-icon-btn" data-panel-action="float" title="浮动 / 停靠"><span class="css-icon icon-float"></span></button>
+              <button class="panel-icon-btn" data-panel-action="tab" title="放回标签栏"><span class="css-icon icon-tab"></span></button>
+              <button class="panel-icon-btn" data-panel-action="dock" title="停靠到右侧"><span class="css-icon icon-dock"></span></button>
+            </div>
+            <div class="inspector-empty" id="inspectorEmpty">
+              <div class="big-icon">◇</div>
+              <h3>选择一个剧情节点</h3>
+              <p>单击画布上的卡片开始编辑。双击空白处或点左下角「＋」创建节点。</p>
+              <div class="row gap">
+                <button id="btnAddNodeEmpty" class="btn primary" title="新增节点" aria-label="新增节点">＋</button>
+                <button id="btnSetStartEmpty" class="btn ghost">设为起点</button>
+              </div>
+            </div>
+            <div id="inspectorBody" class="inspector-body hidden">
+              <div id="inspHead" class="insp-head-host"></div>
+              <div class="insp-split">
+                <div id="inspDir" class="insp-dir vs-tree" role="tree" aria-label="检查器目录"></div>
+                <div id="inspContent" class="insp-content"></div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+      <div id="dockBottomSplit" class="dock-splitter horizontal hidden" title="拖动调整底部高度（双击恢复默认）"></div>
+      <div id="dockBottom" class="dock-area dock-bottom hidden"></div>
+    </div>
+    <div id="dockOverlay" class="dock-overlay hidden" aria-hidden="true">
+      <div id="dockPreview" class="dock-preview hidden"></div>
+      <div id="dockGuide" class="dock-guide">
+        <div class="dock-zone dock-zone-top" data-zone="float" title="浮动为独立窗口"><span class="dock-zone-icon icon-dock-float"></span><span class="dock-zone-label">浮动</span></div>
+        <div class="dock-zone dock-zone-left" data-zone="left" title="停靠到左侧"><span class="dock-zone-icon icon-dock-left"></span><span class="dock-zone-label">左侧</span></div>
+        <div class="dock-zone dock-zone-center" data-zone="center" title="加入顶部标签栏"><span class="dock-zone-icon icon-dock-center"></span><span class="dock-zone-label">标签</span></div>
+        <div class="dock-zone dock-zone-right" data-zone="right" title="停靠到右侧"><span class="dock-zone-icon icon-dock-right"></span><span class="dock-zone-label">右侧</span></div>
+        <div class="dock-zone dock-zone-bottom" data-zone="bottom" title="停靠到底部"><span class="dock-zone-icon icon-dock-bottom"></span><span class="dock-zone-label">底部</span></div>
+        <div id="dockDropHint" class="dock-drop-hint hidden"></div>
+      </div>
+    </div>
+  </main>
+
+  <footer id="statusbar">
+    <span id="statusText">就绪</span>
+    <div class="status-right">
+      <span class="status-zoom" title="当前标签页缩放（Ctrl+滚轮 / Ctrl+加减号，Ctrl+0 重置）">
+        <button id="btnStatusZoomOut" class="status-zoom-btn" type="button" title="缩小当前标签页">−</button>
+        <button id="btnStatusZoomReset" class="status-zoom-label" type="button" title="重置当前标签页缩放"><span id="panelZoomLabel">100%</span></button>
+        <button id="btnStatusZoomIn" class="status-zoom-btn" type="button" title="放大当前标签页">＋</button>
+      </span>
+      <span id="cursorPos" class="mono"></span>
+      <span id="selInfo" class="mono"></span>
+    </div>
+  </footer>
+
+  <div id="uiTooltip" class="ui-tooltip hidden" role="tooltip"></div>
+
+  <!-- 模态框 -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div class="modal" id="modal">
+      <div class="modal-head">
+        <h3 id="modalTitle">标题</h3>
+        <button id="modalClose" class="btn ghost small">✕</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-foot" id="modalFoot"></div>
+    </div>
+  </div>
+
+  <script src="static/app.js?v=20261220-1435"></script>
+</body>
+</html>

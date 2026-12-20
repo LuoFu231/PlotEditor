@@ -1,0 +1,10010 @@
+'use strict';
+
+/* =========================================================================
+ * PlotEditor · 剧情编辑器前端
+ * ========================================================================= */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const CARD_W = 248;
+const SVG_OFFSET = 5000;
+const NS = 'http://www.w3.org/2000/svg';
+
+const SCRIPT_BASE_URL = (() => {
+  try {
+    if (document.currentScript && document.currentScript.src) return new URL('./', document.currentScript.src);
+  } catch (e) { /* ignore */ }
+  return new URL('static/', location.href);
+})();
+const STATIC_PLOT_KEY = 'plotEditorStaticPlot';
+const STATIC_ITEMS_KEY = 'plotEditorStaticItems';
+const STATIC_MUSIC_KEY = 'plotEditorStaticMusic';
+const STATIC_ACH_KEY = 'plotEditorStaticAchievements';
+const STATIC_WORKSPACE_KEY = 'plotEditorStaticWorkspace';
+const PYODIDE_VERSION = '0.27.7';
+const PYODIDE_CDN = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
+const PYODIDE_WHEELS = [
+  'vendor/pypinyin-0.53.0-py2.py3-none-any.whl',
+  'vendor/jieba-0.42.1-py3-none-any.whl',
+];
+
+const KNOWN_DIRECTIVES = new Set([
+  'fcl', 'bcl', 'stc', 'sts', 'stl', 'cls', 'sgm', 'fbk', 'doc', 'get', 'msc', 'ach', 'clk',
+]);
+const ITEM_TYPES = ['物品', '文档', '卡牌盒', '消耗品'];
+
+const BUILTIN_VARS = {
+  is_game_1_win: { type: 'bool', desc: '小游戏 1 通关结果（C++ 写入）' },
+  is_game_2_0_win: { type: 'bool', desc: '卡牌对战 TR-1 胜负（C++ 写入）' },
+  is_game_2_1_win: { type: 'bool', desc: '卡牌对战 BS-1 胜负（C++ 写入）' },
+  is_game_2_3_win: { type: 'bool', desc: '卡牌对战 newBS-2 胜负（C++ 写入）' },
+  is_game_2_5_win: { type: 'bool', desc: '卡牌对战 BS-3 胜负（C++ 写入）' },
+  is_game_3_win: { type: 'bool', desc: '小游戏 3 通关结果（C++ 写入）' },
+  is_game_5_win: { type: 'bool', desc: '小游戏 5 通关结果（C++ 写入）' },
+  no_game_4_dorm_boy: { type: 'string', desc: '小游戏 4 男生寝室报错房号（C++ 写入）' },
+  no_game_4_dorm_girl: { type: 'string', desc: '小游戏 4 女生寝室报错房号（C++ 写入）' },
+  state_game_4_dorm_boy: { type: 'int', desc: '小游戏 4 男生寝室结果状态（C++ 写入）' },
+  state_game_4_dorm_girl: { type: 'int', desc: '小游戏 4 女生寝室结果状态（C++ 写入）' },
+  times_game_4_dorm_boy_lose: { type: 'int', desc: '小游戏 4 男生寝室报错次数（C++ 自增，封顶 2）' },
+  times_game_4_dorm_girl_lose: { type: 'int', desc: '小游戏 4 女生寝室报错次数（C++ 自增，封顶 2）' },
+};
+
+const state = {
+  data: { nodes: {}, start_node: '' },
+  itemsData: { items: [] },
+  musicData: { tracks: [] },
+  achData: { achievements: [] },
+  itemsDirty: false,
+  musicDirty: false,
+  achDirty: false,
+  selectedItemIndex: -1,
+  selectedMusicIndex: -1,
+  selectedAchIndex: -1,
+  path: '',
+  absPath: '',
+  savedAt: '',
+  loaded: false,
+  staticMode: false,
+  dirty: false,
+  layout: {},
+  varMeta: {},
+  selectedId: null,
+  view: { x: 60, y: 40, k: 0.9 },
+  cardEls: new Map(),
+  cardRects: new Map(),
+  portOffsets: new Map(),
+  edgeEls: new Map(),
+  reachable: null,
+  collapsedNodes: new Set(),
+  visibleIds: new Set(),
+  hiddenIds: new Set(),
+  issues: [],
+  nodeIssues: new Map(),
+  activeIssue: null,
+  issueFilter: 'all',
+  textView: 'sentence',
+  randomTextView: 'sentence',
+  splitMode: 'sentence',
+  splitMaxLen: 40,
+  wholeDrafts: {},
+  activeTab: 'tree',
+  activePanel: 'tree',
+  tabDragGuard: false,
+  spaceDown: false,
+  connect: null,
+  drag: null,
+  pan: null,
+  collapsedSections: new Set(['random', 'links']),
+  quickCollapsedSections: new Set(),
+  editorMode: 'pro',
+  inspDirActive: null,
+  inspNodeId: null,
+  inspectorScrollLock: false,
+  history: [],
+  historyIndex: -1,
+  historyMergeKey: '',
+  historyTime: 0,
+  historySeq: 0,
+  savedHistoryIndex: -1,
+  savedPlotJson: '',
+  savedItemsJson: '',
+  savedMusicJson: '',
+  savedAchJson: '',
+  dock: null,
+  panelZoom: {},
+  rowOpen: new Set(),
+  randomOpen: new Set(),
+  searchHits: new Set(),
+  segmentEdit: null,
+  varsSelected: null,
+  preview: { timer: null },
+  modalOnClose: null,
+  modalOpen: false,
+  workspaceTimer: null,
+  treeTimer: null,
+  validateTimer: null,
+};
+
+const wholeDraftMeta = new Map();
+
+/* ------------------------------------------------------------------ utils */
+
+function el(tag, props, ...children) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'class') node.className = v;
+      else if (k === 'text') node.textContent = v;
+      else if (k === 'html') node.innerHTML = v;
+      else if (k === 'dataset') Object.assign(node.dataset, v);
+      else if (k === 'style' && typeof v === 'object') Object.assign(node.style, v);
+      else if (k === 'on') {
+        for (const [ev, fn] of Object.entries(v)) node.addEventListener(ev, fn);
+      } else if (k === 'value') node.value = v;
+      else if (k === 'checked' || k === 'disabled' || k === 'readOnly' || k === 'selected') node[k] = Boolean(v);
+      else node.setAttribute(k, v === true ? '' : String(v));
+    }
+  }
+  const list = Array.isArray(children[0]) ? children[0] : children;
+  for (const c of list) {
+    if (c === undefined || c === null || c === false) continue;
+    node.append(c.nodeType ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+
+function opts(values, selected, placeholder) {
+  const select = document.createElement('select');
+  if (placeholder !== undefined) {
+    select.append(el('option', { value: '' }, placeholder));
+  }
+  for (const v of values) {
+    const value = typeof v === 'object' ? v.value : v;
+    const label = typeof v === 'object' ? v.label : v;
+    const o = el('option', { value }, label);
+    if (value === selected) o.selected = true;
+    select.append(o);
+  }
+  if (selected !== undefined && selected !== null && !values.some(v => (typeof v === 'object' ? v.value : v) === selected) && placeholder === undefined) {
+    // 保留数据里不在列表中的旧值，避免静默改掉
+    const o = el('option', { value: selected }, String(selected));
+    o.selected = true;
+    select.append(o);
+  }
+  return select;
+}
+
+function cssEscape(value) {
+  const text = String(value || '');
+  if (window.CSS && typeof CSS.escape === 'function') return CSS.escape(text);
+  return text.replace(/[^A-Za-z0-9_-]/g, ch => `\\${ch}`);
+}
+
+function selectorForElement(node) {
+  if (!node || node.nodeType !== 1) return '';
+  if (node.id) return `#${cssEscape(node.id)}`;
+  const parts = [];
+  let cur = node;
+  while (cur && cur.nodeType === 1 && cur !== document.body) {
+    if (cur.id) {
+      parts.unshift(`#${cssEscape(cur.id)}`);
+      break;
+    }
+    let part = cur.tagName.toLowerCase();
+    if (cur.classList && cur.classList.length) {
+      part += '.' + Array.from(cur.classList).map(cssEscape).join('.');
+    }
+    const parent = cur.parentElement;
+    if (parent) {
+      let index = 1;
+      let sibling = cur;
+      while ((sibling = sibling.previousElementSibling)) {
+        if (sibling.tagName === cur.tagName) index++;
+      }
+      part += `:nth-of-type(${index})`;
+    }
+    parts.unshift(part);
+    cur = parent;
+  }
+  return parts.join(' > ');
+}
+
+let lastRichSelection = null;
+let richSelectionTrackerBound = false;
+
+function ensureRichSelectionTracker() {
+  if (richSelectionTrackerBound) return;
+  richSelectionTrackerBound = true;
+  document.addEventListener('selectionchange', () => {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return;
+    const range = sel.getRangeAt(0);
+    const startNode = range.startContainer;
+    const startEl = startNode.nodeType === 1 ? startNode : startNode.parentElement;
+    const editor = startEl && startEl.closest ? startEl.closest('.rich-editor') : null;
+    if (!editor || !editor.contains(range.endContainer)) return;
+    lastRichSelection = { editor, range: range.cloneRange() };
+  });
+}
+
+function getRichSelectionOffsets(editor) {
+  if (!editor) return null;
+  ensureRichSelectionTracker();
+  const ranges = [];
+  const sel = window.getSelection();
+  if (sel && sel.rangeCount) {
+    const current = sel.getRangeAt(0);
+    if (editor.contains(current.startContainer) && editor.contains(current.endContainer)) {
+      ranges.push(current);
+    }
+  }
+  if (!ranges.length && lastRichSelection && lastRichSelection.editor === editor && editor.isConnected) {
+    const saved = lastRichSelection.range;
+    if (editor.contains(saved.startContainer) && editor.contains(saved.endContainer)) ranges.push(saved);
+  }
+  if (!ranges.length) return null;
+  const range = ranges[0];
+  const beforeStart = document.createRange();
+  beforeStart.selectNodeContents(editor);
+  beforeStart.setEnd(range.startContainer, range.startOffset);
+  const beforeEnd = document.createRange();
+  beforeEnd.selectNodeContents(editor);
+  beforeEnd.setEnd(range.endContainer, range.endOffset);
+  const start = serializeRichFragment(beforeStart.cloneContents()).length;
+  const end = serializeRichFragment(beforeEnd.cloneContents()).length;
+  return { start: Math.min(start, end), end: Math.max(start, end) };
+}
+
+function captureEditorFocus() {
+  const active = document.activeElement;
+  if (!active || active === document.body) return null;
+  if (!active.matches || !active.matches('input, textarea, select, [contenteditable="true"], .vs-select-trigger')) return null;
+  if (active.closest && active.closest('.modal-backdrop')) return null;
+  const selector = selectorForElement(active);
+  if (!selector) return null;
+  let start = null;
+  let end = null;
+  let direction = 'none';
+  let richStart = null;
+  let richEnd = null;
+  try {
+    if (typeof active.selectionStart === 'number') {
+      start = active.selectionStart;
+      end = active.selectionEnd;
+      direction = active.selectionDirection || 'none';
+    } else if (active.isContentEditable && active.classList.contains('rich-editor')) {
+      const offsets = getRichSelectionOffsets(active);
+      if (offsets) {
+        richStart = offsets.start;
+        richEnd = offsets.end;
+      }
+    }
+  } catch (e) { /* ignore non-text controls */ }
+  const scrollSelectors = {
+    inspContent: '#inspContent',
+    inspDir: '#inspDir',
+    itemMain: '#itemMain',
+    itemList: '#itemList',
+    musicMain: '#musicMain',
+    musicList: '#musicList',
+    varsMain: '#varsMain',
+    varsList: '#varsList',
+    issuesWrap: '.issues-wrap',
+  };
+  const scrolls = {};
+  for (const [key, sel] of Object.entries(scrollSelectors)) {
+    const node = document.querySelector(sel);
+    if (node) scrolls[sel] = { top: node.scrollTop, left: node.scrollLeft };
+  }
+  return { selector, start, end, direction, richStart, richEnd, activeScrollTop: active.scrollTop || 0, scrolls };
+}
+
+function restoreEditorFocus(desc) {
+  if (!desc) return;
+  const applyScrolls = () => {
+    for (const [sel, pos] of Object.entries(desc.scrolls || {})) {
+      const node = document.querySelector(sel);
+      if (node) {
+        node.scrollTop = pos.top;
+        node.scrollLeft = pos.left;
+      }
+    }
+  };
+  const fitFocus = () => {
+    const target = document.querySelector(desc.selector);
+    if (!target) return false;
+    try { target.focus({ preventScroll: true }); } catch (e) { target.focus(); }
+    if (desc.start !== null && typeof target.setSelectionRange === 'function') {
+      const len = typeof target.value === 'string' ? target.value.length : 0;
+      try {
+        target.setSelectionRange(Math.min(desc.start, len), Math.min(desc.end ?? desc.start, len), desc.direction || 'none');
+      } catch (e) { /* ignore */ }
+    } else if (desc.richStart !== null && target.classList && target.classList.contains('rich-editor')) {
+      setRichSelectionByRawOffsets(target, desc.richStart, desc.richEnd ?? desc.richStart);
+    }
+    if (desc.activeScrollTop) target.scrollTop = desc.activeScrollTop;
+    return true;
+  };
+  if (!fitFocus()) requestAnimationFrame(fitFocus);
+  applyScrolls();
+  requestAnimationFrame(applyScrolls);
+}
+
+function debounce(fn, ms) {
+  let timer = 0;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn(...args), ms);
+  };
+}
+
+const cssVarCache = new Map();
+function cssVar(name, fallback = '') {
+  let v = cssVarCache.get(name);
+  if (v === undefined) {
+    v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    cssVarCache.set(name, v);
+  }
+  return v || fallback;
+}
+
+function clearCssVarCache() {
+  cssVarCache.clear();
+}
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function deepClone(v) { return JSON.parse(JSON.stringify(v)); }
+function isQuickMode() { return state.editorMode === 'quick'; }
+function collapsedSectionsSet() { return isQuickMode() ? state.quickCollapsedSections : state.collapsedSections; }
+function isSectionCollapsed(key) { return collapsedSectionsSet().has(key); }
+function inspectorSectionKeys() {
+  return isQuickMode() ? ['text', 'choices', 'effects'] : ['basic', 'text', 'random', 'choices', 'effects', 'links'];
+}
+function focusInspectorSection(key) {
+  const keys = inspectorSectionKeys();
+  if (!keys.includes(key)) return false;
+  const collapsed = collapsedSectionsSet();
+  keys.forEach(section => {
+    if (section === key) collapsed.delete(section);
+    else collapsed.add(section);
+  });
+  state.inspDirActive = key;
+  return true;
+}
+
+function nodeIds() { return Object.keys(state.data.nodes || {}); }
+function getNode(id) { return state.data.nodes ? state.data.nodes[id] : undefined; }
+function ensureNode(id) {
+  const nodes = state.data.nodes;
+  if (!nodes[id] || typeof nodes[id] !== 'object') nodes[id] = {};
+  return nodes[id];
+}
+
+function snapshotHistory(label) {
+  return {
+    dataJson: JSON.stringify(state.data),
+    layoutJson: JSON.stringify(state.layout),
+    itemsJson: JSON.stringify(state.itemsData),
+    musicJson: JSON.stringify(state.musicData),
+    achJson: JSON.stringify(state.achData),
+    varMetaJson: JSON.stringify(state.varMeta),
+    wholeDraftsJson: JSON.stringify(state.wholeDrafts),
+    selectedId: state.selectedId,
+    selectedItemIndex: state.selectedItemIndex,
+    selectedMusicIndex: state.selectedMusicIndex,
+    selectedAchIndex: state.selectedAchIndex,
+    varsSelected: state.varsSelected,
+    label: label || '编辑',
+  };
+}
+
+function resetHistory(label = '加载') {
+  state.history = [snapshotHistory(label)];
+  state.historyIndex = 0;
+  state.savedHistoryIndex = 0;
+  state.historyMergeKey = '';
+  state.historyTime = 0;
+  updateHistoryButtons();
+}
+
+function recordHistory(label, opts = {}) {
+  if (!state.loaded) return;
+  const active = document.activeElement;
+  const tag = (active && active.tagName || '').toLowerCase();
+  const fieldish = tag === 'input' || tag === 'textarea' || tag === 'select' || (active && active.isContentEditable);
+  const fieldKey = fieldish
+    ? (active.getAttribute('data-history-key') || selectorForElement(active) || active.id || active.className || '')
+    : '';
+  if (active && typeof active.value === 'string' && (tag === 'input' || tag === 'textarea')) {
+    active.dataset.historyBase = active.value;
+  }
+  const mergeKey = opts.mergeKey !== undefined
+    ? opts.mergeKey
+    : (opts.forceNew ? '' : (fieldish ? `field:${state.selectedId || ''}:${fieldKey}` : ''));
+  const now = Date.now();
+  const snap = snapshotHistory(label);
+  const last = state.history[state.historyIndex];
+  if (last
+    && last.dataJson === snap.dataJson
+    && last.layoutJson === snap.layoutJson
+    && last.itemsJson === snap.itemsJson
+    && last.musicJson === snap.musicJson
+    && last.achJson === snap.achJson
+    && last.varMetaJson === snap.varMetaJson
+    && last.wholeDraftsJson === snap.wholeDraftsJson) return;
+  const canMerge = !opts.forceNew && mergeKey && mergeKey === state.historyMergeKey
+    && state.historyIndex === state.history.length - 1
+    && now - state.historyTime < (opts.mergeWindow || 700);
+  if (canMerge) {
+    snap.label = label || last.label;
+    state.history[state.historyIndex] = snap;
+    state.historyTime = now;
+  } else {
+    if (state.historyIndex < state.history.length - 1) {
+      state.history = state.history.slice(0, state.historyIndex + 1);
+    }
+    state.history.push(snap);
+    if (state.history.length > 80) {
+      state.history.shift();
+      if (state.savedHistoryIndex > 0) state.savedHistoryIndex--;
+      else state.savedHistoryIndex = -1;
+    }
+    state.historyIndex = state.history.length - 1;
+    state.historyMergeKey = mergeKey;
+    state.historyTime = now;
+  }
+  updateHistoryButtons();
+}
+
+function updateHistoryButtons() {
+  const undoBtn = $('#btnUndo');
+  const redoBtn = $('#btnRedo');
+  const canUndo = state.historyIndex > 0;
+  const canRedo = state.historyIndex >= 0 && state.historyIndex < state.history.length - 1;
+  if (undoBtn) {
+    undoBtn.disabled = !canUndo;
+    const label = canUndo ? (state.history[state.historyIndex] || {}).label || '编辑' : '';
+    undoBtn.title = canUndo ? `撤回：${label} (Ctrl+Z)` : '撤回 (Ctrl+Z)';
+    undoBtn.setAttribute('aria-label', canUndo ? `撤回：${label}` : '撤回');
+  }
+  if (redoBtn) {
+    redoBtn.disabled = !canRedo;
+    const label = canRedo ? (state.history[state.historyIndex + 1] || {}).label || '编辑' : '';
+    redoBtn.title = canRedo ? `回退：${label} (Ctrl+Y)` : '回退 (Ctrl+Y)';
+    redoBtn.setAttribute('aria-label', canRedo ? `回退：${label}` : '回退');
+  }
+}
+
+function applyHistorySnapshot(snap, focusDesc = null) {
+  const prevSelected = state.selectedId;
+  state.data = JSON.parse(snap.dataJson);
+  state.layout = JSON.parse(snap.layoutJson);
+  state.itemsData = JSON.parse(snap.itemsJson || '{"items":[]}');
+  state.musicData = JSON.parse(snap.musicJson || '{"tracks":[]}');
+  state.achData = JSON.parse(snap.achJson || '{"achievements":[]}');
+  state.varMeta = JSON.parse(snap.varMetaJson || '{}');
+  state.wholeDrafts = JSON.parse(snap.wholeDraftsJson || '{}');
+  state.selectedId = prevSelected && getNode(prevSelected)
+    ? prevSelected
+    : (snap.selectedId && getNode(snap.selectedId) ? snap.selectedId : null);
+  const itemCount = itemList().length;
+  state.selectedItemIndex = itemCount
+    ? clamp(Number.isFinite(snap.selectedItemIndex) ? snap.selectedItemIndex : 0, 0, itemCount - 1)
+    : -1;
+  const trackCount = musicTracks().length;
+  state.selectedMusicIndex = trackCount
+    ? clamp(Number.isFinite(snap.selectedMusicIndex) ? snap.selectedMusicIndex : 0, 0, trackCount - 1)
+    : -1;
+  const achCount = achievementsList().length;
+  state.selectedAchIndex = achCount
+    ? clamp(Number.isFinite(snap.selectedAchIndex) ? snap.selectedAchIndex : 0, 0, achCount - 1)
+    : -1;
+  if (snap.varsSelected) state.varsSelected = snap.varsSelected;
+  state.dirty = snap.dataJson !== (state.savedPlotJson || snap.dataJson);
+  state.itemsDirty = snap.itemsJson !== (state.savedItemsJson || snap.itemsJson);
+  state.musicDirty = snap.musicJson !== (state.savedMusicJson || snap.musicJson);
+  state.achDirty = snap.achJson !== (state.savedAchJson || snap.achJson);
+  state.issues = [];
+  ensurePositions(false);
+  validateAll();
+  renderAllDerived();
+  renderTree();
+  renderInspector();
+  updateSelInfo();
+  if (panelShown('variables')) refreshVarsView();
+  if (panelShown('issues')) renderIssues();
+  updateChrome();
+  updateHistoryButtons();
+  restoreEditorFocus(focusDesc);
+  scheduleWorkspaceSave();
+}
+
+function undo() {
+  if (state.historyIndex <= 0) return;
+  const focusDesc = captureEditorFocus();
+  const label = (state.history[state.historyIndex] || {}).label || '编辑';
+  state.historyIndex--;
+  state.historyMergeKey = '';
+  applyHistorySnapshot(state.history[state.historyIndex], focusDesc);
+  setStatus(`已撤回：${label}`);
+}
+
+function redo() {
+  if (state.historyIndex >= state.history.length - 1) return;
+  const focusDesc = captureEditorFocus();
+  state.historyIndex++;
+  const label = (state.history[state.historyIndex] || {}).label || '编辑';
+  state.historyMergeKey = '';
+  applyHistorySnapshot(state.history[state.historyIndex], focusDesc);
+  setStatus(`已回退：${label}`);
+}
+
+function markDirty(label) {
+  state.dirty = true;
+  recordHistory(label);
+  updateChrome();
+}
+
+function markLayoutChange(label) {
+  recordHistory(label || '调整布局');
+  scheduleWorkspaceSave();
+}
+
+function setTextIfChanged(node, text) {
+  if (node && node.textContent !== text) node.textContent = text;
+}
+
+let statusNoticeState = null;
+function clearStatusNotice() {
+  const node = $('#statusText');
+  const bar = $('#statusbar');
+  if (statusNoticeState) {
+    clearTimeout(statusNoticeState.timer);
+    statusNoticeState = null;
+  }
+  if (bar) bar.classList.remove('is-notice-err');
+}
+function setStatus(text) {
+  clearStatusNotice();
+  setTextIfChanged($('#statusText'), text);
+}
+function statusNotice(message, kind = '', duration = 2600) {
+  const node = $('#statusText');
+  const bar = $('#statusbar');
+  if (!node) return;
+  if (statusNoticeState) {
+    clearTimeout(statusNoticeState.timer);
+    if (node.textContent !== statusNoticeState.shown) statusNoticeState.prev = node.textContent;
+  } else {
+    statusNoticeState = { prev: node.textContent, shown: '', timer: null };
+  }
+  if (bar) bar.classList.remove('is-notice-err');
+  node.textContent = message;
+  if (kind === 'err' && bar) bar.classList.add('is-notice-err');
+  const notice = statusNoticeState;
+  notice.shown = message;
+  notice.timer = setTimeout(() => {
+    if (statusNoticeState !== notice) return;
+    statusNoticeState = null;
+    if (bar) bar.classList.remove('is-notice-err');
+    if (node.textContent === notice.shown) node.textContent = notice.prev;
+  }, duration);
+}
+
+let statusActivityCount = 0;
+function updateStatusActivity() {
+  const bar = $('#statusbar');
+  if (bar) bar.classList.toggle('is-busy', statusActivityCount > 0);
+}
+function beginActivity(text) {
+  statusActivityCount++;
+  updateStatusActivity();
+  if (text) setStatus(text);
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    statusActivityCount = Math.max(0, statusActivityCount - 1);
+    updateStatusActivity();
+  };
+}
+
+function toast(message, kind = '') {
+  statusNotice(message, kind);
+}
+
+function updateChrome() {
+  const count = Object.keys(state.data.nodes || {}).length;
+  setTextIfChanged($('#nodeCount'), `${count} 节点`);
+  $('#dirtyBadge').classList.toggle('hidden', !state.dirty && !state.itemsDirty && !state.musicDirty && !state.achDirty && !hasPendingWholeDrafts());
+  setTextIfChanged($('#saveAt'), state.savedAt ? `上次保存 ${state.savedAt}` : '');
+  let errors = 0, warnings = 0;
+  for (const it of state.issues) {
+    if (it.severity === 'error') errors++;
+    else if (it.severity === 'warning') warnings++;
+  }
+  const total = errors + warnings;
+  const cls = 'pill' + (errors ? ' err' : warnings ? ' warn' : ' ok');
+  const issueCount = $('#issueCount');
+  setTextIfChanged(issueCount, String(total));
+  if (issueCount.className !== cls) issueCount.className = cls;
+  const tabCount = $('#tabIssueCount');
+  setTextIfChanged(tabCount, String(total));
+  if (tabCount.className !== cls) tabCount.className = cls;
+  $('#btnItemSave')?.classList.toggle('primary', state.itemsDirty);
+  $('#btnMusicSave')?.classList.toggle('primary', state.musicDirty);
+  $('#btnAchSave')?.classList.toggle('primary', state.achDirty);
+  updateHistoryButtons();
+}
+
+function updateSelInfo() {
+  const id = state.selectedId;
+  setTextIfChanged($('#selInfo'), id ? `选中：${id}` : '未选中节点');
+}
+
+/* --------------------------------------------------------- condition utils */
+
+function splitTopJS(s, op) {
+  const out = [];
+  let cur = '';
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    else if (depth === 0 && c === op[0] && i + 1 < s.length && s[i + 1] === op[1]) {
+      out.push(cur.trim());
+      cur = '';
+      i++;
+      continue;
+    }
+    cur += c;
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+function stripOuterParensJS(t) {
+  let s = t.trim();
+  while (s.length >= 2 && s[0] === '(' && s[s.length - 1] === ')') {
+    let depth = 0;
+    let wrapped = true;
+    for (let i = 0; i + 1 < s.length; i++) {
+      if (s[i] === '(') depth++;
+      else if (s[i] === ')') depth--;
+      if (depth === 0) { wrapped = false; break; }
+    }
+    if (!wrapped) break;
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+const COND_OPS = ['==', '!=', '>=', '<=', '>', '<'];
+
+function conditionSyntaxError(expr) {
+  const s = String(expr || '').trim();
+  if (!s) return null;
+  let depth = 0;
+  for (const c of s) {
+    if (c === '(') depth++;
+    else if (c === ')') {
+      depth--;
+      if (depth < 0) return '右括号多了一个';
+    }
+  }
+  return conditionSyntaxErrorAfterBalance(s, depth);
+}
+
+function musicTracks() {
+  return Array.isArray(state.musicData?.tracks) ? state.musicData.tracks : [];
+}
+
+function musicTrackExists(id) {
+  return Number.isInteger(Number(id)) && Number(id) > 0 && musicTracks().some(track => track.id === Number(id));
+}
+
+function validateMusicData(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.tracks)) {
+    throw new Error('music.json 顶层需要包含 tracks 数组');
+  }
+  const ids = new Set();
+  for (const [index, track] of data.tracks.entries()) {
+    if (!track || typeof track !== 'object' || Array.isArray(track)) throw new Error(`tracks[${index}] 必须是对象`);
+    if (!Number.isInteger(track.id) || track.id < 1) throw new Error(`tracks[${index}].id 必须是大于 0 的整数（0 保留为停止音乐）`);
+    if (ids.has(track.id)) throw new Error(`曲目编号重复：${track.id}`);
+    ids.add(track.id);
+    for (const field of ['name', 'file']) {
+      if (typeof track[field] !== 'string' || !track[field].trim()) throw new Error(`tracks[${index}].${field} 不能为空`);
+    }
+    if (/^(?:[a-z]+:|[\\/])/i.test(track.file) || track.file.split(/[\\/]/).includes('..')) {
+      throw new Error(`tracks[${index}].file 必须是仓库内的相对路径，不能包含 ..`);
+    }
+  }
+  if (data.default_track === undefined) data.default_track = data.tracks[0]?.id || 0;
+  if (data.default_track !== undefined && (!Number.isInteger(data.default_track) || (data.default_track !== 0 && !ids.has(data.default_track)))) {
+    throw new Error('default_track 必须是 0 或曲目表中存在的编号');
+  }
+  return data;
+}
+
+function markMusicDirty(label) {
+  state.musicDirty = true;
+  recordHistory(label || '编辑曲库');
+  updateChrome();
+  $('#btnMusicSave')?.classList.add('primary');
+  scheduleValidate();
+}
+
+function renderMusicView() {
+  const list = $('#musicList');
+  const main = $('#musicMain');
+  if (!list || !main) return;
+  const tracks = musicTracks();
+  setTextIfChanged($('#musicCount'), String(tracks.length));
+  list.textContent = '';
+  const filter = ($('#musicFilter')?.value || '').trim().toLowerCase();
+  const visible = tracks.map((track, index) => ({ track, index })).filter(({ track }) =>
+    !filter || [track.id, track.name, track.file].some(value => String(value ?? '').toLowerCase().includes(filter)));
+  if (!visible.length) list.append(el('div', { class: 'empty-list' }, tracks.length ? '没有匹配的曲目。' : '曲库为空；新增曲目或导入 music.json。'));
+  for (const { track, index } of visible) {
+    const row = el('button', { class: 'item-list-row' + (state.selectedMusicIndex === index ? ' active' : ''), type: 'button', dataset: { musicIndex: String(index) } },
+      el('span', { class: 'item-list-id' }, String(track.id)),
+      el('span', { class: 'item-list-name' }, track.name),
+      track.id === state.musicData.default_track ? el('span', { class: 'pill' }, '默认') : null,
+    );
+    row.addEventListener('click', () => {
+      state.selectedMusicIndex = index;
+      renderMusicView();
+    });
+    list.append(row);
+  }
+
+  main.textContent = '';
+  const selected = tracks[state.selectedMusicIndex];
+  if (!selected) {
+    main.append(el('div', { class: 'empty-panel' }, '选择曲目查看和编辑属性，或新增曲目。曲目文件需位于游戏目录内。'));
+    return;
+  }
+  const head = el('div', { class: 'item-edit-head' },
+    el('h2', null, selected.name),
+    el('span', { class: 'pill' }, `编号 ${selected.id}`),
+    el('span', { class: 'spacer' }),
+    el('button', { class: 'btn small danger' }, '删除曲目'),
+  );
+  head.querySelector('button').addEventListener('click', async () => {
+    if (!await askConfirm('删除曲目', `删除「${selected.name}」后，使用 #(msc,${selected.id}) 的剧情将无法切换到该曲目。确定删除？`, '删除曲目', true)) return;
+    tracks.splice(state.selectedMusicIndex, 1);
+    if (state.musicData.default_track === selected.id) state.musicData.default_track = tracks[0]?.id || 0;
+    state.selectedMusicIndex = Math.min(state.selectedMusicIndex, tracks.length - 1);
+    markMusicDirty('删除曲目');
+    renderMusicView();
+  });
+  main.append(head);
+  const grid = el('div', { class: 'item-edit-grid' });
+  const addInput = (label, key, value, options = {}) => {
+    const control = el('input', { type: 'text', value: value ?? '' });
+    if (options.readOnly) {
+      control.readOnly = true;
+      control.title = '曲目编号创建后固定，避免破坏 #(msc,编号) 指令。';
+    }
+    control.addEventListener('input', () => {
+      selected[key] = key === 'file' ? control.value.trim() : control.value;
+      if (key === 'name') {
+        head.querySelector('h2').textContent = selected.name || '(未命名)';
+        const rowName = list.querySelector(`[data-music-index="${state.selectedMusicIndex}"] .item-list-name`);
+        if (rowName) rowName.textContent = selected.name || '(未命名)';
+      }
+      markMusicDirty();
+      scheduleValidate();
+    });
+    grid.append(el('div', { class: 'field full' }, el('label', null, label), control));
+  };
+  addInput('曲目编号（固定；剧情指令使用 #(msc,编号)）', 'id', String(selected.id), { readOnly: true });
+  addInput('曲名', 'name', selected.name);
+  addInput('音频文件相对路径', 'file', selected.file);
+  const defaultCheck = el('input', { type: 'checkbox', checked: state.musicData.default_track === selected.id });
+  defaultCheck.addEventListener('change', () => {
+    state.musicData.default_track = defaultCheck.checked ? selected.id : 0;
+    markMusicDirty('设置默认曲目');
+    renderMusicView();
+  });
+  grid.append(el('div', { class: 'field full' }, el('label', null, '开局默认曲目'), el('label', { class: 'item-check' }, defaultCheck, '将此曲设为默认剧情音乐')));
+  const directive = el('code', { class: 'music-directive' }, `#(msc,${selected.id})`);
+  grid.append(el('div', { class: 'field full' }, el('label', null, '剧情中切换到此曲'), directive));
+  main.append(grid);
+}
+
+function addMusicTrack() {
+  const used = new Set(musicTracks().map(track => track.id));
+  let id = 1;
+  while (used.has(id)) id++;
+  musicTracks().push({ id, name: '新曲目', file: 'audio/' });
+  state.selectedMusicIndex = musicTracks().length - 1;
+  markMusicDirty('新增曲目');
+  renderMusicView();
+}
+
+async function saveMusic() {
+  if (!state.loaded || !state.musicDirty) return true;
+  const endActivity = beginActivity('保存曲库…');
+  try {
+    validateMusicData(state.musicData);
+    if (state.staticMode) {
+      localStorage.setItem(STATIC_MUSIC_KEY, JSON.stringify({ data: state.musicData, savedAt: new Date().toISOString() }));
+      setStatus('曲库已保存到浏览器本地');
+    } else {
+      const result = await fetchJSON('/api/music', { method: 'POST', body: { data: state.musicData } });
+      setStatus(`已保存到 ${result.path}`);
+    }
+    state.musicDirty = false;
+    state.savedMusicJson = JSON.stringify(state.musicData);
+    updateChrome();
+    $('#btnMusicSave')?.classList.remove('primary');
+    toast(state.staticMode ? '曲库已保存到浏览器本地；导出可下载 music.json' : '已保存 data/music.json', 'ok');
+    return true;
+  } catch (err) {
+    setStatus('曲库保存失败');
+    toast(`保存曲库失败：${err.message}`, 'err');
+    return false;
+  } finally {
+    endActivity();
+  }
+}
+
+async function importMusicFile(file) {
+  if (!file) return;
+  try {
+    let text = await file.text();
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    state.musicData = validateMusicData(JSON.parse(text));
+    state.selectedMusicIndex = state.musicData.tracks.length ? 0 : -1;
+    markMusicDirty('导入 music.json');
+    renderMusicView();
+    toast(`已导入 ${state.musicData.tracks.length} 首曲目`, 'ok');
+  } catch (err) {
+    toast(`导入 music.json 失败：${err.message}`, 'err');
+  }
+}
+
+function exportMusic() {
+  try {
+    const text = serializeForExport(state.musicData);
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }));
+    const link = el('a', { href: url, download: 'music.json' });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已下载 music.json', 'ok');
+  } catch (err) {
+    toast(`导出 music.json 失败：${err.message}`, 'err');
+  }
+}
+
+function achievementsList() {
+  return Array.isArray(state.achData?.achievements) ? state.achData.achievements : [];
+}
+
+function achievementExists(id) {
+  return achievementsList().some(ach => ach && ach.id === id);
+}
+
+function validateAchievementsData(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.achievements)) {
+    throw new Error('achievements.json 顶层需要包含 achievements 数组');
+  }
+  const ids = new Set();
+  for (const [index, ach] of data.achievements.entries()) {
+    if (!ach || typeof ach !== 'object' || Array.isArray(ach)) throw new Error(`achievements[${index}] 必须是对象`);
+    if (typeof ach.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(ach.id)) throw new Error(`achievements[${index}].id 必须由字母、数字、下划线或连字符组成`);
+    if (ids.has(ach.id)) throw new Error(`成就编号重复：${ach.id}`);
+    ids.add(ach.id);
+    for (const field of ['name', 'desc', 'icon', 'condition']) {
+      if (ach[field] !== undefined && typeof ach[field] !== 'string') throw new Error(`achievements[${index}].${field} 必须是字符串`);
+    }
+    if (typeof ach.name !== 'string' || !ach.name.trim()) throw new Error(`achievements[${index}].name 不能为空`);
+    if (ach.ending !== undefined && typeof ach.ending !== 'boolean') throw new Error(`achievements[${index}].ending 必须是布尔值`);
+    const icon = typeof ach.icon === 'string' ? ach.icon.trim() : '';
+    if (icon) {
+      const iconPath = icon.replace(/\\/g, '/');
+      if (iconPath.startsWith('/') || /^[A-Za-z]:/.test(iconPath) || iconPath.split('/').includes('..')) {
+        throw new Error(`achievements[${index}].icon 必须是仓库内的相对路径，不能包含 ..`);
+      }
+    }
+  }
+  return data;
+}
+
+function markAchDirty(label) {
+  state.achDirty = true;
+  recordHistory(label || '编辑成就');
+  updateChrome();
+  $('#btnAchSave')?.classList.add('primary');
+  scheduleValidate();
+}
+
+function renderAchievementsView() {
+  const list = $('#achList');
+  const main = $('#achMain');
+  if (!list || !main) return;
+  const listData = achievementsList();
+  setTextIfChanged($('#achCount'), String(listData.length));
+  list.textContent = '';
+  const filter = ($('#achFilter')?.value || '').trim().toLowerCase();
+  const visible = listData.map((ach, index) => ({ ach, index })).filter(({ ach }) =>
+    !filter || [ach.id, ach.name, ach.desc, ach.condition].some(value => String(value ?? '').toLowerCase().includes(filter)));
+  if (!visible.length) list.append(el('div', { class: 'empty-list' }, listData.length ? '没有匹配的成就。' : '成就表为空；导入 achievements.json 或新增成就。'));
+  for (const { ach, index } of visible) {
+    const row = el('button', { class: 'item-list-row' + (state.selectedAchIndex === index ? ' active' : ''), type: 'button', dataset: { achIndex: String(index) } },
+      el('span', { class: 'item-list-id' }, ach.id),
+      el('span', { class: 'item-list-name' }, ach.name || '(未命名)'),
+      ach.ending ? el('span', { class: 'pill' }, '结局') : null,
+      el('span', { class: 'pill ach-cond-pill' + (ach.condition && String(ach.condition).trim() ? '' : ' hidden') }, '条件'),
+    );
+    row.addEventListener('click', () => {
+      state.selectedAchIndex = index;
+      renderAchievementsView();
+    });
+    list.append(row);
+  }
+
+  main.textContent = '';
+  const selected = listData[state.selectedAchIndex];
+  if (!selected) {
+    main.append(el('div', { class: 'empty-panel' }, '选择成就查看和编辑属性，或新增成就。'));
+    return;
+  }
+  const head = el('div', { class: 'item-edit-head' },
+    el('h2', null, selected.name || '未命名成就'),
+    el('span', { class: 'pill' }, `编号 ${selected.id}`),
+    el('span', { class: 'spacer' }),
+    el('button', { class: 'btn small danger' }, '删除成就'),
+  );
+  head.querySelector('button').addEventListener('click', async () => {
+    if (!await askConfirm('删除成就', `删除「${selected.name || selected.id}」后，使用 #(ach,${selected.id}) 的剧情将无法解锁它（已有进度中已解锁的记录不受影响）。确定删除？`, '删除成就', true)) return;
+    listData.splice(state.selectedAchIndex, 1);
+    state.selectedAchIndex = Math.min(state.selectedAchIndex, listData.length - 1);
+    markAchDirty('删除成就');
+    renderAchievementsView();
+  });
+  main.append(head);
+  const grid = el('div', { class: 'item-edit-grid' });
+  const addInput = (label, key, value, options = {}) => {
+    const control = options.multiline ? el('textarea', { class: options.class || '', rows: options.rows || 3 }) : el('input', { type: 'text', value: value ?? '' });
+    if (options.multiline) control.value = value ?? '';
+    if (options.placeholder) control.placeholder = options.placeholder;
+    if (options.readOnly) {
+      control.readOnly = true;
+      control.title = '成就编号创建后固定，避免破坏 #(ach,id) 指令。';
+    }
+    control.addEventListener('input', () => {
+      if (key === 'icon') {
+        selected[key] = control.value.trim();
+      } else if (key === 'condition') {
+        if (control.value.trim()) selected.condition = control.value;
+        else delete selected.condition;
+        const condPill = list.querySelector(`[data-ach-index="${state.selectedAchIndex}"] .ach-cond-pill`);
+        if (condPill) condPill.classList.toggle('hidden', !control.value.trim());
+      } else {
+        selected[key] = control.value;
+      }
+      if (key === 'name') {
+        head.querySelector('h2').textContent = selected.name || '未命名成就';
+        const rowName = list.querySelector(`[data-ach-index="${state.selectedAchIndex}"] .item-list-name`);
+        if (rowName) rowName.textContent = selected.name || '(未命名)';
+      }
+      markAchDirty();
+    });
+    control.dataset.achField = key;
+    grid.append(el('div', { class: `field${options.full ? ' full' : ''}` }, el('label', null, label), control));
+  };
+  addInput('编号（固定；剧情指令使用 #(ach,编号)）', 'id', selected.id, { readOnly: true, full: true });
+  addInput('名称', 'name', selected.name || '', { full: true });
+  addInput('描述', 'desc', selected.desc || '', { multiline: true, rows: 3, full: true });
+  addInput('图标相对路径（如 images/ach/first_ending.png；留空用内置徽章）', 'icon', selected.icon || '', { full: true, placeholder: 'images/ach/first_ending.png' });
+  main.append(grid);
+
+  const conditionInput = el('input', {
+    type: 'text', value: selected.condition || '',
+    placeholder: '例如 is_game_1_win == true（留空 = 只能由 #(ach) 或结局解锁）',
+  });
+  conditionInput.dataset.achField = 'condition';
+  const conditionMessage = el('div', { class: 'token-mismatch' });
+  const conditionWrap = makeConditionTools(conditionInput);
+  conditionWrap.classList.add('effect-condition');
+  const syncCondition = () => {
+    const error = conditionSyntaxError(conditionInput.value);
+    conditionMessage.textContent = error ? `条件语法错误：${error}` : '';
+    if (conditionInput.value.trim()) selected.condition = conditionInput.value;
+    else delete selected.condition;
+    const condPill = list.querySelector(`[data-ach-index="${state.selectedAchIndex}"] .ach-cond-pill`);
+    if (condPill) condPill.classList.toggle('hidden', !conditionInput.value.trim());
+  };
+  conditionInput.addEventListener('input', () => {
+    syncCondition();
+    markAchDirty();
+  });
+  syncCondition();
+  main.append(el('div', { class: 'field full' }, el('label', null, '自动解锁条件（每次节点效果 / 小游戏结果写回后检查，满足即解锁）'), conditionWrap, conditionMessage));
+
+  const endingCheck = el('input', { type: 'checkbox', checked: Boolean(selected.ending) });
+  endingCheck.addEventListener('change', () => {
+    if (endingCheck.checked) selected.ending = true;
+    else delete selected.ending;
+    markAchDirty('修改成就结局标记');
+    renderAchievementsView();
+  });
+  main.append(el('div', { class: 'field full' }, el('label', null, '解锁方式'),
+    el('label', { class: 'item-check' }, endingCheck, '达成任意结局时解锁（ending = true）')));
+
+  const directive = el('code', { class: 'music-directive' }, `#(ach,${selected.id})`);
+  main.append(el('div', { class: 'field full' }, el('label', null, '剧情中解锁此成就'), directive));
+}
+
+function addAchievement() {
+  const used = new Set(achievementsList().map(ach => ach.id));
+  let n = 1;
+  while (used.has(`ach${n}`)) n++;
+  achievementsList().push({ id: `ach${n}`, name: '新成就', desc: '', icon: '', condition: '', ending: false });
+  state.selectedAchIndex = achievementsList().length - 1;
+  markAchDirty('新增成就');
+  renderAchievementsView();
+}
+
+async function saveAchievements() {
+  if (!state.loaded || !state.achDirty) return true;
+  const endActivity = beginActivity('保存成就表…');
+  try {
+    validateAchievementsData(state.achData);
+    if (state.staticMode) {
+      localStorage.setItem(STATIC_ACH_KEY, JSON.stringify({ data: state.achData, savedAt: new Date().toISOString() }));
+      setStatus('成就表已保存到浏览器本地');
+    } else {
+      const result = await fetchJSON('/api/achievements', { method: 'POST', body: { data: state.achData } });
+      setStatus(`已保存到 ${result.path}`);
+    }
+    state.achDirty = false;
+    state.savedAchJson = JSON.stringify(state.achData);
+    updateChrome();
+    $('#btnAchSave')?.classList.remove('primary');
+    toast(state.staticMode ? '成就表已保存到浏览器本地；导出可下载 achievements.json' : '已保存 data/achievements.json', 'ok');
+    return true;
+  } catch (err) {
+    setStatus('成就表保存失败');
+    toast(`保存成就表失败：${err.message}`, 'err');
+    return false;
+  } finally {
+    endActivity();
+  }
+}
+
+async function importAchievementsFile(file) {
+  if (!file) return;
+  try {
+    let text = await file.text();
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    state.achData = validateAchievementsData(JSON.parse(text));
+    state.selectedAchIndex = state.achData.achievements.length ? 0 : -1;
+    markAchDirty('导入 achievements.json');
+    renderAchievementsView();
+    toast(`已导入 ${state.achData.achievements.length} 个成就`, 'ok');
+  } catch (err) {
+    toast(`导入 achievements.json 失败：${err.message}`, 'err');
+  }
+}
+
+function exportAchievements() {
+  try {
+    const text = serializeForExport(state.achData);
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }));
+    const link = el('a', { href: url, download: 'achievements.json' });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已下载 achievements.json', 'ok');
+  } catch (err) {
+    toast(`导出 achievements.json 失败：${err.message}`, 'err');
+  }
+}
+
+function conditionSyntaxErrorAfterBalance(s, depth) {
+  if (depth !== 0) return '括号没有配对';
+  for (const orTerm of splitTopJS(s, '||')) {
+    if (!orTerm) return '|| 有一边是空的';
+    for (const andTerm of splitTopJS(orTerm, '&&')) {
+      if (!andTerm) return '&& 有一边是空的';
+      const t = stripOuterParensJS(andTerm);
+      if (t.includes('||') || t.includes('&&')) {
+        const inner = conditionSyntaxError(t);
+        if (inner) return inner;
+        continue;
+      }
+      if (/^!?has_item\s*\(\s*(?:"[A-Za-z0-9_-]+"|[A-Za-z0-9_-]+)\s*\)$/.test(t)) continue;
+      if (t.includes('has_item')) return '道具条件格式应为 has_item(编号) 或 !has_item(编号)';
+      const m = t.match(/^(\S+)\s+(\S+)\s*(.*)$/);
+      if (!m) {
+        if (!t.trim()) return '缺少变量名';
+        // 只有一个 token：缺少运算符
+        return '缺少运算符（比较要写 ==，不是 =）';
+      }
+      const [, name, op, rightRaw] = m;
+      const right = rightRaw.trim();
+      if (!name) return '缺少变量名';
+      if (!op) return '缺少运算符（比较要写 ==，不是 =）';
+      if (!COND_OPS.includes(op)) return `运算符 "${op}" 不认识（比较要写 ==，不是 =）`;
+      if (!right) return `运算符 ${op} 后面没有值`;
+    }
+  }
+  return null;
+}
+
+function conditionItemIds(expr) {
+  return [...String(expr || '').matchAll(/!?has_item\s*\(\s*(?:"([A-Za-z0-9_-]+)"|([A-Za-z0-9_-]+))\s*\)/g)].map(m => m[1] || m[2]);
+}
+
+function itemList() {
+  return Array.isArray(state.itemsData?.items) ? state.itemsData.items : [];
+}
+
+function hasItemDefinition(id) {
+  return itemList().some(item => item && item.id === id);
+}
+
+const INVERSE_CONDITION_OP = { '==': '!=', '!=': '==', '>': '<=', '<=': '>', '<': '>=', '>=': '<' };
+
+function splitConditionExpression(expr) {
+  const terms = [];
+  const joins = [];
+  let start = 0;
+  let depth = 0;
+  let quote = '';
+  let escaped = false;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') { depth++; continue; }
+    if (ch === ')') { depth--; continue; }
+    if (depth === 0 && (expr.startsWith('&&', i) || expr.startsWith('||', i))) {
+      terms.push(expr.slice(start, i).trim());
+      joins.push(expr.slice(i, i + 2));
+      start = i + 2;
+      i++;
+    }
+  }
+  terms.push(expr.slice(start).trim());
+  return { terms, joins };
+}
+
+function parseConditionForBuilder(expression, nested = false) {
+  const source = String(expression || '').trim();
+  if (!source) return nested ? { rows: [], error: '分组条件不能为空。' } : { rows: [], error: '' };
+  const { terms, joins } = splitConditionExpression(source);
+  if (joins.length !== terms.length - 1) return { rows: [], error: '条件连接符不完整；原文不会被修改。' };
+  const rows = [];
+  for (let index = 0; index < terms.length; index++) {
+    const term = terms[index].trim();
+    if (!term) return { rows: [], error: '条件中包含空项；原文不会被修改。' };
+    const atom = stripOuterParensJS(term);
+    if (splitConditionExpression(atom).joins.length) {
+      if (atom === term) return { rows: [], error: '条件连接符不完整；原文不会被修改。' };
+      const sub = parseConditionForBuilder(atom, true);
+      if (sub.error) return { rows: [], error: sub.error };
+      rows.push({ type: 'group', rows: sub.rows, join: joins[index - 1] || '&&' });
+      continue;
+    }
+    const item = atom.match(/^(!?)has_item\s*\(\s*(?:"([A-Za-z0-9_-]+)"|([A-Za-z0-9_-]+))\s*\)$/);
+    if (item) {
+      rows.push({ type: 'item', id: item[2] || item[3], negate: Boolean(item[1]), join: joins[index - 1] || '&&' });
+      continue;
+    }
+    const comparison = atom.match(/^(\S+)\s+(==|!=|>=|<=|>|<)\s+([\s\S]+)$/);
+    if (!comparison) return { rows: [], error: '此条件包含暂不支持图形化编辑的写法；原文不会被修改。' };
+    const [, key, sourceOp, value] = comparison;
+    const negate = sourceOp in INVERSE_CONDITION_OP && ['!=', '<=', '>='].includes(sourceOp);
+    rows.push({
+      type: 'variable', key, op: negate ? INVERSE_CONDITION_OP[sourceOp] : sourceOp,
+      value: value.trim(), negate, join: joins[index - 1] || '&&',
+    });
+  }
+  if (joins.length !== rows.length - 1) return { rows: [], error: '条件连接符不完整；原文不会被修改。' };
+  return { rows, error: '' };
+}
+
+function conditionBuilderExpression(rows) {
+  return rows.map((row, index) => {
+    let atom;
+    if (row.type === 'group') {
+      const inner = conditionBuilderExpression(Array.isArray(row.rows) ? row.rows : []);
+      if (!inner) throw new Error('请完成分组内的条件');
+      atom = `( ${inner} )`;
+    } else if (row.type === 'item') {
+      if (!row.id) throw new Error('请选择道具');
+      atom = `${row.negate ? '!' : ''}has_item(${row.id})`;
+    } else {
+      const key = String(row.key || '').trim();
+      const value = String(row.value ?? '').trim();
+      if (!key) throw new Error('请填写变量名');
+      if (!value) throw new Error('请填写比较值');
+      const op = row.negate ? INVERSE_CONDITION_OP[row.op] : row.op;
+      if (!op) throw new Error('请选择有效的比较方式');
+      atom = `${key} ${op} ${value}`;
+    }
+    if (index === 0) return atom;
+    return `${row.join || '&&'} ${atom}`;
+  }).join(' ');
+}
+
+let scratchMenuState = null;
+function closeScratchMenu() {
+  if (!scratchMenuState) return;
+  const current = scratchMenuState;
+  scratchMenuState = null;
+  if (typeof current.cleanup === 'function') current.cleanup();
+  current.menu.remove();
+  current.anchor.classList.remove('is-open');
+}
+
+function openScratchMenu(anchor, options, current, onPick) {
+  if (scratchMenuState && scratchMenuState.anchor === anchor) {
+    closeScratchMenu();
+    return;
+  }
+  closeScratchMenu();
+  const menu = el('div', { class: 'scratch-menu', role: 'listbox' });
+  for (const option of options) {
+    const item = el('button', {
+      class: 'scratch-menu-item' + (String(option.value) === String(current) ? ' is-selected' : ''),
+      type: 'button', role: 'option',
+    }, option.label);
+    item.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      closeScratchMenu();
+      onPick(option.value);
+    });
+    menu.append(item);
+  }
+  document.body.append(menu);
+  anchor.classList.add('is-open');
+  const rect = anchor.getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  let left = rect.left;
+  let top = rect.bottom + 4;
+  if (left + menuRect.width > window.innerWidth - 8) left = window.innerWidth - menuRect.width - 8;
+  if (left < 8) left = 8;
+  if (top + menuRect.height > window.innerHeight - 8) top = Math.max(8, rect.top - menuRect.height - 4);
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+  const onDown = (e) => {
+    if (menu.contains(e.target) || anchor.contains(e.target)) return;
+    closeScratchMenu();
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeScratchMenu();
+    }
+  };
+  const onScroll = () => closeScratchMenu();
+  document.addEventListener('mousedown', onDown, true);
+  document.addEventListener('keydown', onKey, true);
+  window.addEventListener('scroll', onScroll, true);
+  scratchMenuState = {
+    anchor, menu,
+    cleanup: () => {
+      document.removeEventListener('mousedown', onDown, true);
+      document.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('scroll', onScroll, true);
+    },
+  };
+}
+
+function scratchField(label, options, current, onPick, extraClass, title) {
+  const btn = el('button', {
+    class: `scratch-field ${extraClass || ''}`.trim(),
+    type: 'button',
+    title: title || '',
+  }, label);
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openScratchMenu(btn, options, current, onPick);
+  });
+  return btn;
+}
+
+function makeConditionTools(input) {
+  input.hidden = false;
+  input.removeAttribute('aria-hidden');
+  input.removeAttribute('tabindex');
+  input.classList.add('condition-raw');
+  const panel = el('div', { class: 'condition-builder' });
+  const wrapper = el('div', { class: 'condition-tools condition-editor' }, input, panel);
+  const newVariableRow = () => ({ type: 'variable', key: '', op: '==', value: '', negate: false, join: '&&' });
+  const parsed = parseConditionForBuilder(input.value);
+  let rows = parsed.rows;
+  let loadError = parsed.error;
+  let textError = '';
+  let syncingInput = false;
+  let validationOutput = null;
+
+  const syncFromRows = () => {
+    let expression;
+    try {
+      expression = conditionBuilderExpression(rows);
+    } catch (error) {
+      if (validationOutput) validationOutput.textContent = error.message;
+      return false;
+    }
+    if (validationOutput) validationOutput.textContent = '';
+    loadError = '';
+    textError = '';
+    if (input.value !== expression) {
+      input.value = expression;
+      syncingInput = true;
+      try {
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      } finally {
+        syncingInput = false;
+      }
+    }
+    return true;
+  };
+
+  const renderRows = (list, container, depth) => {
+    list.forEach((rule, index) => {
+      if (!rule || typeof rule !== 'object') list[index] = newVariableRow();
+      const item = list[index];
+      if (!item.join) item.join = '&&';
+      const row = el('div', { class: 'scratch-row' });
+      if (index > 0) {
+        const joinField = scratchField(
+          (item.join || '&&') === '||' ? '或' : '且',
+          [{ value: '&&', label: '且' }, { value: '||', label: '或' }],
+          item.join || '&&',
+          (value) => { item.join = value; joinField.textContent = value === '||' ? '或' : '且'; syncFromRows(); },
+          'scratch-join', '与上一条条件的连接方式',
+        );
+        row.append(joinField);
+      } else {
+        row.append(el('span', { class: 'scratch-first' }, '当'));
+      }
+      const block = el('div', { class: 'scratch-block' + (item.type === 'group' ? ' scratch-group' : '') });
+      block.append(scratchField(
+        item.type === 'item' ? '拥有道具' : item.type === 'group' ? '分组' : '变量',
+        [{ value: 'variable', label: '变量比较' }, { value: 'item', label: '道具持有' }, { value: 'group', label: '条件分组' }],
+        item.type || 'variable',
+        (value) => {
+          if (value === item.type) return;
+          item.type = value;
+          if (value === 'group') {
+            item.rows = [newVariableRow()];
+            delete item.key; delete item.op; delete item.value; delete item.id; delete item.negate;
+          } else if (value === 'item') {
+            delete item.rows; delete item.key; delete item.op; delete item.value;
+            if (!item.id) item.id = itemList()[0]?.id || '';
+            item.negate = Boolean(item.negate);
+          } else {
+            delete item.rows; delete item.id;
+            item.key = item.key || '';
+            item.op = item.op || '==';
+            item.value = item.value ?? '';
+            item.negate = Boolean(item.negate);
+          }
+          syncFromRows();
+          renderBuilder();
+        },
+        'scratch-kind', '选择条件类型',
+      ));
+      if (item.type === 'group') {
+        if (!Array.isArray(item.rows)) item.rows = [newVariableRow()];
+        const groupBody = el('div', { class: 'scratch-group-body' });
+        renderRows(item.rows, groupBody, depth + 1);
+        const groupAdd = el('button', { class: 'mini-btn scratch-group-add', type: 'button', title: '在分组内添加条件', 'aria-label': '在分组内添加条件' }, '＋');
+        groupAdd.addEventListener('click', () => {
+          item.rows.push(newVariableRow());
+          syncFromRows();
+          renderBuilder();
+        });
+        block.append(groupBody, groupAdd);
+      } else if (item.type === 'item') {
+        if (!item.id && itemList().length) item.id = itemList()[0].id;
+        const itemInput = el('input', {
+          class: 'scratch-input scratch-item', type: 'text', value: item.id || '',
+          list: 'itemIdList', placeholder: '搜索道具编号/名称', 'data-native-undo': true,
+        });
+        itemInput.addEventListener('input', () => { item.id = itemInput.value.trim(); syncFromRows(); });
+        block.append(itemInput);
+      } else {
+        const variable = el('input', {
+          class: 'scratch-input scratch-var', type: 'text', value: item.key || '',
+          list: 'varNameList', placeholder: '搜索/输入变量名', 'data-native-undo': true,
+        });
+        variable.addEventListener('input', () => { item.key = variable.value.trim(); syncFromRows(); });
+        const opField = scratchField(
+          item.op || '==',
+          COND_OPS.map(value => ({ value, label: value })),
+          item.op || '==',
+          (value) => { item.op = value; opField.textContent = value; syncFromRows(); },
+          'scratch-op', '比较运算符',
+        );
+        const value = el('input', {
+          class: 'scratch-input scratch-value', type: 'text', value: item.value || '',
+          placeholder: '比较值', 'data-native-undo': true,
+        });
+        value.addEventListener('input', () => { item.value = value.value; syncFromRows(); });
+        block.append(variable, opField, value);
+      }
+      row.append(block);
+      if (item.type !== 'group') {
+        const negField = scratchField(
+          item.negate ? '不满足' : '满足',
+          [{ value: 'false', label: '满足' }, { value: 'true', label: '不满足' }],
+          String(Boolean(item.negate)),
+          (value) => { item.negate = value === 'true'; negField.textContent = item.negate ? '不满足' : '满足'; syncFromRows(); },
+          'scratch-neg', '是否取反',
+        );
+        row.append(negField);
+      }
+      const groupToggle = el('button', {
+        class: 'mini-btn scratch-group-toggle',
+        type: 'button',
+        title: item.type === 'group' ? '取消分组（展开括号）' : '将这个条件放入分组（加括号）',
+        'aria-label': item.type === 'group' ? '取消分组' : '分组',
+      }, item.type === 'group' ? '拆组' : '分组');
+      groupToggle.addEventListener('click', () => {
+        if (item.type === 'group') {
+          const inner = Array.isArray(item.rows) ? item.rows : [];
+          if (!inner.length) {
+            list.splice(index, 1);
+          } else {
+            inner[0].join = item.join || inner[0].join || '&&';
+            list.splice(index, 1, ...inner);
+          }
+        } else {
+          list.splice(index, 1, {
+            type: 'group',
+            rows: [item],
+            join: item.join || '&&',
+          });
+        }
+        syncFromRows();
+        renderBuilder();
+      });
+      const remove = el('button', { class: 'mini-btn scratch-remove', type: 'button', title: '删除条件' }, '✕');
+      remove.addEventListener('click', () => { list.splice(index, 1); syncFromRows(); renderBuilder(); });
+      row.append(groupToggle, remove);
+      container.append(row);
+    });
+  };
+
+  const renderBuilder = () => {
+    closeScratchMenu();
+    panel.textContent = '';
+    panel.dataset.depth = '0';
+    const warning = loadError || textError;
+    if (warning) panel.append(el('div', { class: 'condition-builder-warning' }, warning));
+    const controls = el('div', { class: 'condition-builder-actions' });
+    const addRule = el('button', { class: 'btn small', type: 'button', title: '添加条件规则', 'aria-label': '添加条件规则' }, '＋');
+    addRule.addEventListener('click', () => {
+      rows.push(newVariableRow());
+      syncFromRows();
+      renderBuilder();
+    });
+    const reset = el('button', { class: 'btn small', type: 'button' }, loadError ? '从空白开始' : '清空');
+    reset.addEventListener('click', () => {
+      rows = [];
+      loadError = '';
+      textError = '';
+      syncFromRows();
+      renderBuilder();
+    });
+    controls.append(addRule, reset);
+    panel.append(controls);
+
+    if (!rows.length) panel.append(el('div', { class: 'condition-builder-empty' }, '没有条件：始终可用。'));
+    renderRows(rows, panel, 0);
+
+    const footer = el('div', { class: 'condition-builder-footer' });
+    const error = el('span', { class: 'condition-builder-error' });
+    validationOutput = error;
+    footer.append(error);
+    panel.append(footer);
+  };
+
+  input.addEventListener('input', () => {
+    if (syncingInput) return;
+    const next = parseConditionForBuilder(input.value);
+    loadError = '';
+    textError = next.error;
+    rows = next.rows;
+    renderBuilder();
+  });
+
+  renderBuilder();
+  return wrapper;
+}
+
+function validateItemsData(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.items)) {
+    throw new Error('items.json 顶层需要包含 items 数组');
+  }
+  const ids = new Set();
+  for (const [index, item] of data.items.entries()) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error(`items[${index}] 必须是对象`);
+    if (typeof item.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(item.id)) throw new Error(`items[${index}].id 必须由字母、数字、下划线或连字符组成`);
+    if (ids.has(item.id)) throw new Error(`道具编号重复：${item.id}`);
+    ids.add(item.id);
+    for (const field of ['type', 'name', 'desc']) {
+      if (item[field] !== undefined && typeof item[field] !== 'string') throw new Error(`items[${index}].${field} 必须是字符串`);
+    }
+    if (item.box !== undefined && typeof item.box !== 'boolean') throw new Error(`items[${index}].box 必须是布尔值`);
+    if (item.doc !== undefined && (!Array.isArray(item.doc) || !item.doc.every(line => typeof line === 'string'))) {
+      throw new Error(`items[${index}].doc 必须是字符串数组`);
+    }
+    if (item.effects !== undefined && !Array.isArray(item.effects)) throw new Error(`items[${index}].effects 必须是数组`);
+    for (const [effectIndex, effect] of (item.effects || []).entries()) {
+      if (!effect || typeof effect !== 'object' || Array.isArray(effect)) throw new Error(`items[${index}].effects[${effectIndex}] 必须是对象`);
+      if (!['set', 'add', 'sub', 'toggle', 'get'].includes(effect.op)) throw new Error(`items[${index}].effects[${effectIndex}].op 无效`);
+      if (typeof effect.key !== 'string' || !effect.key.trim()) throw new Error(`items[${index}].effects[${effectIndex}].key 不能为空`);
+      if (effect.condition !== undefined && typeof effect.condition !== 'string') throw new Error(`items[${index}].effects[${effectIndex}].condition 必须是字符串`);
+      if (!['toggle', 'get'].includes(effect.op)
+        && !['boolean', 'number', 'string'].includes(typeof effect.value)) {
+        throw new Error(`items[${index}].effects[${effectIndex}].value 必须是数字、布尔值或字符串`);
+      }
+    }
+    if (item.type === '消耗品' && (!Array.isArray(item.effects) || item.effects.length === 0)) {
+      throw new Error(`消耗品「${item.name || item.id}」至少需要一个使用效果`);
+    }
+  }
+  return data;
+}
+
+function markItemsDirty(label) {
+  state.itemsDirty = true;
+  recordHistory(label || '编辑道具');
+  updateChrome();
+  const saveButton = $('#btnItemSave');
+  if (saveButton) saveButton.classList.add('primary');
+  scheduleValidate();
+}
+
+function collectItemReferences(itemId) {
+  const refs = [];
+  const nodes = state.data.nodes || {};
+  const addDirectiveRefs = (line, ref) => {
+    if (typeof line !== 'string') return;
+    const re = /[#@]\(([^)]*)\)/g;
+    let m;
+    while ((m = re.exec(line))) {
+      const parts = m[1].split(',').map(s => s.trim());
+      if (parts[0] !== 'get' || parts[1] !== itemId) continue;
+      const snippet = line.replace(/\s+/g, ' ').trim().slice(0, 80);
+      refs.push({ ...ref, detail: `${m[0]}${snippet ? ` · ${snippet}` : ''}` });
+    }
+  };
+  const scanTextArray = (arr, nodeId, section, wherePrefix, extra = {}) => {
+    if (!Array.isArray(arr)) return;
+    arr.forEach((line, i) => {
+      addDirectiveRefs(line, { nodeId, section, ...extra, where: `${wherePrefix}[${i}]` });
+    });
+  };
+  for (const [nodeId, node] of Object.entries(nodes)) {
+    if (!node || typeof node !== 'object') continue;
+    scanTextArray(node.text, nodeId, 'text', 'text');
+    if (Array.isArray(node.random_texts)) {
+      node.random_texts.forEach((rt, ri) => {
+        if (!rt || typeof rt !== 'object') return;
+        scanTextArray(rt.text, nodeId, 'random', `random_texts[${ri}].text`, { rtIndex: ri });
+        if (rt.condition && conditionItemIds(rt.condition).includes(itemId)) {
+          refs.push({ nodeId, section: 'random', rtIndex: ri, where: `random_texts[${ri}].condition`, detail: rt.condition });
+        }
+      });
+    }
+    if (Array.isArray(node.choices)) {
+      node.choices.forEach((c, ci) => {
+        if (!c || typeof c !== 'object') return;
+        addDirectiveRefs(c.text, { nodeId, section: 'choices', choiceIndex: ci, where: `choices[${ci}].text` });
+        if (c.condition && conditionItemIds(c.condition).includes(itemId)) {
+          refs.push({ nodeId, section: 'choices', choiceIndex: ci, where: `choices[${ci}].condition`, detail: c.condition });
+        }
+      });
+    }
+    if (Array.isArray(node.effects)) {
+      node.effects.forEach((eff, ei) => {
+        if (!eff || typeof eff !== 'object') return;
+        if (eff.op === 'get' && eff.key === itemId) {
+          refs.push({ nodeId, section: 'effects', effectIndex: ei, where: `effects[${ei}].key`, detail: `获得道具 ${itemId}` });
+        }
+        if (eff.condition && conditionItemIds(eff.condition).includes(itemId)) {
+          refs.push({ nodeId, section: 'effects', effectIndex: ei, where: `effects[${ei}].condition`, detail: eff.condition });
+        }
+      });
+    }
+  }
+  for (const other of itemList()) {
+    if (!other || typeof other !== 'object' || !Array.isArray(other.effects)) continue;
+    other.effects.forEach((eff, ei) => {
+      if (!eff || typeof eff !== 'object') return;
+      if (eff.op === 'get' && eff.key === itemId) {
+        refs.push({ itemId: other.id, where: `道具 ${other.id} 的 effects[${ei}].key`, detail: `获得道具 ${itemId}` });
+      }
+      if (eff.condition && conditionItemIds(eff.condition).includes(itemId)) {
+        refs.push({ itemId: other.id, where: `道具 ${other.id} 的 effects[${ei}].condition`, detail: eff.condition });
+      }
+    });
+  }
+  return refs;
+}
+
+function renderItemsView() {
+  finishActiveInlineDirective();
+  const list = $('#itemList');
+  const main = $('#itemMain');
+  if (!list || !main) return;
+  const items = itemList();
+  setTextIfChanged($('#itemCount'), String(items.length));
+  list.textContent = '';
+  const filter = ($('#itemFilter')?.value || '').trim().toLowerCase();
+  const visible = items.map((item, index) => ({ item, index })).filter(({ item }) =>
+    !filter || [item.id, item.name, item.type].some(value => String(value || '').toLowerCase().includes(filter)));
+  if (!visible.length) list.append(el('div', { class: 'empty-list' }, items.length ? '没有匹配的道具。' : '道具表为空；导入 items.json 或新增道具。'));
+  for (const { item, index } of visible) {
+    const row = el('button', { class: 'item-list-row' + (state.selectedItemIndex === index ? ' active' : ''), type: 'button', dataset: { itemIndex: String(index) } },
+      el('span', { class: 'item-list-id' }, item.id),
+      el('span', { class: 'item-list-name' }, item.name || '(未命名)'),
+      item.box || item.type === '卡牌盒' ? el('span', { class: 'pill' }, '卡牌盒') : null,
+      item.type === '消耗品' ? el('span', { class: 'pill' }, '消耗品') : null,
+    );
+    row.addEventListener('click', () => {
+      state.selectedItemIndex = index;
+      renderItemsView();
+    });
+    list.append(row);
+  }
+
+  main.textContent = '';
+  const selected = items[state.selectedItemIndex];
+  if (!selected) {
+    main.append(el('div', { class: 'empty-panel' }, '选择道具查看和编辑属性，或新增道具。'));
+    return;
+  }
+  const itemRefs = collectItemReferences(selected.id);
+  const head = el('div', { class: 'item-edit-head' },
+    el('h2', null, selected.name || '未命名道具'),
+    el('span', { class: 'pill' }, `编号 ${selected.id}`),
+    el('span', { class: 'pill' }, `引用 ${itemRefs.length}`),
+    el('span', { class: 'spacer' }),
+    el('button', { class: 'btn small danger' }, '删除道具'),
+  );
+  head.querySelector('button').addEventListener('click', async () => {
+    if (!await askConfirm('删除道具', `删除「${selected.name || selected.id}」后，引用它的 #(get)、get effect 与 has_item 条件将无法生效。确定删除？`, '删除道具', true)) return;
+    items.splice(state.selectedItemIndex, 1);
+    state.selectedItemIndex = Math.min(state.selectedItemIndex, items.length - 1);
+    markItemsDirty('删除道具');
+    renderItemsView();
+  });
+  main.append(head);
+  const grid = el('div', { class: 'item-edit-grid' });
+  const addInput = (label, key, value, options = {}) => {
+    const control = options.multiline ? el('textarea', { class: options.class || '', rows: options.rows || 3 }) : el('input', { type: 'text', value: value ?? '' });
+    if (options.multiline) control.value = value ?? '';
+    if (options.readOnly) {
+      control.readOnly = true;
+      control.title = '编号创建后固定，避免破坏剧情与条件中的引用。';
+    }
+    control.addEventListener('input', () => {
+      const next = options.multiline ? control.value.split(/\r\n|\r|\n/) : control.value;
+      selected[key] = options.multiline && control.value === '' ? [] : next;
+      if (key === 'name') {
+        head.querySelector('h2').textContent = selected.name || '未命名道具';
+        const rowName = list.querySelector(`[data-item-index="${state.selectedItemIndex}"] .item-list-name`);
+        if (rowName) rowName.textContent = selected.name || '(未命名)';
+      }
+      markItemsDirty();
+    });
+    grid.append(el('div', { class: `field${options.full ? ' full' : ''}` }, el('label', null, label), control));
+  };
+  addInput('编号（固定）', 'id', selected.id, { readOnly: true });
+  const typeSelect = opts(ITEM_TYPES, selected.type || '物品');
+  typeSelect.addEventListener('change', () => {
+    selected.type = typeSelect.value;
+    if (selected.type === '卡牌盒') selected.box = true;
+    else delete selected.box;
+    markItemsDirty('修改道具类型');
+    renderItemsView();
+  });
+  grid.append(el('div', { class: 'field' }, el('label', null, '类型'), typeSelect));
+  addInput('名称', 'name', selected.name || '');
+  addInput('描述', 'desc', selected.desc || '', { multiline: true, rows: 4, full: true, class: 'item-desc' });
+  main.append(grid);
+
+  if (selected.type === '文档') {
+    const docArea = el('textarea', { class: 'raw-input', rows: 8, spellcheck: 'false' });
+    docArea.value = Array.isArray(selected.doc) ? selected.doc.join('\n') : '';
+    const docRich = createRichTextarea(docArea, { className: 'item-doc-rich', placeholder: '文档全文（每行一条）' });
+    docArea.addEventListener('input', () => {
+      selected.doc = docArea.value === '' ? [] : docArea.value.split(/\r\n|\r|\n/);
+      markItemsDirty();
+    });
+    grid.append(el('div', { class: 'field full' },
+      el('label', null, '文档全文（每行一条，支持函数）'),
+      docRich,
+      buildDirectiveBar(docArea, () => {}, null),
+    ));
+  }
+
+  if (selected.type === '消耗品') {
+    if (!Array.isArray(selected.effects)) selected.effects = [];
+    const effectsPanel = el('section', { class: 'item-effects' });
+    const effectsHead = el('div', { class: 'item-effects-head' },
+      el('strong', null, '使用效果'),
+      el('span', { class: 'spacer' }),
+      el('button', { class: 'btn small primary', title: '添加使用效果', 'aria-label': '添加使用效果' }, '＋'),
+    );
+    effectsHead.querySelector('button').addEventListener('click', () => {
+      selected.effects.push({ op: 'set', key: '', value: 0 });
+      markItemsDirty('添加使用效果');
+      renderItemsView();
+    });
+    effectsPanel.append(effectsHead);
+    if (!selected.effects.length) effectsPanel.append(el('div', { class: 'empty-list' }, '使用消耗品时执行；请至少添加一个效果。'));
+    selected.effects.forEach((effect, effectIndex) => {
+      if (!effect || typeof effect !== 'object' || Array.isArray(effect)) {
+        selected.effects[effectIndex] = { op: 'set', key: '', value: 0 };
+      }
+      const current = selected.effects[effectIndex];
+      const row = el('div', { class: 'effect-row item-effect-row' });
+      const opSelect = opts([
+        { value: 'set', label: '设置' },
+        { value: 'add', label: '增加' },
+        { value: 'sub', label: '减少' },
+        { value: 'toggle', label: '取反' },
+        { value: 'get', label: '获得道具' },
+      ], current.op || 'set');
+      opSelect.className = 'e-op';
+      let keyControl;
+      if (current.op === 'get') {
+        keyControl = opts(itemList().map(item => ({ value: item.id, label: `${item.id} · ${item.name || item.id}` })), current.key || '', '选择道具…');
+        if (current.key && !hasItemDefinition(current.key)) keyControl.append(el('option', { value: current.key }, `${current.key} · (未定义)`));
+        keyControl.value = current.key || '';
+      } else {
+        keyControl = el('input', { class: 'e-key', type: 'text', list: 'varNameList', value: current.key || '', placeholder: '变量名' });
+      }
+      keyControl.classList.add('e-key');
+      const currentType = effectValueType(current.value);
+      const valueType = opts([
+        { value: 'int', label: '数字' },
+        { value: 'bool', label: '布尔' },
+        { value: 'string', label: '字符串' },
+      ], currentType === 'unknown' ? 'string' : currentType);
+      valueType.className = 'e-type';
+      const valueInput = el('input', {
+        class: 'e-val', type: 'text', value: effectValueDisplay(current.value, currentType), placeholder: '值',
+      });
+      const conditionInput = el('input', {
+        class: 'e-condition-input', type: 'text', value: current.condition || '',
+        placeholder: '执行条件（可留空）',
+      });
+      const conditionMessage = el('div', { class: 'token-mismatch' });
+      const conditionWrap = makeConditionTools(conditionInput);
+      conditionWrap.classList.add('effect-condition');
+      const syncCondition = () => {
+        const error = conditionSyntaxError(conditionInput.value);
+        conditionMessage.textContent = error ? `条件语法错误：${error}` : '';
+        if (conditionInput.value.trim()) current.condition = conditionInput.value;
+        else delete current.condition;
+      };
+      conditionInput.addEventListener('input', () => {
+        syncCondition();
+        markItemsDirty();
+      });
+      syncCondition();
+      const syncValueControls = () => {
+        const noValue = current.op === 'toggle' || current.op === 'get';
+        row.classList.toggle('is-get', current.op === 'get');
+        valueInput.hidden = noValue;
+        valueType.hidden = noValue;
+        valueInput.disabled = noValue;
+        valueType.disabled = noValue;
+      };
+      opSelect.addEventListener('change', () => {
+        current.op = opSelect.value;
+        if (current.op === 'toggle' || current.op === 'get') delete current.value;
+        else if (current.value === undefined) current.value = current.op === 'set' ? true : 0;
+        markItemsDirty();
+        renderItemsView();
+      });
+      keyControl.addEventListener(current.op === 'get' ? 'change' : 'input', () => {
+        current.key = keyControl.value.trim();
+        markItemsDirty();
+      });
+      valueType.addEventListener('change', () => {
+        current.value = parseEffectValue(valueInput.value, valueType.value);
+        valueInput.value = effectValueDisplay(current.value, valueType.value);
+        markItemsDirty();
+      });
+      valueInput.addEventListener('input', () => {
+        current.value = parseEffectValue(valueInput.value, valueType.value);
+        markItemsDirty();
+      });
+      const deleteEffect = el('button', { class: 'mini-btn e-del', title: '删除效果' }, '✕');
+      deleteEffect.addEventListener('click', () => {
+        selected.effects.splice(effectIndex, 1);
+        markItemsDirty('删除使用效果');
+        renderItemsView();
+      });
+      row.append(buildEffectProgramBlock(opSelect.value, opSelect, keyControl, valueInput, valueType, deleteEffect));
+      syncValueControls();
+      effectsPanel.append(row, conditionWrap, conditionMessage);
+    });
+    main.append(effectsPanel);
+  }
+
+  const refsSec = el('section', { class: 'item-refs' },
+    el('div', { class: 'item-refs-head' }, el('strong', null, '引用'), el('span', { class: 'pill' }, String(itemRefs.length))),
+  );
+  if (!itemRefs.length) {
+    refsSec.append(el('div', { class: 'empty-list' }, '剧情指令、效果或条件还没有引用这个道具。'));
+  } else {
+    const refList = el('div', { class: 'ref-list' });
+    for (const ref of itemRefs) {
+      const item = el('div', { class: 'ref-item' });
+      const source = ref.nodeId ? ref.nodeId : `道具 ${ref.itemId}`;
+      item.append(
+        el('span', { class: 'ri-node' }, source),
+        el('span', { class: 'ri-where', title: ref.detail || ref.where }, ref.where + (ref.detail ? ` · ${ref.detail}` : '')),
+      );
+      item.addEventListener('click', () => {
+        if (ref.nodeId) {
+          const m = String(ref.where || '').match(/^choices\[(\d+)\]/);
+          openNodeSection(ref.nodeId, ref.section || 'basic', m ? Number(m[1]) : undefined);
+        } else if (ref.itemId) {
+          const idx = itemList().findIndex(it => it.id === ref.itemId);
+          if (idx >= 0) {
+            state.selectedItemIndex = idx;
+            renderItemsView();
+          }
+        }
+      });
+      refList.append(item);
+    }
+    refsSec.append(refList);
+  }
+  main.append(refsSec);
+}
+
+function addItem() {
+  const used = new Set(itemList().map(item => item.id));
+  let id = 1;
+  while (used.has(String(id))) id++;
+  itemList().push({ id: String(id), type: '物品', name: '新道具', desc: '' });
+  state.selectedItemIndex = itemList().length - 1;
+  markItemsDirty('新增道具');
+  renderItemsView();
+}
+
+async function saveItems() {
+  if (!state.loaded || !state.itemsDirty) return true;
+  const endActivity = beginActivity('保存道具表…');
+  try {
+    validateItemsData(state.itemsData);
+    if (state.staticMode) {
+      localStorage.setItem(STATIC_ITEMS_KEY, JSON.stringify({ data: state.itemsData, savedAt: new Date().toISOString() }));
+      setStatus('道具表已保存到浏览器本地');
+    } else {
+      const result = await fetchJSON('/api/items', { method: 'POST', body: { data: state.itemsData } });
+      setStatus(`已保存到 ${result.path}`);
+    }
+    state.itemsDirty = false;
+    state.savedItemsJson = JSON.stringify(state.itemsData);
+    updateChrome();
+    $('#btnItemSave')?.classList.remove('primary');
+    toast(state.staticMode ? '道具表已保存到浏览器本地；导出可下载 items.json' : '已保存 data/items.json', 'ok');
+    return true;
+  } catch (err) {
+    setStatus('道具表保存失败');
+    toast(`保存道具表失败：${err.message}`, 'err');
+    return false;
+  } finally {
+    endActivity();
+  }
+}
+
+async function importItemsFile(file) {
+  if (!file) return;
+  try {
+    let text = await file.text();
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    state.itemsData = validateItemsData(JSON.parse(text));
+    state.selectedItemIndex = state.itemsData.items.length ? 0 : -1;
+    markItemsDirty('导入 items.json');
+    renderItemsView();
+    toast(`已导入 ${state.itemsData.items.length} 件道具`, 'ok');
+  } catch (err) {
+    toast(`导入 items.json 失败：${err.message}`, 'err');
+  }
+}
+
+function exportItems() {
+  try {
+    const text = serializeForExport(state.itemsData);
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }));
+    const link = el('a', { href: url, download: 'items.json' });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已下载 items.json', 'ok');
+  } catch (err) {
+    toast(`导出 items.json 失败：${err.message}`, 'err');
+  }
+}
+
+function extractConditionVars(expr) {
+  const out = [];
+  const re = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:==|!=|>=|<=|>|<)/g;
+  let m;
+  while ((m = re.exec(String(expr || '')))) out.push(m[1]);
+  return out;
+}
+
+/* --------------------------------------------------------- plot data utils */
+
+function stripDirectives(raw) {
+  return String(raw || '').replace(/[#@]\([^)]*\)\s?/g, '');
+}
+
+function readableRaw(raw) {
+  return stripDirectives(raw).replace(/'/g, '').trim();
+}
+
+function nodeTextPreview(node, maxLen = 110) {
+  const sources = [];
+  if (Array.isArray(node.text)) {
+    for (let i = 0; i + 1 < node.text.length; i += 2) sources.push(node.text[i]);
+  }
+  for (const rt of (Array.isArray(node.random_texts) ? node.random_texts : [])) {
+    if (rt && Array.isArray(rt.text)) {
+      for (let i = 0; i + 1 < rt.text.length; i += 2) sources.push(rt.text[i]);
+    }
+  }
+  for (const raw of sources) {
+    const text = readableRaw(raw);
+    if (text) return text.length > maxLen ? text.slice(0, maxLen) + '…' : text;
+  }
+  return '';
+}
+
+function hasGameDirectiveInText(text) {
+  return Array.isArray(text) && text.some(s => /[#@]\(sgm(?:,|\))/i.test(String(s)));
+}
+
+function isEndingNode(node) {
+  return !Array.isArray(node.choices) || node.choices.length === 0;
+}
+
+function hasAutoChoice(node) {
+  if (!Array.isArray(node.choices)) return false;
+  return node.choices.some(c => c && c.to_id && !String(c.text || '').trim());
+}
+
+function rawParts(raw) {
+  const parts = [];
+  const re = /([#@]\([^)]*\))( ?)/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(raw))) {
+    if (m.index > last) parts.push({ type: 'text', raw: raw.slice(last, m.index) });
+    parts.push({ type: 'dir', raw: m[0] });
+    last = m.index + m[0].length;
+  }
+  if (last < raw.length) parts.push({ type: 'text', raw: raw.slice(last) });
+  if (!parts.length) parts.push({ type: 'text', raw });
+  return parts;
+}
+
+function textTokensInPart(rawPart) {
+  if (!rawPart || !rawPart.trim()) return [];
+  if (rawPart.trim() === "'") return [];
+  let tokens = rawPart.split("'");
+  if (rawPart.endsWith("'")) tokens = tokens.slice(0, -1);
+  if (tokens.length === 1 && tokens[0] === '') return [];
+  return tokens;
+}
+
+function flattenRawTokens(raw) {
+  const tokens = [];
+  for (const part of rawParts(raw)) {
+    if (part.type === 'dir') continue;
+    tokens.push(...textTokensInPart(part.raw));
+  }
+  return tokens;
+}
+
+function codeTokenList(code) {
+  const s = String(code ?? '');
+  return s === '' ? [] : s.split("'");
+}
+
+function tokenStats(raw, code) {
+  const rawCount = flattenRawTokens(raw).length;
+  const codeCount = codeTokenList(code).length;
+  return { rawCount, codeCount, mismatch: rawCount !== codeCount };
+}
+
+function cellTextTokens(raw) {
+  return flattenRawTokens(raw);
+}
+
+/* --------------------------------------------------------- static mode (GitHub Pages) */
+
+let pyodideReadyPromise = null;
+let pyodideHandler = null;
+
+function loadScriptOnce(src) {
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector(`script[data-dyn-src="${src}"]`);
+    if (existing) {
+      if (existing.dataset.loaded === '1') { resolve(); return; }
+      existing.addEventListener('load', () => resolve(), { once: true });
+      existing.addEventListener('error', () => reject(new Error(`加载脚本失败：${src}`)), { once: true });
+      return;
+    }
+    const s = document.createElement('script');
+    s.src = src;
+    s.dataset.dynSrc = src;
+    s.addEventListener('load', () => { s.dataset.loaded = '1'; resolve(); }, { once: true });
+    s.addEventListener('error', () => reject(new Error(`加载脚本失败：${src}`)), { once: true });
+    document.head.append(s);
+  });
+}
+
+async function detectStaticMode() {
+  try {
+    const res = await fetch('/api/health', { cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data && data.ok) return false;
+    }
+  } catch (e) { /* 无后端时按静态模式处理 */ }
+  return true;
+}
+
+function readStaticWorkspace() {
+  try {
+    const raw = localStorage.getItem(STATIC_WORKSPACE_KEY);
+    if (raw) {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === 'object') {
+        return {
+          layout: obj.layout && typeof obj.layout === 'object' ? obj.layout : {},
+          varMeta: obj.varMeta && typeof obj.varMeta === 'object' ? obj.varMeta : {},
+        };
+      }
+    }
+  } catch (e) { /* ignore */ }
+  return { layout: {}, varMeta: {} };
+}
+
+function writeStaticWorkspace() {
+  try {
+    localStorage.setItem(STATIC_WORKSPACE_KEY, JSON.stringify({ layout: state.layout, varMeta: state.varMeta }));
+  } catch (e) { /* ignore */ }
+}
+
+function readStaticPlot() {
+  try {
+    const raw = localStorage.getItem(STATIC_PLOT_KEY);
+    if (raw) {
+      const obj = JSON.parse(raw);
+      if (obj && obj.data && typeof obj.data === 'object') return obj;
+    }
+  } catch (e) { /* ignore */ }
+  return null;
+}
+
+async function loadStaticPlot() {
+  const saved = readStaticPlot();
+  if (saved) return { data: saved.data, path: saved.path || 'plot.json', absPath: '', savedAt: saved.savedAt || '' };
+  const res = await fetch(new URL('../plot.json', SCRIPT_BASE_URL), { cache: 'no-store' });
+  if (res.ok) return { data: await res.json(), path: 'plot.json', absPath: '', savedAt: '' };
+  if (res.status !== 404) throw new Error(`无法读取站点根目录的 plot.json（HTTP ${res.status}）`);
+  // 站点没有自带 plot.json 时直接打开随编辑器打包的示例，首次使用不再弹导入提示
+  const example = await fetch(new URL('example/plot.json', SCRIPT_BASE_URL), { cache: 'no-store' });
+  if (example.ok) {
+    return { data: await example.json(), path: 'plot.json（示例）', absPath: '', savedAt: '', example: true };
+  }
+  if (example.status !== 404) throw new Error(`无法读取示例 plot.json（HTTP ${example.status}）`);
+  return { data: { start_node: '', nodes: {} }, path: 'plot.json', absPath: '', savedAt: '', missing: true };
+}
+
+async function loadStaticItems() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STATIC_ITEMS_KEY) || 'null');
+    if (saved && saved.data) return validateItemsData(saved.data);
+  } catch (err) {
+    throw new Error(`读取浏览器本地道具表失败：${err.message}`);
+  }
+  const res = await fetch(new URL('../items.json', SCRIPT_BASE_URL), { cache: 'no-store' });
+  if (res.ok) return validateItemsData(await res.json());
+  if (res.status !== 404) throw new Error(`无法读取 items.json（HTTP ${res.status}）`);
+  const example = await fetch(new URL('example/items.json', SCRIPT_BASE_URL), { cache: 'no-store' });
+  if (example.ok) return validateItemsData(await example.json());
+  if (example.status === 404) return { items: [] };
+  throw new Error(`无法读取 items.json（HTTP ${example.status}）`);
+}
+
+async function loadStaticMusic() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STATIC_MUSIC_KEY) || 'null');
+    if (saved && saved.data) return validateMusicData(saved.data);
+  } catch (err) {
+    throw new Error(`读取浏览器本地曲库失败：${err.message}`);
+  }
+  const res = await fetch(new URL('../music.json', SCRIPT_BASE_URL), { cache: 'no-store' });
+  if (res.ok) return validateMusicData(await res.json());
+  if (res.status !== 404) throw new Error(`无法读取 music.json（HTTP ${res.status}）`);
+  const example = await fetch(new URL('example/music.json', SCRIPT_BASE_URL), { cache: 'no-store' });
+  if (example.ok) return validateMusicData(await example.json());
+  if (example.status === 404) return { tracks: [], default_track: 0 };
+  throw new Error(`无法读取 music.json（HTTP ${example.status}）`);
+}
+
+async function loadStaticAchievements() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STATIC_ACH_KEY) || 'null');
+    if (saved && saved.data) return validateAchievementsData(saved.data);
+  } catch (err) {
+    throw new Error(`读取浏览器本地成就表失败：${err.message}`);
+  }
+  const res = await fetch(new URL('../achievements.json', SCRIPT_BASE_URL), { cache: 'no-store' });
+  if (res.ok) return validateAchievementsData(await res.json());
+  if (res.status !== 404) throw new Error(`无法读取 achievements.json（HTTP ${res.status}）`);
+  const example = await fetch(new URL('example/achievements.json', SCRIPT_BASE_URL), { cache: 'no-store' });
+  if (example.ok) return validateAchievementsData(await example.json());
+  if (example.status === 404) return { achievements: [] };
+  throw new Error(`无法读取 achievements.json（HTTP ${example.status}）`);
+}
+
+function updatePathUI() {
+  const pathEl = $('#filePath');
+  if (pathEl) {
+    if (state.staticMode) {
+      const hasData = Object.keys(state.data.nodes || {}).length > 0;
+      pathEl.textContent = hasData ? `${state.path || 'plot.json'} · 浏览器本地` : '未加载 plot.json · 浏览器本地';
+    } else {
+      pathEl.textContent = state.path;
+    }
+  }
+  const refreshBtn = $('#btnRefresh');
+  if (refreshBtn) refreshBtn.title = state.staticMode ? '重新加载（浏览器本地）' : '从磁盘重新加载';
+}
+
+function ensurePyodide() {
+  if (pyodideReadyPromise) return pyodideReadyPromise;
+  pyodideReadyPromise = (async () => {
+    if (typeof window.loadPyodide !== 'function') await loadScriptOnce(PYODIDE_CDN + 'pyodide.js');
+    const pyodide = await window.loadPyodide({ indexURL: PYODIDE_CDN });
+    await pyodide.loadPackage('micropip');
+    const micropip = pyodide.pyimport('micropip');
+    for (const rel of PYODIDE_WHEELS) {
+      await micropip.install(new URL(rel, SCRIPT_BASE_URL).href);
+    }
+    const pyRes = await fetch(new URL('py/tokenizer.py', SCRIPT_BASE_URL), { cache: 'no-store' });
+    if (!pyRes.ok) throw new Error(`无法读取分词引擎脚本（HTTP ${pyRes.status}）`);
+    pyodide.FS.writeFile('/home/pyodide/tokenizer.py', await pyRes.text());
+    pyodide.runPython(`
+import sys
+if '/home/pyodide' not in sys.path:
+    sys.path.insert(0, '/home/pyodide')
+import tokenizer
+tokenizer._prepare_pinyin()
+tokenizer._jieba_cut('预热')
+handle_request = tokenizer.handle_request
+`);
+    pyodideHandler = pyodide.globals.get('handle_request');
+    window.__plotEditorPyodide = pyodide;
+    return pyodide;
+  })().catch((err) => {
+    pyodideReadyPromise = null;
+    throw err;
+  });
+  return pyodideReadyPromise;
+}
+
+async function staticPinyinRequest(body) {
+  const prevStatus = $('#statusText') ? $('#statusText').textContent : '';
+  const endActivity = beginActivity('正在加载分词 / 拼音引擎（首次需要数秒）…');
+  try {
+    await ensurePyodide();
+    setStatus('正在生成分词 / 拼音…');
+    const res = JSON.parse(pyodideHandler(JSON.stringify(body || {})));
+    if (!res.ok) throw new Error(res.error || '生成拼音失败');
+    return res;
+  } finally {
+    endActivity();
+    if (!statusActivityCount && prevStatus) setStatus(prevStatus);
+  }
+}
+
+/* --------------------------------------------------------- workspace API */
+
+const saveWorkspaceDebounced = debounce(async () => {
+  if (!state.loaded) return;
+  if (state.staticMode) {
+    writeStaticWorkspace();
+    return;
+  }
+  try {
+    await fetch('/api/workspace', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ layout: state.layout, varMeta: state.varMeta }),
+    });
+  } catch (e) {
+    // 工作区只是布局与变量说明，网络失败不打断编辑
+  }
+}, 500);
+
+function scheduleWorkspaceSave() {
+  saveWorkspaceDebounced();
+}
+
+/* --------------------------------------------------------- layout & view */
+
+function estimateCardHeight(node) {
+  let h = 35;
+  const hasMeta = (Array.isArray(node.effects) && node.effects.length) || node.parameter ||
+    (Array.isArray(node.random_texts) && node.random_texts.length) || node.hide_bar;
+  if (hasMeta) h += 24;
+  h += 42;
+  const choices = Array.isArray(node.choices) ? node.choices.length : 0;
+  if (choices) h += choices * 22 + 9;
+  return Math.max(92, h);
+}
+
+function computeAutoLayout() {
+  const ids = nodeIds();
+  const result = {};
+  if (!ids.length) return result;
+  const nodes = state.data.nodes;
+  const start = nodes[state.data.start_node] ? state.data.start_node : ids[0];
+  const level = new Map();
+  const discovery = new Map();
+  const queue = [start];
+  level.set(start, 0);
+  discovery.set(start, 0);
+  let disc = 1;
+  while (queue.length) {
+    const cur = queue.shift();
+    const node = nodes[cur];
+    const choices = Array.isArray(node.choices) ? node.choices : [];
+    for (const c of choices) {
+      if (!c || !c.to_id) continue;
+      const nxt = c.to_id;
+      if (!nodes[nxt] || level.has(nxt)) continue;
+      level.set(nxt, level.get(cur) + 1);
+      discovery.set(nxt, disc++);
+      queue.push(nxt);
+    }
+  }
+  let maxLevel = 0;
+  for (const lv of level.values()) maxLevel = Math.max(maxLevel, lv);
+  for (const id of ids) {
+    if (!level.has(id)) {
+      level.set(id, maxLevel + 1);
+      discovery.set(id, disc++);
+    }
+  }
+  const byLevel = new Map();
+  for (const id of ids) {
+    const lv = level.get(id);
+    if (!byLevel.has(lv)) byLevel.set(lv, []);
+    byLevel.get(lv).push(id);
+  }
+  const parents = new Map(ids.map(id => [id, []]));
+  for (const id of ids) {
+    const node = nodes[id];
+    const choices = Array.isArray(node.choices) ? node.choices : [];
+    for (const c of choices) {
+      if (!c || !c.to_id || !nodes[c.to_id]) continue;
+      const to = c.to_id;
+      if (to !== id && level.get(to) === level.get(id) + 1) parents.get(to).push(id);
+    }
+  }
+  const order = new Map();
+  for (const [lv, list] of [...byLevel.entries()].sort((a, b) => a[0] - b[0])) {
+    if (lv > 0) {
+      const prevOrder = order; // 上一层的顺序已写入 order
+      list.sort((a, b) => {
+        const pa = parents.get(a).filter(p => level.get(p) === lv - 1);
+        const pb = parents.get(b).filter(p => level.get(p) === lv - 1);
+        const avg = (arr) => arr.length ? arr.reduce((s, p) => s + (prevOrder.get(p) ?? 0), 0) / arr.length : 9999;
+        const da = avg(pa), db = avg(pb);
+        if (da !== db) return da - db;
+        return (discovery.get(a) ?? 0) - (discovery.get(b) ?? 0);
+      });
+    } else {
+      list.sort((a, b) => (discovery.get(a) ?? 0) - (discovery.get(b) ?? 0));
+    }
+    list.forEach((id, idx) => order.set(id, idx));
+  }
+  const levelsSorted = [...byLevel.keys()].sort((a, b) => a - b);
+  for (const lv of levelsSorted) {
+    const x = 60 + lv * 320;
+    let y = 60;
+    for (const id of byLevel.get(lv)) {
+      result[id] = { x, y };
+      y += estimateCardHeight(nodes[id]) + 38;
+    }
+  }
+  return result;
+}
+
+function validPos(p) {
+  return p && typeof p.x === 'number' && typeof p.y === 'number' && Number.isFinite(p.x) && Number.isFinite(p.y);
+}
+
+function ensurePositions(force = false) {
+  const ids = nodeIds();
+  const missing = ids.filter(id => !validPos(state.layout[id]));
+  let changed = false;
+  for (const key of Object.keys(state.layout)) {
+    if (!state.data.nodes[key]) { delete state.layout[key]; changed = true; }
+  }
+  if (!missing.length && !force) {
+    if (changed) scheduleWorkspaceSave();
+    return changed;
+  }
+  const auto = (force || $('#chkAutoLayout').checked) ? computeAutoLayout() : null;
+  ids.forEach((id, idx) => {
+    if (!force && !missing.includes(id)) return;
+    if (auto && auto[id]) state.layout[id] = { ...auto[id] };
+    else state.layout[id] = { x: 60 + (idx % 8) * 300, y: 60 + Math.floor(idx / 8) * 230 };
+    changed = true;
+  });
+  if (changed) scheduleWorkspaceSave();
+  return changed;
+}
+
+const CSS_ZOOM_SUPPORTED = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('zoom', '1');
+
+let appliedView = null;
+function applyTransform(force = false) {
+  const world = $('#treeWorld');
+  const { x, y, k } = state.view;
+  if (!force && appliedView && appliedView.x === x && appliedView.y === y && appliedView.k === k) return;
+  appliedView = { x, y, k };
+  if (CSS_ZOOM_SUPPORTED) {
+    // CSS zoom 是布局级缩放，放大后文字与连线保持清晰（transform scale 会栅格化后发虚）
+    world.style.transform = '';
+    world.style.zoom = String(k);
+    world.style.left = `${x / k}px`;
+    world.style.top = `${y / k}px`;
+  } else {
+    world.style.zoom = '';
+    world.style.left = '0px';
+    world.style.top = '0px';
+    world.style.transform = `translate(${x}px, ${y}px) scale(${k})`;
+  }
+  $('#zoomLabel').textContent = `${Math.round(k * 100)}%`;
+  updatePanelZoomUI();
+}
+
+let viewportSize = null;
+function refreshViewportSize() {
+  const host = $('#treeViewport');
+  if (!host) return null;
+  viewportSize = { w: host.clientWidth, h: host.clientHeight };
+  return viewportSize;
+}
+
+function getViewportSize() {
+  if (!viewportSize) refreshViewportSize();
+  return viewportSize || { w: 1000, h: 700 };
+}
+
+let viewRaf = 0;
+function scheduleViewRender() {
+  if (viewRaf) return;
+  viewRaf = requestAnimationFrame(() => {
+    viewRaf = 0;
+    applyTransform();
+    renderMinimap();
+  });
+}
+
+let minimapRaf = 0;
+function scheduleMinimapRender() {
+  if (minimapRaf) return;
+  minimapRaf = requestAnimationFrame(() => {
+    minimapRaf = 0;
+    renderMinimap();
+  });
+}
+
+const COLLAPSED_NODES_KEY = 'plotEditorCollapsedNodes';
+
+function loadCollapsedNodes() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COLLAPSED_NODES_KEY) || '[]');
+    if (Array.isArray(raw)) return new Set(raw.filter(id => typeof id === 'string' && id));
+  } catch (e) { /* ignore broken collapse state */ }
+  return new Set();
+}
+
+function saveCollapsedNodes() {
+  try { localStorage.setItem(COLLAPSED_NODES_KEY, JSON.stringify([...state.collapsedNodes])); } catch (e) { /* ignore */ }
+}
+
+function pruneCollapsedNodes() {
+  const nodes = state.data.nodes || {};
+  let changed = false;
+  for (const id of [...state.collapsedNodes]) {
+    if (!nodes[id]) { state.collapsedNodes.delete(id); changed = true; }
+  }
+  if (changed) saveCollapsedNodes();
+  return changed;
+}
+
+function nodeCanReach(fromId, targetId) {
+  const nodes = state.data.nodes || {};
+  if (fromId === targetId) return Boolean(nodes[fromId]);
+  const seen = new Set([fromId]);
+  const queue = [fromId];
+  for (let qi = 0; qi < queue.length; qi++) {
+    const node = nodes[queue[qi]];
+    if (!node || !Array.isArray(node.choices)) continue;
+    for (const c of node.choices) {
+      const t = c && c.to_id;
+      if (!t || !nodes[t] || seen.has(t)) continue;
+      if (t === targetId) return true;
+      seen.add(t);
+      queue.push(t);
+    }
+  }
+  return false;
+}
+
+function computeTreeVisibility() {
+  const ids = nodeIds();
+  const idSet = new Set(ids);
+  const nodes = state.data.nodes || {};
+  const roots = [];
+  const covered = new Set();
+  const coverFrom = (start) => {
+    if (!idSet.has(start) || covered.has(start)) return;
+    covered.add(start);
+    const queue = [start];
+    for (let qi = 0; qi < queue.length; qi++) {
+      const node = nodes[queue[qi]];
+      if (!node || !Array.isArray(node.choices)) continue;
+      for (const c of node.choices) {
+        const t = c && c.to_id;
+        if (!t || !idSet.has(t) || covered.has(t)) continue;
+        covered.add(t);
+        queue.push(t);
+      }
+    }
+  };
+  const addRoot = (seed) => {
+    if (!idSet.has(seed) || covered.has(seed)) return;
+    roots.push(seed);
+    coverFrom(seed);
+  };
+  const start = nodes[state.data.start_node] ? state.data.start_node : null;
+  if (start) addRoot(start);
+  for (const id of ids) addRoot(id);
+  const visible = new Set();
+  const queue = [];
+  for (const r of roots) {
+    if (visible.has(r)) continue;
+    visible.add(r);
+    queue.push(r);
+  }
+  for (let qi = 0; qi < queue.length; qi++) {
+    const cur = queue[qi];
+    if (state.collapsedNodes.has(cur)) continue;
+    const node = nodes[cur];
+    if (!node || !Array.isArray(node.choices)) continue;
+    for (const c of node.choices) {
+      const t = c && c.to_id;
+      if (!t || !idSet.has(t) || visible.has(t)) continue;
+      visible.add(t);
+      queue.push(t);
+    }
+  }
+  const hidden = new Set();
+  for (const id of ids) if (!visible.has(id)) hidden.add(id);
+  return { visible, hidden, roots };
+}
+
+function revealNode(id) {
+  if (!id || !getNode(id) || !state.collapsedNodes.size) return false;
+  const { hidden } = computeTreeVisibility();
+  if (!hidden.has(id)) return false;
+  let changed = false;
+  for (const cid of [...state.collapsedNodes]) {
+    if (!getNode(cid)) { state.collapsedNodes.delete(cid); changed = true; continue; }
+    if (cid === id || nodeCanReach(cid, id)) {
+      state.collapsedNodes.delete(cid);
+      changed = true;
+    }
+  }
+  if (!changed) return false;
+  saveCollapsedNodes();
+  renderTree();
+  return true;
+}
+
+function toggleNodeCollapse(id) {
+  if (!getNode(id)) return;
+  const collapsing = !state.collapsedNodes.has(id);
+  const beforeHidden = state.hiddenIds ? state.hiddenIds.size : 0;
+  if (collapsing) state.collapsedNodes.add(id);
+  else state.collapsedNodes.delete(id);
+  saveCollapsedNodes();
+  renderTree();
+  const afterHidden = state.hiddenIds ? state.hiddenIds.size : 0;
+  if (state.selectedId && !state.visibleIds.has(state.selectedId)) selectNode(id);
+  else drawEdges();
+  if (collapsing) {
+    const n = Math.max(0, afterHidden - beforeHidden);
+    statusNotice(n ? `已折叠 ${id}，同时隐藏 ${n} 个无法从其他节点到达的子节点` : `已折叠 ${id}`, 'ok');
+  } else {
+    const n = Math.max(0, beforeHidden - afterHidden);
+    statusNotice(n ? `已展开 ${id}，恢复 ${n} 个节点` : `已展开 ${id}`, 'ok');
+  }
+}
+
+function expandAllCollapsedNodes() {
+  if (!state.collapsedNodes.size) { statusNotice('没有折叠的节点'); return; }
+  state.collapsedNodes.clear();
+  saveCollapsedNodes();
+  renderTree();
+  statusNotice('已展开全部折叠节点', 'ok');
+}
+
+function updateReachability() {
+  const nodes = state.data.nodes;
+  const ids = nodeIds();
+  if (!ids.length) { state.reachable = new Set(); return; }
+  const start = nodes[state.data.start_node] ? state.data.start_node : null;
+  if (!start) { state.reachable = new Set(ids); return; }
+  const seen = new Set([start]);
+  const queue = [start];
+  for (let qi = 0; qi < queue.length; qi++) {
+    const cur = queue[qi];
+    const node = nodes[cur];
+    for (const c of (Array.isArray(node.choices) ? node.choices : [])) {
+      if (c && c.to_id && nodes[c.to_id] && !seen.has(c.to_id)) {
+        seen.add(c.to_id);
+        queue.push(c.to_id);
+      }
+    }
+  }
+  state.reachable = seen;
+}
+
+function worldPointFromClient(clientX, clientY) {
+  const rect = $('#treeViewport').getBoundingClientRect();
+  return {
+    x: (clientX - rect.left - state.view.x) / state.view.k,
+    y: (clientY - rect.top - state.view.y) / state.view.k,
+  };
+}
+
+function screenPointFromClient(clientX, clientY) {
+  const rect = $('#treeViewport').getBoundingClientRect();
+  return { x: clientX - rect.left, y: clientY - rect.top };
+}
+
+function centerOnNode(id) {
+  if (id && getNode(id)) revealNode(id);
+  const rect = state.cardRects.get(id) || (state.layout[id] ? { x: state.layout[id].x, y: state.layout[id].y, w: CARD_W, h: 100 } : null);
+  if (!rect) return;
+  const host = $('#treeViewport');
+  const w = host.clientWidth, h = host.clientHeight;
+  state.view.x = w / 2 - (rect.x + rect.w / 2) * state.view.k;
+  state.view.y = h / 2 - (rect.y + rect.h / 2) * state.view.k;
+  applyTransform();
+  renderMinimap();
+}
+
+function fitViewToNodes() {
+  const host = $('#treeViewport');
+  const rects = [...state.cardRects.values()];
+  if (!rects.length) {
+    state.view = { x: 80, y: 60, k: 1 };
+    applyTransform();
+    renderMinimap();
+    return;
+  }
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const r of rects) {
+    minX = Math.min(minX, r.x); minY = Math.min(minY, r.y);
+    maxX = Math.max(maxX, r.x + r.w); maxY = Math.max(maxY, r.y + r.h);
+  }
+  const pad = 60;
+  const w = host.clientWidth || 1000, h = host.clientHeight || 700;
+  const bw = Math.max(1, maxX - minX), bh = Math.max(1, maxY - minY);
+  const k = clamp(Math.min((w - pad * 2) / bw, (h - pad * 2) / bh), 0.12, 1.1);
+  state.view.k = k;
+  state.view.x = (w - bw * k) / 2 - minX * k;
+  state.view.y = (h - bh * k) / 2 - minY * k;
+  applyTransform();
+  renderMinimap();
+}
+
+/* --------------------------------------------------------- tree rendering */
+
+function setSelectionClasses() {
+  for (const [id, card] of state.cardEls) {
+    const sel = id === state.selectedId;
+    if (card._sel !== sel) { card._sel = sel; card.classList.toggle('selected', sel); }
+    const hit = state.searchHits.has(id);
+    if (card._hit !== hit) { card._hit = hit; card.classList.toggle('search-hit', hit); }
+  }
+}
+
+function syncCardClasses() {
+  for (const [id, card] of state.cardEls) {
+    const sel = id === state.selectedId;
+    if (card._sel !== sel) { card._sel = sel; card.classList.toggle('selected', sel); }
+    const hit = state.searchHits.has(id);
+    if (card._hit !== hit) { card._hit = hit; card.classList.toggle('search-hit', hit); }
+    const unreach = Boolean(state.reachable && !state.reachable.has(id));
+    if (card._unreach !== unreach) { card._unreach = unreach; card.classList.toggle('unreachable', unreach); }
+  }
+}
+
+function selectNode(id, opts = {}) {
+  if (id && getNode(id)) revealNode(id);
+  if (!id || !getNode(id)) {
+    state.selectedId = null;
+    setSelectionClasses();
+    drawEdges();
+    renderInspector();
+    updateSelInfo();
+    return;
+  }
+  state.selectedId = id;
+  const section = opts.section || null;
+  if (section && isQuickMode() && !inspectorSectionKeys().includes(section)) {
+    setEditorMode('pro', { rerender: false });
+  }
+  setSelectionClasses();
+  drawEdges();
+  renderInspector(section ? { section, choiceIndex: opts.choiceIndex } : {});
+  updateSelInfo();
+  if (opts.center) centerOnNode(id);
+  if (opts.toast) toast(`已选中 ${id}`);
+}
+
+function clearSelection() {
+  if (!state.selectedId) return;
+  selectNode(null);
+}
+
+function buildCard(id, node) {
+  const isStart = state.data.start_node === id;
+  const ending = isEndingNode(node);
+  const auto = hasAutoChoice(node);
+  const unreachable = state.reachable && !state.reachable.has(id);
+  const nodeIss = state.nodeIssues && state.nodeIssues.get(id);
+  const collapsed = state.collapsedNodes.has(id);
+  const choices = Array.isArray(node.choices) ? node.choices : [];
+  const hasOutgoing = choices.some(c => c && c.to_id && getNode(c.to_id));
+  const classes = ['node-card'];
+  if (id === state.selectedId) classes.push('selected');
+  if (isStart) classes.push('start');
+  if (unreachable) classes.push('unreachable');
+  if (collapsed) classes.push('node-collapsed');
+  if (state.searchHits.has(id)) classes.push('search-hit');
+  if (nodeIss && nodeIss.errors) classes.push('has-error');
+  const card = el('div', { class: classes.join(' '), dataset: { id } });
+  card._sel = id === state.selectedId;
+  card._hit = state.searchHits.has(id);
+  card._unreach = Boolean(unreachable);
+
+  const head = el('div', { class: 'node-head' },
+    el('span', { class: 'node-title', title: id }, id),
+  );
+  if (isStart) head.append(el('span', { class: 'node-badge' }, '起点'));
+  if (ending) head.append(el('span', { class: 'node-badge ending' }, '结局'));
+  if (auto) head.append(el('span', { class: 'node-badge choice' }, '自动'));
+  if (nodeIss && nodeIss.errors) head.append(el('span', { class: 'node-issue-badge err', title: `${nodeIss.errors} 个错误 · ${nodeIss.warnings} 个警告` }, `✕${nodeIss.errors}`));
+  else if (nodeIss && nodeIss.warnings) head.append(el('span', { class: 'node-issue-badge warn', title: `${nodeIss.warnings} 个警告` }, `!${nodeIss.warnings}`));
+  if (hasOutgoing || collapsed) {
+    const foldBtn = el('button', {
+      class: 'mini-btn tri-btn node-collapse-btn' + (collapsed ? '' : ' is-open'),
+      type: 'button',
+      title: collapsed ? '展开该节点的分支' : '折叠该节点（隐藏无法从其他节点到达的子节点）',
+      'aria-label': collapsed ? '展开该节点的分支' : '折叠该节点',
+      'aria-expanded': collapsed ? 'false' : 'true',
+    });
+    foldBtn.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      e.preventDefault();
+    });
+    foldBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleNodeCollapse(id);
+    });
+    head.append(foldBtn);
+  }
+  card.append(head);
+
+  const meta = el('div', { class: 'node-meta' });
+  if (Array.isArray(node.effects) && node.effects.length) meta.append(el('span', { class: 'chip eff', dataset: { inspSection: 'effects' } }, `效果 ${node.effects.length}`));
+  if (Array.isArray(node.random_texts) && node.random_texts.length) meta.append(el('span', { class: 'chip rand', dataset: { inspSection: 'random' } }, `随机 ${node.random_texts.length}`));
+  if (node.parameter) meta.append(el('span', { class: 'chip param', title: `parameter = ${node.parameter}`, dataset: { inspSection: 'basic' } }, `param: ${node.parameter}`));
+  if (node.hide_bar) meta.append(el('span', { class: 'chip hide', dataset: { inspSection: 'basic' } }, '隐藏底栏'));
+  if (meta.childNodes.length) card.append(meta);
+
+  const preview = nodeTextPreview(node, 130);
+  const body = el('div', { class: 'node-body', dataset: { inspSection: 'text' } },
+    preview ? el('span', { title: preview }, preview) : el('span', { class: 'empty-text' }, '(无正文)'),
+  );
+  card.append(body);
+
+  if (choices.length) {
+    const list = el('div', { class: 'node-choices' });
+    choices.forEach((choiceRaw, i) => {
+      const c = choiceRaw && typeof choiceRaw === 'object' ? choiceRaw : {};
+      const text = String(c.text ?? '');
+      const target = String(c.to_id ?? '');
+      const dangling = target && !getNode(target);
+      const cls = ['node-choice'];
+      if (!text && !target) cls.push('placeholder');
+      if (dangling) cls.push('dangling');
+      const row = el('div', {
+        class: cls.join(' '),
+        dataset: { choiceIndex: String(i), inspSection: 'choices' },
+        title: `[${i}] ${text || (target ? '自动直跳' : '占位空选项')}${c.condition ? ` ｜ 条件：${c.condition}` : ''}${target ? ` ｜ → ${target}` : ''}`,
+      });
+      const idxLabel = choiceLabel(i);
+      row.append(el('span', { class: 'c-idx' }, idxLabel));
+      if (text) row.append(el('span', { class: 'c-text' }, text));
+      else if (target) row.append(el('span', { class: 'c-text c-auto' }, `自动 → ${target}`));
+      else row.append(el('span', { class: 'c-text c-auto' }, '（占位空选项）'));
+      if (c.condition) row.append(el('span', { class: 'c-cond', title: `条件：${c.condition}` }, `if ${c.condition}`));
+      const port = el('span', {
+        class: 'port',
+        dataset: { choiceIndex: String(i) },
+        title: `从选项 ${idxLabel} 拖出连线到目标节点`,
+      });
+      port.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        e.preventDefault();
+        startConnect(e, id, i);
+      });
+      row.append(port);
+      list.append(row);
+    });
+    card.append(list);
+  }
+
+  const handle = el('span', { class: 'card-out-handle', title: '拖到目标节点：新增选项并连接（拖到空白处会新建节点）' });
+  handle.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    startConnect(e, id, -1);
+  });
+  card.append(handle);
+
+  card.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (state.spaceDown) return;
+    if (e.target.closest('.port, .card-out-handle')) return;
+    e.stopPropagation();
+    const hit = e.target.closest('[data-insp-section]');
+    const section = hit ? hit.dataset.inspSection : null;
+    const choiceIndex = section === 'choices' && hit.dataset.choiceIndex !== undefined ? Number(hit.dataset.choiceIndex) : undefined;
+    selectNode(id, section ? { section, choiceIndex } : undefined);
+    startNodeDrag(e, id);
+  });
+  card.addEventListener('dblclick', (e) => {
+    e.stopPropagation();
+    selectNode(id, { center: true });
+  });
+  return card;
+}
+
+function nodeCardSignature(isStart, nodeIss, node, collapsed = false) {
+  let json;
+  try { json = JSON.stringify(node); } catch (e) { json = String(node); }
+  const errs = nodeIss ? nodeIss.errors : 0;
+  const warns = nodeIss ? nodeIss.warnings : 0;
+  return `${isStart ? '1' : '0'}|${errs}|${warns}|${collapsed ? '1' : '0'}|${json}`;
+}
+
+function measurePortOffsets(id, card) {
+  const k = state.view.k || 1;
+  const cr = card.getBoundingClientRect();
+  const h = card.offsetHeight || 100;
+  const rec = { handle: { x: CARD_W, y: h - 10 }, ports: new Map() };
+  const handle = card.querySelector('.card-out-handle');
+  if (handle) {
+    const r = handle.getBoundingClientRect();
+    rec.handle = {
+      x: (r.left + r.width / 2 - cr.left) / k,
+      y: (r.top + r.height / 2 - cr.top) / k,
+    };
+  }
+  for (const port of card.querySelectorAll('.port')) {
+    const ci = Number(port.dataset.choiceIndex);
+    const r = port.getBoundingClientRect();
+    rec.ports.set(ci, {
+      x: (r.left + r.width / 2 - cr.left) / k,
+      y: (r.top + r.height / 2 - cr.top) / k,
+    });
+  }
+  state.portOffsets.set(id, rec);
+}
+
+function renderTree() {
+  if (!state.loaded) return;
+  ensurePositions(false);
+  updateReachability();
+  const vis = computeTreeVisibility();
+  state.visibleIds = vis.visible;
+  state.hiddenIds = vis.hidden;
+  const world = $('#treeWorld');
+  const ids = nodeIds().filter(id => vis.visible.has(id));
+  const idSet = new Set(ids);
+  for (const [id, card] of state.cardEls) {
+    if (!idSet.has(id)) {
+      card.remove();
+      state.cardEls.delete(id);
+      state.cardRects.delete(id);
+      state.portOffsets.delete(id);
+    }
+  }
+  for (const id of ids) {
+    const node = getNode(id) || {};
+    const pos = state.layout[id] || { x: 60, y: 60 };
+    const nodeIss = state.nodeIssues && state.nodeIssues.get(id);
+    const isStart = state.data.start_node === id;
+    const collapsed = state.collapsedNodes.has(id);
+    const sig = nodeCardSignature(isStart, nodeIss, node, collapsed);
+    let card = state.cardEls.get(id);
+    if (!card || card._sig !== sig) {
+      const old = card;
+      card = buildCard(id, node);
+      card._sig = sig;
+      card._needsMeasure = true;
+      if (old) old.replaceWith(card);
+      else world.append(card);
+      state.cardEls.set(id, card);
+    }
+    if (card._px !== pos.x || card._py !== pos.y) {
+      card.style.left = `${pos.x}px`;
+      card.style.top = `${pos.y}px`;
+      card._px = pos.x;
+      card._py = pos.y;
+    }
+  }
+  const expandBtn = $('#btnExpandCollapsed');
+  if (expandBtn) {
+    const count = [...state.collapsedNodes].filter(id => getNode(id)).length;
+    expandBtn.disabled = count === 0;
+    expandBtn.textContent = count ? `展开折叠 (${count})` : '展开折叠';
+    expandBtn.title = count ? `展开全部 ${count} 个折叠节点` : '没有折叠的节点';
+  }
+  syncCardClasses();
+  applyTransform();
+  const treeVisible = $('#view-tree').classList.contains('active');
+  for (const id of ids) {
+    const card = state.cardEls.get(id);
+    const pos = state.layout[id];
+    if (!card || !pos) continue;
+    if (!treeVisible) {
+      card._needsMeasure = true;
+      const rect = state.cardRects.get(id);
+      if (rect) { rect.x = pos.x; rect.y = pos.y; rect.w = CARD_W; }
+      else state.cardRects.set(id, { x: pos.x, y: pos.y, w: CARD_W, h: 100 });
+      continue;
+    }
+    if (card._needsMeasure || !state.cardRects.has(id) || !state.portOffsets.has(id)) {
+      const h = card.offsetHeight || 100;
+      card._needsMeasure = false;
+      state.cardRects.set(id, { x: pos.x, y: pos.y, w: CARD_W, h });
+      measurePortOffsets(id, card);
+    } else {
+      const rect = state.cardRects.get(id);
+      rect.x = pos.x; rect.y = pos.y; rect.w = CARD_W;
+    }
+  }
+  drawEdges();
+  renderMinimap();
+  updateChrome();
+  updateSelInfo();
+}
+
+const treeRenderDebounced = () => {
+  clearTimeout(state.treeTimer);
+  state.treeTimer = setTimeout(() => { renderTree(); }, 120);
+};
+
+function scheduleTreeRender() {
+  treeRenderDebounced();
+}
+
+function portWorldPoint(id, choiceIdx) {
+  const pos = state.layout[id];
+  if (!pos) return { x: 0, y: 0 };
+  const rec = state.portOffsets.get(id);
+  if (rec) {
+    if (choiceIdx < 0) {
+      return { x: pos.x + rec.handle.x, y: pos.y + rec.handle.y };
+    }
+    const p = rec.ports.get(choiceIdx);
+    if (p) return { x: pos.x + p.x, y: pos.y + p.y };
+  }
+  const card = state.cardEls.get(id);
+  const rect = state.cardRects.get(id);
+  if (!card) {
+    const r = rect || { x: pos.x, y: pos.y, h: 100 };
+    return { x: pos.x + CARD_W, y: pos.y + r.h - 10 };
+  }
+  const port = choiceIdx >= 0
+    ? card.querySelector(`.port[data-choice-index="${choiceIdx}"]`)
+    : card.querySelector('.card-out-handle');
+  if (!port) {
+    const r = rect || { x: pos.x, y: pos.y, h: 100 };
+    return { x: pos.x + CARD_W, y: pos.y + r.h - 10 };
+  }
+  const cr = card.getBoundingClientRect();
+  const pr = port.getBoundingClientRect();
+  const k = state.view.k || 1;
+  return {
+    x: pos.x + (pr.left + pr.width / 2 - cr.left) / k,
+    y: pos.y + (pr.top + pr.height / 2 - cr.top) / k,
+  };
+}
+
+function edgePath(from, to, selfLoop) {
+  const sx = from.x + SVG_OFFSET, sy = from.y + SVG_OFFSET;
+  const tx = to.x + SVG_OFFSET, ty = to.y + SVG_OFFSET;
+  if (selfLoop) {
+    return `M ${sx} ${sy} C ${sx + 130} ${sy - 130}, ${tx - 130} ${ty - 130}, ${tx} ${ty}`;
+  }
+  const dx = Math.max(50, Math.abs(tx - sx) * 0.42);
+  return `M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}`;
+}
+
+let edgeRaf = 0;
+function scheduleEdgesRender() {
+  if (edgeRaf) return;
+  edgeRaf = requestAnimationFrame(() => {
+    edgeRaf = 0;
+    drawEdges();
+    renderMinimap();
+  });
+}
+
+function drawEdges() {
+  const layer = $('#edgeLayer');
+  if (!layer) return;
+  const edgeColor = cssVar('--vs-edge', '#8ea4c8');
+  const edgeDim = cssVar('--vs-edge-dim', '#4b5b73');
+  const edgeCond = cssVar('--vs-edge-cond', '#9b875e');
+  const edgeHot = cssVar('--vs-accent-hover', '#6ea8fe');
+  const order = [];
+  let structureChanged = false;
+  const visible = state.visibleIds;
+  for (const [id, node] of Object.entries(state.data.nodes || {})) {
+    if (!node || !Array.isArray(node.choices)) continue;
+    if (visible && !visible.has(id)) continue;
+    if (state.collapsedNodes.has(id)) continue;
+    const fromUnreachable = state.reachable && !state.reachable.has(id);
+    node.choices.forEach((c, ci) => {
+      if (!c || !c.to_id) return;
+      const targetId = c.to_id;
+      const targetRect = state.cardRects.get(targetId);
+      if (!targetRect || (visible && !visible.has(targetId))) return;
+      const key = `${id}\u0000${ci}\u0000${targetId}`;
+      order.push(key);
+      const from = portWorldPoint(id, ci);
+      const to = { x: targetRect.x - 3, y: targetRect.y + Math.min(targetRect.h * 0.45, 72) };
+      const isSelectedFrom = id === state.selectedId;
+      const targetUnreachable = state.reachable && !state.reachable.has(targetId);
+      let entry = state.edgeEls.get(key);
+      if (!entry) {
+        const path = document.createElementNS(NS, 'path');
+        path.setAttribute('fill', 'none');
+        path.classList.add('edge');
+        path.dataset.from = id;
+        path.dataset.to = targetId;
+        path.dataset.choice = String(ci);
+        const title = document.createElementNS(NS, 'title');
+        path.appendChild(title);
+        path.addEventListener('click', (e) => {
+          e.stopPropagation();
+          selectNode(id);
+          scrollInspectorToChoice(ci);
+        });
+        entry = { path, title, titleText: '', d: '', stroke: '', width: '', opacity: '', marker: '', dash: undefined };
+        state.edgeEls.set(key, entry);
+        structureChanged = true;
+      }
+      const d = edgePath(from, to, id === targetId);
+      let stroke = edgeColor;
+      let width = 1.6;
+      let opacity = 0.9;
+      let marker = 'url(#arrow)';
+      let dash = null;
+      if (targetUnreachable || fromUnreachable) {
+        stroke = edgeDim;
+        opacity = 0.7;
+        dash = '5 5';
+      } else if (c.condition) {
+        stroke = edgeCond;
+      }
+      if (isSelectedFrom) {
+        stroke = edgeHot;
+        width = 2.5;
+        opacity = 1;
+        marker = 'url(#arrowHot)';
+        dash = null;
+      }
+      const widthStr = String(width), opacityStr = String(opacity);
+      if (entry.d !== d) { entry.path.setAttribute('d', d); entry.d = d; }
+      if (entry.stroke !== stroke) { entry.path.setAttribute('stroke', stroke); entry.stroke = stroke; }
+      if (entry.width !== widthStr) { entry.path.setAttribute('stroke-width', widthStr); entry.width = widthStr; }
+      if (entry.opacity !== opacityStr) { entry.path.setAttribute('stroke-opacity', opacityStr); entry.opacity = opacityStr; }
+      if (entry.marker !== marker) { entry.path.setAttribute('marker-end', marker); entry.marker = marker; }
+      if (entry.dash !== dash) {
+        if (dash) entry.path.setAttribute('stroke-dasharray', dash);
+        else entry.path.removeAttribute('stroke-dasharray');
+        entry.dash = dash;
+      }
+      const titleText = `${id} [${ci}] ${c.text || '自动'}${c.condition ? ` if (${c.condition})` : ''} → ${targetId}`;
+      if (entry.titleText !== titleText) { entry.title.textContent = titleText; entry.titleText = titleText; }
+    });
+  }
+  if (structureChanged || state.edgeEls.size !== order.length) {
+    const alive = new Set(order);
+    for (const [key, entry] of state.edgeEls) {
+      if (!alive.has(key)) {
+        entry.path.remove();
+        state.edgeEls.delete(key);
+      }
+    }
+    for (const key of order) {
+      const entry = state.edgeEls.get(key);
+      if (entry) layer.appendChild(entry.path);
+    }
+  }
+}
+
+function drawTempEdge() {
+  const layer = $('#tempEdgeLayer');
+  if (!layer) return;
+  const conn = state.connect;
+  if (!conn) {
+    if (layer.firstChild) layer.textContent = '';
+    return;
+  }
+  const start = portWorldPoint(conn.fromId, conn.choiceIdx);
+  const to = { x: conn.curX, y: conn.curY };
+  const d = edgePath(start, to, false);
+  let path = layer.firstElementChild;
+  if (!path) {
+    path = document.createElementNS(NS, 'path');
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke-width', '2.2');
+    path.setAttribute('stroke-dasharray', '6 5');
+    path.setAttribute('marker-end', 'url(#arrowHot)');
+    layer.appendChild(path);
+  }
+  if (path._d !== d) { path.setAttribute('d', d); path._d = d; }
+  const stroke = cssVar('--vs-accent-hover', '#6ea8fe');
+  if (path._stroke !== stroke) { path.setAttribute('stroke', stroke); path._stroke = stroke; }
+}
+
+/* --------------------------------------------------------- node dragging */
+
+function startNodeDrag(e, id) {
+  const startX = e.clientX, startY = e.clientY;
+  const orig = { ...(state.layout[id] || { x: 0, y: 0 }) };
+  let moved = false;
+  const onMove = (ev) => {
+    const dx = (ev.clientX - startX) / state.view.k;
+    const dy = (ev.clientY - startY) / state.view.k;
+    if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 3) moved = true;
+    if (!moved) return;
+    const pos = { x: orig.x + dx, y: orig.y + dy };
+    state.layout[id] = pos;
+    const card = state.cardEls.get(id);
+    if (card) {
+      card.style.left = `${pos.x}px`;
+      card.style.top = `${pos.y}px`;
+      card._px = pos.x;
+      card._py = pos.y;
+    }
+    const rect = state.cardRects.get(id);
+    if (rect) { rect.x = pos.x; rect.y = pos.y; }
+    scheduleEdgesRender();
+    setStatus(`移动 ${id} 到 (${Math.round(pos.x)}, ${Math.round(pos.y)})`);
+  };
+  const onUp = () => {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    if (moved) {
+      markLayoutChange('移动节点');
+      setStatus(`已移动节点 ${id}`);
+    }
+  };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+}
+
+/* --------------------------------------------------------- connect edges */
+
+function startConnect(e, fromId, choiceIdx) {
+  const start = portWorldPoint(fromId, choiceIdx);
+  const conn = {
+    fromId,
+    choiceIdx,
+    startX: e.clientX,
+    startY: e.clientY,
+    curX: start.x,
+    curY: start.y,
+    hoverId: null,
+  };
+  state.connect = conn;
+  const viewport = $('#treeViewport');
+  const setHover = (id) => {
+    if (conn.hoverId === id) return;
+    if (conn.hoverId) {
+      const old = state.cardEls.get(conn.hoverId);
+      if (old) old.classList.remove('connect-target');
+    }
+    conn.hoverId = id;
+    if (id) {
+      const now = state.cardEls.get(id);
+      if (now) now.classList.add('connect-target');
+    }
+  };
+  const onMove = (ev) => {
+    const wp = worldPointFromClient(ev.clientX, ev.clientY);
+    conn.curX = wp.x; conn.curY = wp.y;
+    const under = document.elementFromPoint(ev.clientX, ev.clientY);
+    const cardEl = under ? under.closest('.node-card') : null;
+    setHover(cardEl ? cardEl.dataset.id : null);
+    drawTempEdge();
+  };
+  const onUp = (ev) => {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    const hoverId = conn.hoverId;
+    setHover(null);
+    state.connect = null;
+    const layer = $('#tempEdgeLayer');
+    if (layer) layer.textContent = '';
+    const sourceNode = getNode(fromId);
+    if (!sourceNode) return;
+    const finishConnect = (targetId) => {
+      if (!targetId || !getNode(targetId)) return false;
+      if (choiceIdx === -1) {
+        if (!Array.isArray(sourceNode.choices)) sourceNode.choices = [];
+        sourceNode.choices.push({ text: '', to_id: targetId });
+        toast(`已为 ${fromId} 新增选项并连接到 ${targetId}`, 'ok');
+      } else {
+        if (!Array.isArray(sourceNode.choices)) sourceNode.choices = [];
+        if (!sourceNode.choices[choiceIdx] || typeof sourceNode.choices[choiceIdx] !== 'object') sourceNode.choices[choiceIdx] = { text: '', to_id: '' };
+        const prev = sourceNode.choices[choiceIdx].to_id;
+        sourceNode.choices[choiceIdx].to_id = targetId;
+        if (prev && prev !== targetId) toast(`选项 ${choiceIdx} 从 ${prev} 改连到 ${targetId}`, 'ok');
+        else toast(`已连接 ${fromId} → ${targetId}`, 'ok');
+      }
+      markDirty();
+      renderTree();
+      renderInspector();
+      scheduleValidate();
+      return true;
+    };
+    if (hoverId) {
+      finishConnect(hoverId);
+      return;
+    }
+    // 拖到空白处：新建节点并接上
+    const dist = Math.hypot(ev.clientX - conn.startX, ev.clientY - conn.startY);
+    if (dist < 45) return;
+    const viewportRect = viewport.getBoundingClientRect();
+    if (ev.clientX < viewportRect.left || ev.clientX > viewportRect.right ||
+        ev.clientY < viewportRect.top || ev.clientY > viewportRect.bottom) return;
+    const wp = worldPointFromClient(ev.clientX, ev.clientY);
+    const newId = addNode(wp.x - CARD_W / 2, wp.y - 30, { select: false, toast: false });
+    if (newId) {
+      finishConnect(newId);
+      selectNode(newId);
+      toast(`已新建节点 ${newId} 并连接 ${fromId} → ${newId}`, 'ok');
+    }
+  };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+  drawTempEdge();
+}
+
+/* --------------------------------------------------------- pan / zoom */
+
+function startPan(e) {
+  const startX = e.clientX, startY = e.clientY;
+  const origin = { x: state.view.x, y: state.view.y };
+  const viewport = $('#treeViewport');
+  let moved = false;
+  const onMove = (ev) => {
+    const dx = ev.clientX - startX, dy = ev.clientY - startY;
+    if (!moved && Math.hypot(dx, dy) > 3) {
+      moved = true;
+      viewport.classList.add('panning');
+    }
+    if (!moved) return;
+    state.view.x = origin.x + dx;
+    state.view.y = origin.y + dy;
+    scheduleViewRender();
+  };
+  const onUp = () => {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    viewport.classList.remove('panning');
+    if (!moved && e.button === 0) {
+      clearSelection();
+    }
+  };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+  e.preventDefault();
+}
+
+function zoomAt(clientX, clientY, factor) {
+  const sp = screenPointFromClient(clientX, clientY);
+  const wp = worldPointFromClient(clientX, clientY);
+  const k = clamp(state.view.k * factor, 0.12, 2.6);
+  state.view.k = k;
+  state.view.x = sp.x - wp.x * k;
+  state.view.y = sp.y - wp.y * k;
+  scheduleViewRender();
+}
+
+function zoomTreeByCenter(factor) {
+  const host = $('#treeViewport');
+  if (!host) return;
+  const r = host.getBoundingClientRect();
+  zoomAt(r.left + r.width / 2, r.top + r.height / 2, factor);
+}
+
+function zoomTreeTo(k) {
+  const cur = state.view.k || 1;
+  const target = clamp(k, 0.12, 2.6);
+  zoomTreeByCenter(target / cur);
+}
+
+/* --------------------------------------------------------- minimap */
+
+const MINIMAP_W = 220;
+const MINIMAP_H = 150;
+let miniBounds = null;
+
+function renderMinimap() {
+  const canvas = $('#minimap');
+  if (!canvas) return;
+  if (canvas.classList.contains('hidden')) { miniBounds = null; return; }
+  const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+  const backingW = Math.round(MINIMAP_W * dpr);
+  const backingH = Math.round(MINIMAP_H * dpr);
+  if (canvas.width !== backingW) canvas.width = backingW;
+  if (canvas.height !== backingH) canvas.height = backingH;
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const W = MINIMAP_W, H = MINIMAP_H;
+  ctx.clearRect(0, 0, W, H);
+  const rects = [...state.cardRects.entries()];
+  if (!rects.length) { miniBounds = null; return; }
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const [, r] of rects) {
+    minX = Math.min(minX, r.x); minY = Math.min(minY, r.y);
+    maxX = Math.max(maxX, r.x + r.w); maxY = Math.max(maxY, r.y + r.h);
+  }
+  const pad = 10;
+  const bw = Math.max(1, maxX - minX), bh = Math.max(1, maxY - minY);
+  const k = Math.min((W - pad * 2) / bw, (H - pad * 2) / bh);
+  const ox = (W - bw * k) / 2 - minX * k;
+  const oy = (H - bh * k) / 2 - minY * k;
+  miniBounds = { minX, minY, k, ox, oy };
+  const toMini = (x, y) => ({ x: x * k + ox, y: y * k + oy });
+  const miniEdge = cssVar('--vs-mini-edge', 'rgba(110, 140, 180, 0.35)');
+  const miniCard = cssVar('--vs-mini-card', '#2e4566');
+  const miniDim = cssVar('--vs-mini-dim', '#3b4350');
+  const miniStart = cssVar('--vs-success', '#2f7a55');
+  const miniSelected = cssVar('--vs-accent-hover', '#6ea8fe');
+  const miniViewport = cssVar('--vs-mini-viewport', 'rgba(255, 255, 255, 0.75)');
+
+  // edges
+  ctx.strokeStyle = miniEdge;
+  ctx.lineWidth = 1;
+  for (const [id, node] of Object.entries(state.data.nodes || {})) {
+    if (!node || !Array.isArray(node.choices)) continue;
+    if (state.collapsedNodes.has(id)) continue;
+    const rect = state.cardRects.get(id);
+    if (!rect) continue;
+    for (const c of node.choices) {
+      if (!c || !c.to_id) continue;
+      const tr = state.cardRects.get(c.to_id);
+      if (!tr) continue;
+      const a = toMini(rect.x + rect.w, rect.y + rect.h / 2);
+      const b = toMini(tr.x, tr.y + tr.h / 2);
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }
+  }
+  // cards
+  for (const [id, r] of rects) {
+    const p = toMini(r.x, r.y);
+    const w = Math.max(3, r.w * k), h = Math.max(2, r.h * k);
+    let fill = miniCard;
+    if (state.reachable && !state.reachable.has(id)) fill = miniDim;
+    if (state.data.start_node === id) fill = miniStart;
+    if (id === state.selectedId) fill = miniSelected;
+    ctx.fillStyle = fill;
+    ctx.fillRect(p.x, p.y, w, h);
+  }
+  // viewport
+  const vs = getViewportSize();
+  const vx = (-state.view.x / state.view.k) * k + ox;
+  const vy = (-state.view.y / state.view.k) * k + oy;
+  const vw = (vs.w / state.view.k) * k;
+  const vh = (vs.h / state.view.k) * k;
+  ctx.strokeStyle = miniViewport;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(vx, vy, vw, vh);
+}
+
+function minimapClick(ev) {
+  if (!miniBounds) return;
+  const canvas = $('#minimap');
+  const r = canvas.getBoundingClientRect();
+  const mx = (ev.clientX - r.left) * (MINIMAP_W / r.width);
+  const my = (ev.clientY - r.top) * (MINIMAP_H / r.height);
+  const wx = (mx - miniBounds.ox) / miniBounds.k;
+  const wy = (my - miniBounds.oy) / miniBounds.k;
+  const vs = getViewportSize();
+  state.view.x = vs.w / 2 - wx * state.view.k;
+  state.view.y = vs.h / 2 - wy * state.view.k;
+  applyTransform();
+  renderMinimap();
+}
+
+/* --------------------------------------------------------- add/delete/rename */
+
+function uniqueNodeId(base = 'node') {
+  const nodes = state.data.nodes;
+  if (!nodes[base]) return base;
+  let i = 1;
+  while (nodes[`${base}_${i}`]) i++;
+  return `${base}_${i}`;
+}
+
+function addNode(x, y, opts = {}) {
+  const id = uniqueNodeId('node');
+  state.data.nodes[id] = { text: ['', ''] };
+  state.layout[id] = {
+    x: typeof x === 'number' ? x : 80,
+    y: typeof y === 'number' ? y : 80,
+  };
+  if (!state.data.start_node || !getNode(state.data.start_node)) {
+    state.data.start_node = id;
+  }
+  if (isQuickMode()) state.quickCollapsedSections.clear();
+  markDirty();
+  scheduleWorkspaceSave();
+  scheduleValidate();
+  renderTree();
+  if (opts.select !== false) {
+    selectNode(id);
+    toast(`已新增节点 ${id}`, 'ok');
+  } else if (opts.toast !== false) {
+    toast(`已新增节点 ${id}`, 'ok');
+  }
+  return id;
+}
+
+function addNodeAtCenter() {
+  const host = $('#treeViewport');
+  const rect = host.getBoundingClientRect();
+  const wp = worldPointFromClient(rect.left + rect.width / 2, rect.top + rect.height / 2);
+  addNode(wp.x - CARD_W / 2, wp.y - 50);
+}
+
+async function duplicateNode(id) {
+  const node = getNode(id);
+  if (!node) return;
+  const newId = uniqueNodeId(`${id}_copy`);
+  state.data.nodes[newId] = deepClone(node);
+  const pos = state.layout[id] || { x: 60, y: 60 };
+  state.layout[newId] = { x: pos.x + 40, y: pos.y + 50 };
+  markDirty();
+  scheduleWorkspaceSave();
+  scheduleValidate();
+  renderTree();
+  selectNode(newId);
+  toast(`已复制为 ${newId}`, 'ok');
+}
+
+async function deleteNode(id) {
+  const node = getNode(id);
+  if (!node) return;
+  const incoming = [];
+  for (const [otherId, other] of Object.entries(state.data.nodes)) {
+    if (!other || !Array.isArray(other.choices)) continue;
+    other.choices.forEach((c, ci) => {
+      if (c && c.to_id === id) incoming.push(`${otherId}[${ci}]`);
+    });
+  }
+  const msg = `确定删除节点「${id}」吗？` +
+    (incoming.length ? `\n\n有 ${incoming.length} 条连线指向它：${incoming.slice(0, 8).join('、')}${incoming.length > 8 ? '…' : ''}\n删除后这些选项的 to_id 会被清空（成为占位空行）。` : '');
+  const ok = await askConfirm('删除节点', msg, '删除', true);
+  if (!ok) return;
+  for (const other of Object.values(state.data.nodes)) {
+    if (!other || !Array.isArray(other.choices)) continue;
+    for (const c of other.choices) {
+      if (c && c.to_id === id) c.to_id = '';
+    }
+  }
+  delete state.data.nodes[id];
+  delete state.layout[id];
+  if (state.collapsedNodes.delete(id)) saveCollapsedNodes();
+  if (state.data.start_node === id) {
+    state.data.start_node = nodeIds()[0] || '';
+  }
+  if (state.selectedId === id) state.selectedId = null;
+  markDirty();
+  scheduleWorkspaceSave();
+  scheduleValidate();
+  renderTree();
+  renderInspector();
+  toast(`已删除节点 ${id}`, 'ok');
+}
+
+function renameNode(oldId, newIdRaw) {
+  const newId = String(newIdRaw || '').trim();
+  if (!newId) { toast('节点 id 不能为空', 'err'); renderInspector(); return; }
+  if (newId === oldId) { renderInspector(); return; }
+  if (getNode(newId)) { toast(`节点 id「${newId}」已存在`, 'err'); renderInspector(); return; }
+  const newNodes = {};
+  for (const [id, node] of Object.entries(state.data.nodes)) {
+    newNodes[id === oldId ? newId : id] = node;
+  }
+  state.data.nodes = newNodes;
+  for (const node of Object.values(state.data.nodes)) {
+    if (!node || !Array.isArray(node.choices)) continue;
+    for (const c of node.choices) {
+      if (c && c.to_id === oldId) c.to_id = newId;
+    }
+  }
+  if (state.data.start_node === oldId) state.data.start_node = newId;
+  if (state.layout[oldId]) {
+    state.layout[newId] = state.layout[oldId];
+    delete state.layout[oldId];
+  }
+  if (state.selectedId === oldId) state.selectedId = newId;
+  if (state.segmentEdit && state.segmentEdit.nodeId === oldId) state.segmentEdit.nodeId = newId;
+  if (state.collapsedNodes.has(oldId)) {
+    state.collapsedNodes.delete(oldId);
+    state.collapsedNodes.add(newId);
+    saveCollapsedNodes();
+  }
+  markDirty();
+  scheduleWorkspaceSave();
+  scheduleValidate();
+  renderTree();
+  renderInspector();
+  refreshVarsView();
+  toast(`节点已重命名为 ${newId}`, 'ok');
+}
+
+/* --------------------------------------------------------- inspector */
+
+const COLLAPSE_TRI = '';
+const COLLAPSE_TRI_COLLAPSED = '';
+
+function choiceLabel(i) {
+  return i < 26 ? String.fromCharCode(65 + i) : String(i + 1);
+}
+
+function buildTargetSelect(ids, toId, dangling, quick = false) {
+  const targetInput = el('input', {
+    class: 'choice-target inline-input' + (dangling ? ' dangling' : ''),
+    type: 'text',
+    value: toId || '',
+    list: 'nodeIdList',
+    autocomplete: 'off',
+    placeholder: quick ? '搜索节点 id / 正文，或留空不连接' : '搜索节点 id / 正文（留空 = 占位空行）',
+    title: quick ? '输入关键词搜索并选择点击这个选项后要跳到的剧情节点' : '输入关键词搜索目标节点；留空表示占位空行；不存在的 id 会标红',
+  });
+  targetInput.addEventListener('focus', () => targetInput.select());
+  return targetInput;
+}
+
+function makeSection(title, key, headerExtras = []) {
+  const collapsed = isSectionCollapsed(key);
+  const section = el('div', { class: 'insp-section collapsible' + (collapsed ? ' collapsed' : ''), id: `sec-${key}` });
+  const tri = el('span', { class: 'tri' }, collapsed ? COLLAPSE_TRI_COLLAPSED : COLLAPSE_TRI);
+  const h4 = el('h4', null, tri, el('span', null, title));
+  const spacer = el('span', { class: 'spacer' });
+  h4.append(spacer);
+  for (const extra of headerExtras) {
+    extra.addEventListener('click', (e) => e.stopPropagation());
+    h4.append(extra);
+  }
+  h4.addEventListener('click', () => {
+    if (isSectionCollapsed(key)) focusInspectorSection(key);
+    else {
+      collapsedSectionsSet().add(key);
+      if (state.inspDirActive === key) state.inspDirActive = null;
+    }
+    rerenderInspector();
+  });
+  section.append(h4);
+  const content = el('div', { class: 'coll-body' });
+  section.append(content);
+  section._content = content;
+  return section;
+}
+
+function makeHintDetails(text, label = '说明') {
+  const d = el('details', { class: 'sec-help' });
+  d.append(el('summary', null, label), el('div', { class: 'sec-hint' }, text));
+  return d;
+}
+
+function rerenderInspector() {
+  const content = $('#inspContent');
+  const dir = $('#inspDir');
+  const scrollTop = content ? content.scrollTop : 0;
+  const dirTop = dir ? dir.scrollTop : 0;
+  renderInspector();
+  if (content) content.scrollTop = scrollTop;
+  if (dir) dir.scrollTop = dirTop;
+}
+
+function scrollInspectorToChoice(ci) {
+  const row = document.getElementById(`choice-row-${ci}`);
+  if (row) {
+    focusInspectorSection('choices');
+    rerenderInspector();
+    lockInspDirSync();
+    const target = document.getElementById(`choice-row-${ci}`);
+    if (target) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    target?.classList.add('flash-row');
+    setTimeout(() => target?.classList.remove('flash-row'), 900);
+  }
+}
+
+function setTextViewSilent(mode) {
+  state.textView = mode === 'paragraph' ? 'paragraph' : 'sentence';
+  try { localStorage.setItem('plotEditorTextView', state.textView); } catch (e) {}
+}
+
+function setTextView(mode) {
+  setTextViewSilent(mode);
+  rerenderInspector();
+}
+
+function setRandomTextViewSilent(mode) {
+  state.randomTextView = mode === 'paragraph' ? 'paragraph' : 'sentence';
+  try { localStorage.setItem('plotEditorRandomTextView', state.randomTextView); } catch (e) {}
+}
+
+function setRandomTextView(mode) {
+  setRandomTextViewSilent(mode);
+  rerenderInspector();
+}
+
+function openNodeSection(nodeId, sectionKey, choiceIndex) {
+  if (!getNode(nodeId)) return;
+  if (isQuickMode() && (sectionKey === 'basic' || sectionKey === 'random' || sectionKey === 'links')) {
+    setEditorMode('pro', { rerender: false });
+  }
+  switchTab('tree');
+  selectNode(nodeId);
+  if (sectionKey && sectionKey !== 'node') {
+    state.inspDirActive = sectionKey;
+    if (isSectionCollapsed(sectionKey)) {
+      collapsedSectionsSet().delete(sectionKey);
+    }
+    rerenderInspector();
+  }
+  requestAnimationFrame(() => {
+    if (choiceIndex !== undefined && choiceIndex !== null) {
+      scrollInspectorToChoice(choiceIndex);
+      return;
+    }
+    scrollInspectorToSection(sectionKey);
+  });
+}
+
+function renderInspector(inspOpts = {}) {
+  if (activeTokenChipEdit) activeTokenChipEdit.finish(true);
+  const empty = $('#inspectorEmpty');
+  const body = $('#inspectorBody');
+  const headHost = $('#inspHead');
+  const dirHost = $('#inspDir');
+  const contentHost = $('#inspContent');
+  const id = state.selectedId;
+  const node = id ? getNode(id) : null;
+  const section = inspOpts.section && inspectorSectionKeys().includes(inspOpts.section) ? inspOpts.section : null;
+  if (state.inspNodeId !== (id || null)) {
+    state.inspNodeId = id || null;
+    if (state.segmentEdit && state.segmentEdit.nodeId !== state.inspNodeId) state.segmentEdit = null;
+    state.inspectorScrollLock = false;
+    if (id) focusInspectorSection(section || (isQuickMode() ? 'text' : 'basic'));
+    else state.inspDirActive = null;
+    if (contentHost) contentHost.scrollTop = 0;
+  } else if (id && section) {
+    focusInspectorSection(section);
+  }
+  if (!id || !node || typeof node !== 'object') {
+    empty.classList.remove('hidden');
+    body.classList.add('hidden');
+    headHost.replaceChildren();
+    dirHost.replaceChildren();
+    contentHost.replaceChildren();
+    return;
+  }
+  empty.classList.add('hidden');
+  body.classList.remove('hidden');
+  const quick = isQuickMode();
+  const frag = document.createDocumentFragment();
+  if (quick) {
+    const hasAdvanced = Boolean(node.parameter || node.hide_bar || (Array.isArray(node.random_texts) && node.random_texts.length));
+    frag.append(el('div', { class: 'quick-banner' },
+      el('span', { class: 'quick-banner-text' }, '快速模式：只显示正文、选项、条件与效果' + (hasAdvanced ? '（此节点还有已隐藏的高级字段）' : '')),
+      el('button', { class: 'btn small ghost', type: 'button', on: { click: () => setEditorMode('pro') } }, '切换到专业模式'),
+    ));
+  }
+
+  // ---- header ----
+  const idInput = el('input', {
+    id: 'node-id-input',
+    class: 'node-id',
+    type: 'text',
+    value: id,
+    title: '节点 id（回车或失焦重命名，同时更新所有连线）',
+    'data-native-undo': true,
+  });
+  idInput.addEventListener('change', () => renameNode(id, idInput.value));
+  idInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') idInput.blur();
+    if (e.key === 'Escape') { idInput.value = id; idInput.blur(); }
+  });
+  const isStart = state.data.start_node === id;
+  const headIss = state.nodeIssues && state.nodeIssues.get(id);
+  const head = el('div', { class: 'insp-head' },
+    el('div', { class: 'id-row' },
+      idInput,
+      el('button', {
+        class: 'btn small icon',
+        title: '复制节点 id',
+        on: { click: async () => {
+          try { await navigator.clipboard.writeText(id); toast(`已复制 ${id}`, 'ok'); }
+          catch (e) { toast('复制失败：浏览器未授权剪贴板', 'err'); }
+        } },
+      }, '⧉'),
+      el('button', {
+        class: 'btn small icon',
+        title: '定位并居中此节点',
+        on: { click: () => centerOnNode(id) },
+      }, '◎'),
+    ),
+    el('div', { class: 'head-sub' },
+      isStart
+        ? el('span', { class: 'node-badge' }, '起点节点')
+        : el('button', { class: 'btn small', on: { click: () => { state.data.start_node = id; markDirty(); renderTree(); renderInspector(); scheduleValidate(); toast(`起点已设为 ${id}`, 'ok'); } } }, '设为起点'),
+      el('button', { class: 'btn small', on: { click: () => duplicateNode(id) } }, '复制节点'),
+      el('button', { class: 'btn small danger', on: { click: () => deleteNode(id) } }, '删除节点'),
+      headIss && headIss.errors ? el('span', { class: 'pill err', title: '在问题页可逐个定位' }, `${headIss.errors} 错误`) : null,
+      headIss && headIss.warnings ? el('span', { class: 'pill warn', title: '在问题页可逐个定位' }, `${headIss.warnings} 警告`) : null,
+      el('span', { class: 'spacer' }),
+      el('span', { class: 'muted small' }, quick
+        ? `正文 ${Math.floor((Array.isArray(node.text) ? node.text.length : 0) / 2)} 段 · 选项 ${Array.isArray(node.choices) ? node.choices.length : 0} 条`
+        : `正文 ${Math.floor((Array.isArray(node.text) ? node.text.length : 0) / 2)} 段 · 选项 ${Array.isArray(node.choices) ? node.choices.length : 0} 条 · 随机 ${Array.isArray(node.random_texts) ? node.random_texts.length : 0} 条`),
+    ),
+  );
+  headHost.replaceChildren(head);
+
+  // ---- basic ----
+  if (!quick) {
+  const basic = makeSection('基本设置', 'basic');
+  const paramWrap = el('div', { class: 'field' });
+  paramWrap.append(el('label', null, 'parameter 变量名（占位替换）'));
+  const paramInput = el('input', {
+    id: 'param-input',
+    type: 'text',
+    list: 'varNameList',
+    value: node.parameter || '',
+    placeholder: '留空 = 不做参数替换；正文里单独一块 parameter 会替换成此变量的值',
+  });
+  const paramHint = el('div', { class: 'sec-hint', style: { marginTop: '4px' } });
+  let varAnalysis = null;
+  const updateParamHint = () => {
+    const name = String(node.parameter || '').trim();
+    paramHint.textContent = '';
+    if (!name) {
+      paramHint.textContent = '未设置 parameter。';
+      paramHint.className = 'sec-hint';
+      return;
+    }
+    const texts = [];
+    if (Array.isArray(node.text)) texts.push(...node.text);
+    for (const rt of (Array.isArray(node.random_texts) ? node.random_texts : [])) {
+      if (rt && Array.isArray(rt.text)) texts.push(...rt.text);
+    }
+    const hasPlaceholder = texts.some(s => String(s || '').split("'").includes('parameter'));
+    const info = (varAnalysis || (varAnalysis = analyzeVariables())).byName.get(name);
+    const defined = info && (info.writes.length || BUILTIN_VARS[name]);
+    if (!hasPlaceholder) {
+      paramHint.textContent = `⚠ 这一节点没有任何段落包含单独的 parameter 占位块，parameter="${name}" 目前不会生效。`;
+      paramHint.className = 'sec-hint token-mismatch';
+    } else if (!defined) {
+      paramHint.textContent = `⚠ 变量 ${name} 还没有在任何 effects / 游戏逻辑中赋值。`;
+      paramHint.className = 'sec-hint token-mismatch';
+    } else {
+      paramHint.textContent = `✓ parameter 会替换为变量 ${name} 的运行期值。`;
+      paramHint.className = 'sec-hint muted';
+    }
+  };
+  paramInput.addEventListener('input', () => {
+    const v = paramInput.value.trim();
+    if (v) node.parameter = v; else delete node.parameter;
+    updateParamHint();
+    markDirty();
+    scheduleTreeRender();
+    scheduleValidate();
+  });
+  paramWrap.append(paramInput, paramHint);
+  updateParamHint();
+  basic._content.append(paramWrap);
+
+  const hideCheck = el('input', { id: 'hide-bar-check', type: 'checkbox', checked: Boolean(node.hide_bar) });
+  hideCheck.addEventListener('change', () => {
+    if (hideCheck.checked) node.hide_bar = true;
+    else delete node.hide_bar;
+    markDirty();
+    scheduleTreeRender();
+    scheduleValidate();
+  });
+  basic._content.append(el('label', { class: 'check' }, hideCheck, '隐藏底栏（hide_bar）'));
+  basic._content.append(el('div', { class: 'sec-hint', style: { marginTop: '5px' } }, '开场介绍 / 不让玩家中途存档或跳过的地方才勾选。'));
+  frag.append(basic);
+  }
+
+  // ---- text ----
+  const textSec = makeSection(quick ? '正文' : '正文段落（text）', 'text');
+  if (quick) {
+    buildWholeTextView(textSec._content, {
+      nodeId: id,
+      arrGet: () => node.text,
+      arrSet: (v) => { node.text = v; },
+      rawLabel: '正文',
+      idPrefix: 'text',
+      rowKeyBase: `${id}:text`,
+      quick: true,
+      onChange: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); },
+      onStructural: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); },
+    });
+  } else {
+  const textToolbar = el('div', { class: 'text-toolbar' });
+  const viewSeg = el('div', { class: 'seg', title: '在单句列表和整段视图之间切换' });
+  const mkViewBtn = (mode, label) => {
+    const b = el('button', { class: 'seg-btn' + (state.textView === mode ? ' active' : '') }, label);
+    b.addEventListener('click', () => {
+      if (state.textView === mode) return;
+      setTextView(mode);
+    });
+    return b;
+  };
+  viewSeg.append(mkViewBtn('sentence', '单句视图'), mkViewBtn('paragraph', '整段视图'));
+  textToolbar.append(
+    viewSeg,
+    el('span', { class: 'muted small' },
+      state.textView === 'paragraph' ? '整段编辑，点击「应用并自动分行」写回 text' : '逐段显示逐块配对预览：单击预览块改拼音，点 ✎ 展开编辑'),
+  );
+  textSec._content.append(textToolbar);
+  if (state.textView === 'paragraph') {
+    buildWholeTextView(textSec._content, {
+      nodeId: id,
+      arrGet: () => node.text,
+      arrSet: (v) => { node.text = v; },
+      rawLabel: '正文',
+      idPrefix: 'text',
+      rowKeyBase: `${id}:text`,
+      onChange: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); },
+      onStructural: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); },
+    });
+  } else {
+    appendTextArrayEditor(textSec._content, {
+      nodeId: id,
+      arrGet: () => node.text,
+      arrSet: (v) => { node.text = v; },
+      idPrefix: 'text',
+      rowKeyBase: `${id}:text`,
+      rawLabel: '正文',
+      onChange: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); },
+      onStructural: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); },
+      segmentKind: 'text',
+      segmentRtIndex: null,
+    });
+  }
+  }
+  frag.append(textSec);
+
+  // ---- random texts ----
+  if (!quick) {
+  const randSec = makeSection('随机正文（random_texts）', 'random', [
+    el('button', { class: 'btn small primary', title: '添加随机正文', 'aria-label': '添加随机正文' }, '＋'),
+  ]);
+  randSec._content.append(makeHintDetails(
+    '条件成立（condition 为空则总是可用）的随机正文参与抽选，播放时随机挑一条；每条有独立的 text 数组。'));
+  const randAddBtn = randSec.querySelector('h4 .btn') || null;
+  if (randAddBtn) {
+    randAddBtn.addEventListener('click', () => {
+      if (!Array.isArray(node.random_texts)) node.random_texts = [];
+      node.random_texts.push({ text: ['', ''] });
+      const ri = node.random_texts.length - 1;
+      collapsedSectionsSet().delete('random');
+      state.randomOpen.add(`${id}:rand:${ri}`);
+      markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector();
+    });
+  }
+  const randList = el('div');
+  const randToolbar = el('div', { class: 'text-toolbar' });
+  const randViewSeg = el('div', { class: 'seg', title: '在单句列表和整段视图之间切换随机正文' });
+  for (const [mode, label] of [['sentence', '单句视图'], ['paragraph', '整段视图']]) {
+    const button = el('button', { class: 'seg-btn' + (state.randomTextView === mode ? ' active' : '') }, label);
+    button.addEventListener('click', () => {
+      if (state.randomTextView !== mode) setRandomTextView(mode);
+    });
+    randViewSeg.append(button);
+  }
+  randToolbar.append(randViewSeg, el('span', { class: 'muted small' },
+    state.randomTextView === 'paragraph' ? '整段编辑，应用后写回当前随机正文' : '逐段显示逐块配对预览：单击预览块改拼音，点 ✎ 展开编辑'));
+  randSec._content.append(randToolbar);
+  randSec._content.append(randList);
+  if (!Array.isArray(node.random_texts) || node.random_texts.length === 0) {
+    randList.append(el('div', { class: 'empty-list' }, '还没有随机正文。点上方「＋」添加。'));
+  } else {
+    node.random_texts.forEach((rtRaw, ri) => {
+      if (!rtRaw || typeof rtRaw !== 'object') node.random_texts[ri] = {};
+      const rt = node.random_texts[ri];
+      const openKey = `${id}:rand:${ri}`;
+      const open = state.randomOpen.has(openKey);
+      const item = el('div', { class: 'random-row' + (open ? ' open' : ' collapsed'), id: `random-row-${ri}` });
+      const preview = nodeTextPreview({ random_texts: [rt] }, 46) || '(无正文)';
+      const top = el('div', { class: 'r-top' });
+      const toggleBtn = el('button', { class: 'mini-btn tri-btn' + (open ? ' is-open' : ''), title: open ? '收起' : '展开' }, COLLAPSE_TRI);
+      const title = el('span', { class: 'idx-badge r-idx', title: '点击展开 / 收起' }, String(ri + 1));
+      const prevSpan = el('span', { class: 'muted small', style: { flex: '1', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'pointer' } }, preview);
+      const toggle = () => {
+        if (state.randomOpen.has(openKey)) state.randomOpen.delete(openKey);
+        else state.randomOpen.add(openKey);
+        rerenderInspector();
+      };
+      toggleBtn.addEventListener('click', toggle);
+      title.addEventListener('click', toggle);
+      prevSpan.addEventListener('click', toggle);
+      top.append(toggleBtn, title, prevSpan);
+      top.append(
+        el('button', { class: 'mini-btn', title: '上移', on: { click: () => { if (ri > 0) { [node.random_texts[ri - 1], node.random_texts[ri]] = [node.random_texts[ri], node.random_texts[ri - 1]]; markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } } }, '↑'),
+        el('button', { class: 'mini-btn', title: '下移', on: { click: () => { if (ri < node.random_texts.length - 1) { [node.random_texts[ri + 1], node.random_texts[ri]] = [node.random_texts[ri], node.random_texts[ri + 1]]; markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } } }, '↓'),
+        el('button', { class: 'mini-btn', title: '删除该随机正文', on: { click: () => { node.random_texts.splice(ri, 1); state.randomOpen.delete(openKey); markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } }, '✕'),
+      );
+      item.append(top);
+      if (open) {
+        const bodyWrap = el('div');
+        const condField = el('div', { class: 'field' });
+        condField.append(el('label', null, '可用条件（condition，留空 = 总是可用）'));
+        const condInput = el('input', { class: 'r-cond', type: 'text', value: rt.condition || '', placeholder: '显示条件（可留空）' });
+        const condMsg = el('div', { class: 'token-mismatch' });
+        const syncCond = () => {
+          const err = conditionSyntaxError(condInput.value);
+          condMsg.textContent = err ? `条件语法错误：${err}` : '';
+          const v = condInput.value.trim();
+          if (v) rt.condition = condInput.value; else delete rt.condition;
+        };
+        condInput.addEventListener('input', () => {
+          syncCond();
+          markDirty(); scheduleTreeRender(); scheduleValidate();
+        });
+        syncCond();
+        const condTools = makeConditionTools(condInput);
+        condField.append(condTools, condMsg);
+        bodyWrap.append(condField);
+        const randomTextOpts = {
+          nodeId: id,
+          arrGet: () => rt.text,
+          arrSet: (v) => { rt.text = v; },
+          idPrefix: `rand-${ri}`,
+          rowKeyBase: `${id}:rand-${ri}`,
+          rawLabel: `随机正文 ${ri + 1}`,
+          onChange: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); },
+          onStructural: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); },
+          segmentKind: 'random',
+          segmentRtIndex: ri,
+        };
+        if (state.randomTextView === 'paragraph') buildWholeTextView(bodyWrap, randomTextOpts);
+        else appendTextArrayEditor(bodyWrap, { ...randomTextOpts, numberLabel: (pairIndex) => `${ri + 1}.${pairIndex + 1}` });
+        item.append(bodyWrap);
+      }
+      randList.append(item);
+    });
+  }
+  frag.append(randSec);
+  }
+
+  // ---- choices ----
+  const choicesSec = makeSection(quick ? '选项与条件' : '选项与连线（choices）', 'choices', [
+    el('button', { class: 'btn small primary', title: '添加选项', 'aria-label': '添加选项' }, '＋'),
+  ]);
+  const choiceAddBtn = choicesSec.querySelector('h4 .btn');
+  if (choiceAddBtn) {
+    choiceAddBtn.addEventListener('click', () => {
+      if (!Array.isArray(node.choices)) node.choices = [];
+      node.choices.push({ text: '', to_id: '' });
+      collapsedSectionsSet().delete('choices');
+      markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector();
+    });
+  }
+  choicesSec._content.append(makeHintDetails(quick
+    ? '选项是玩家可点选的分支。「选项文字」是玩家看到的内容；「下一段剧情」选择点击后要跳到的剧情节点；「显示条件」留空表示始终显示。'
+    : 'text 为空但有 to_id = 自动直跳（不打断玩家）；to_id 为空 = 占位空行；该页最后一次选项会自动结束这一节点。也可以直接从卡片右侧圆点拖线到其它节点来改 to_id / 新增选项。'));
+  const emptyChoicesText = quick
+    ? '还没有选项。点上方「＋」添加下一步；不添加就表示这段剧情到此结束。'
+    : '没有 choices 字段：游戏会把它当作结局节点（这条剧情走到这里就结束）。';
+  if (!Array.isArray(node.choices)) {
+    choicesSec._content.append(el('div', { class: 'empty-list' }, emptyChoicesText));
+    if (hasGameDirectiveInText(node.text)) {
+      choicesSec._content.append(el('div', { class: 'notice' },
+        quick ? '这段正文里有小游戏指令，记得添加选项作为小游戏结束后的出口。'
+          : '注意：正文含小游戏指令 #(sgm,…)，小游戏结束后还需要出口，否则会被当成结局。'));
+    }
+  } else if (node.choices.length === 0) {
+    choicesSec._content.append(el('div', { class: 'empty-list' }, quick
+      ? '还没有选项。点上方「＋」添加下一步；不添加就表示这段剧情到此结束。'
+      : 'choices 是空数组：这是一个结局节点。'));
+  } else {
+    const ids = nodeIds();
+    node.choices.forEach((choiceRaw, ci) => {
+      if (!choiceRaw || typeof choiceRaw !== 'object') node.choices[ci] = {};
+      const c = node.choices[ci];
+      const dangling = c.to_id && !getNode(c.to_id);
+      const placeholder = !c.text && !c.to_id;
+      const row = el('div', {
+        class: 'choice-row' + (dangling ? ' dangling' : '') + (placeholder ? ' placeholder' : ''),
+        id: `choice-row-${ci}`,
+      });
+      const top = el('div', { class: 'choice-top' });
+      const label = choiceLabel(ci);
+      top.append(el('span', { class: 'c-no' }, label));
+      const targetInput = buildTargetSelect(ids, c.to_id, dangling, quick);
+      const updateRowClasses = () => {
+        row.classList.toggle('dangling', Boolean(c.to_id) && !getNode(c.to_id));
+        row.classList.toggle('placeholder', !String(c.text || '').trim() && !c.to_id);
+        targetInput.classList.toggle('dangling', Boolean(c.to_id) && !getNode(c.to_id));
+      };
+      const syncTarget = () => {
+        c.to_id = targetInput.value.trim();
+        if (!('text' in c)) c.text = '';
+        updateRowClasses();
+        markDirty(); scheduleTreeRender(); scheduleValidate();
+      };
+      targetInput.addEventListener('input', syncTarget);
+      targetInput.addEventListener('change', syncTarget);
+      top.append(targetInput);
+      top.append(
+        el('button', { class: 'mini-btn', title: '定位目标节点', disabled: !c.to_id || !getNode(c.to_id), on: { click: () => { if (c.to_id && getNode(c.to_id)) selectNode(c.to_id, { center: true }); } } }, '◎'),
+        el('button', { class: 'mini-btn', title: '上移', on: { click: () => { if (ci > 0) { [node.choices[ci - 1], node.choices[ci]] = [node.choices[ci], node.choices[ci - 1]]; markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } } }, '↑'),
+        el('button', { class: 'mini-btn', title: '下移', on: { click: () => { if (ci < node.choices.length - 1) { [node.choices[ci + 1], node.choices[ci]] = [node.choices[ci], node.choices[ci + 1]]; markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } } }, '↓'),
+        el('button', { class: 'mini-btn', title: '复制选项', on: { click: () => { node.choices.splice(ci + 1, 0, deepClone(c)); markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } }, '⧉'),
+        el('button', { class: 'mini-btn', title: '删除选项', on: { click: () => { node.choices.splice(ci, 1); markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } }, '✕'),
+      );
+      row.append(top);
+
+      const textInput = el('input', {
+        class: 'choice-text inline-input',
+        type: 'text',
+        value: c.text ?? '',
+        placeholder: quick ? '选项文字（玩家看到的内容）' : '选项文本（留空 + 有目标 = 自动直跳）',
+        title: quick ? '玩家在选项列表里看到的文字' : '',
+      });
+      textInput.addEventListener('input', () => {
+        if (!('text' in c)) c.text = '';
+        c.text = textInput.value;
+        updateRowClasses();
+        markDirty(); scheduleTreeRender(); scheduleValidate();
+      });
+      row.append(textInput);
+
+      const condInput = el('input', {
+        class: 'choice-cond inline-input',
+        type: 'text',
+        value: c.condition || '',
+        placeholder: '显示条件（可留空）',
+        title: quick ? '只有条件成立时这个选项才会出现；留空表示始终显示' : '',
+      });
+      const condMsg = el('div', { class: 'token-mismatch' });
+      const syncCond = () => {
+        const err = conditionSyntaxError(condInput.value);
+        condMsg.textContent = err ? `条件语法错误：${err}` : '';
+        const v = condInput.value.trim();
+        if (v) c.condition = condInput.value; else delete c.condition;
+      };
+      condInput.addEventListener('input', () => {
+        syncCond();
+        markDirty(); scheduleTreeRender(); scheduleValidate();
+      });
+      syncCond();
+      row.append(makeConditionTools(condInput), condMsg);
+      choicesSec._content.append(row);
+    });
+  }
+  frag.append(choicesSec);
+
+  // ---- effects ----
+  const effectsSec = makeSection(quick ? '效果' : '效果（effects）', 'effects', [
+    el('button', { class: 'btn small primary', title: '添加效果', 'aria-label': '添加效果' }, '＋'),
+  ]);
+  const effectAddBtn = effectsSec.querySelector('h4 .btn');
+  if (effectAddBtn) {
+    effectAddBtn.addEventListener('click', () => {
+      if (!Array.isArray(node.effects)) node.effects = [];
+      node.effects.push({ op: 'set', key: '', value: 0 });
+      collapsedSectionsSet().delete('effects');
+      markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector();
+    });
+  }
+  effectsSec._content.append(makeHintDetails(quick
+    ? '进入这段剧情时修改变量或获得道具；可填写条件，让效果仅在条件成立时执行。'
+    : '进入这段剧情时修改变量或获得道具；选择操作后填写目标与值，取反与获得道具不需要值。条件留空时总是执行。'));
+  if (!Array.isArray(node.effects) || node.effects.length === 0) {
+    effectsSec._content.append(el('div', { class: 'empty-list' }, quick
+      ? '还没有效果（进入这段剧情时不修改变量或发放道具）。'
+      : '没有 effects（进入该节点时不会修改变量或发放道具）。'));
+  } else {
+    node.effects.forEach((effRaw, ei) => {
+      if (!effRaw || typeof effRaw !== 'object') node.effects[ei] = { op: 'set', key: '', value: 0 };
+      const eff = node.effects[ei];
+      const row = el('div', { class: 'effect-row', id: `effect-row-${ei}` });
+      const opSel = opts([
+        { value: 'set', label: '设置' },
+        { value: 'add', label: '增加' },
+        { value: 'sub', label: '减少' },
+        { value: 'toggle', label: '取反' },
+        { value: 'get', label: '获得道具' },
+      ], eff.op || 'set');
+      opSel.className = 'e-op';
+      let keyInput;
+      if (eff.op === 'get') {
+        keyInput = el('select', { class: 'e-key', title: '选择要发放的道具编号' });
+        keyInput.append(el('option', { value: '' }, '选择道具…'));
+        for (const item of itemList()) keyInput.append(el('option', { value: item.id }, `${item.id} · ${item.name || item.id}`));
+        if (eff.key && !hasItemDefinition(eff.key)) keyInput.append(el('option', { value: eff.key }, `${eff.key} · (未定义)`));
+        keyInput.value = eff.key || '';
+      } else {
+        keyInput = el('input', {
+          class: 'e-key',
+          type: 'text',
+          list: 'varNameList',
+          value: eff.key ?? '',
+          placeholder: '变量名',
+        });
+      }
+      const valueType = effectValueType(eff.value);
+      const typeSel = opts([
+        { value: 'int', label: '数字' },
+        { value: 'bool', label: '布尔' },
+        { value: 'string', label: '字符串' },
+      ], valueType === 'unknown' ? 'string' : valueType);
+      typeSel.className = 'e-type';
+      const valueInput = el('input', {
+        class: 'e-val',
+        type: 'text',
+        value: effectValueDisplay(eff.value, valueType),
+        placeholder: '值',
+      });
+      const condInput = el('input', {
+        class: 'e-condition-input',
+        type: 'text',
+        value: eff.condition || '',
+        placeholder: '执行条件（留空 = 总是）',
+      });
+      const condMsg = el('div', { class: 'token-mismatch' });
+      const condWrap = makeConditionTools(condInput);
+      condWrap.classList.add('effect-condition');
+      const syncCond = () => {
+        const err = conditionSyntaxError(condInput.value);
+        condMsg.textContent = err ? `条件语法错误：${err}` : '';
+        const condition = condInput.value.trim();
+        if (condition) eff.condition = condInput.value;
+        else delete eff.condition;
+      };
+      condInput.addEventListener('input', () => {
+        syncCond();
+        markDirty(); scheduleTreeRender(); scheduleValidate();
+      });
+      syncCond();
+      const syncTypeEnabled = () => {
+        const isGet = opSel.value === 'get';
+        const isToggle = opSel.value === 'toggle' || isGet;
+        row.classList.toggle('is-get', isGet);
+        valueInput.hidden = isGet;
+        typeSel.hidden = isGet;
+        valueInput.disabled = isToggle;
+        typeSel.disabled = isToggle;
+        if (isToggle) {
+          valueInput.value = isGet ? '' : '—';
+          valueInput.title = isGet ? 'get 不需要 value' : 'toggle 不需要值';
+          delete eff.value;
+        } else {
+          valueInput.title = '';
+        }
+      };
+      opSel.addEventListener('change', () => {
+        eff.op = opSel.value;
+        if (eff.op === 'toggle' || eff.op === 'get') {
+          delete eff.value;
+        } else if (!('value' in eff) || eff.value === undefined) {
+          eff.value = eff.op === 'set' ? true : 0;
+        }
+        markDirty(); scheduleTreeRender(); scheduleValidate();
+        rerenderInspector();
+      });
+      keyInput.addEventListener(eff.op === 'get' ? 'change' : 'input', () => {
+        eff.key = keyInput.value.trim();
+        markDirty(); scheduleTreeRender(); scheduleValidate();
+      });
+      typeSel.addEventListener('change', () => {
+        if (opSel.value === 'toggle') return;
+        eff.value = parseEffectValue(valueInput.value, typeSel.value);
+        valueInput.value = effectValueDisplay(eff.value, typeSel.value);
+        markDirty(); scheduleTreeRender(); scheduleValidate();
+      });
+      valueInput.addEventListener('input', () => {
+        if (opSel.value === 'toggle') return;
+        eff.value = parseEffectValue(valueInput.value, typeSel.value);
+        markDirty(); scheduleTreeRender(); scheduleValidate();
+      });
+      const delBtn = el('button', { class: 'mini-btn e-del', title: '删除效果', on: { click: () => { node.effects.splice(ei, 1); markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } }, '✕');
+      row.append(buildEffectProgramBlock(opSel.value, opSel, keyInput, valueInput, typeSel, delBtn));
+      syncTypeEnabled();
+      effectsSec._content.append(row, condWrap, condMsg);
+    });
+  }
+  frag.append(effectsSec);
+
+  // ---- links / references ----
+  if (!quick) {
+  const linksSec = makeSection('引用与入边', 'links');
+  const incoming = [];
+  for (const [otherId, other] of Object.entries(state.data.nodes)) {
+    if (!other || !Array.isArray(other.choices)) continue;
+    other.choices.forEach((c, ci) => {
+      if (c && c.to_id === id) incoming.push({ from: otherId, ci, text: c.text || '', condition: c.condition || '', auto: !String(c.text || '').trim() });
+    });
+  }
+  const incWrap = el('div', { class: 'linked-list' });
+  if (state.data.start_node === id) {
+    incWrap.append(el('div', { class: 'linked-item' }, el('span', { class: 'li-tag' }, '起点'), el('span', { class: 'li-id' }, 'start_node')));
+  }
+  if (!incoming.length) {
+    linksSec._content.append(el('div', { class: 'empty-list' }, '没有节点连线到这里。'));
+  } else {
+    for (const inc of incoming) {
+      const item = el('div', { class: 'linked-item', title: `点击定位到 ${inc.from} 的选项 ${choiceLabel(inc.ci)}` });
+      item.append(
+        inc.auto
+          ? el('span', { class: 'li-tag' }, '自动')
+          : el('span', { class: 'idx-badge li-choice' }, choiceLabel(inc.ci)),
+        el('span', { class: 'li-id' }, inc.from),
+        el('span', { class: 'li-tag' }, (inc.text || '（空文本）').slice(0, 24)),
+      );
+      item.addEventListener('click', () => openNodeSection(inc.from, 'choices', inc.ci));
+      incWrap.append(item);
+    }
+    linksSec._content.append(incWrap);
+  }
+  const varUse = collectNodeVars(node);
+  if (varUse.length) {
+    linksSec._content.append(el('div', { class: 'sec-hint', style: { marginTop: '8px' } }, '本节点涉及的变量（点击查看变量详情）：'));
+    const chips = el('div', { class: 'token-chips' });
+    for (const v of varUse) {
+      const chip = el('button', { class: 'chip', title: '在变量管理中查看', style: { cursor: 'pointer' } }, v);
+      chip.addEventListener('click', () => {
+        state.varsSelected = v;
+        switchTab('variables');
+      });
+      chips.append(chip);
+    }
+    linksSec._content.append(chips);
+  }
+  frag.append(linksSec);
+  }
+  contentHost.replaceChildren(frag);
+  renderInspectorDir(id, node);
+  const active = state.inspDirActive;
+  if (active && contentHost.querySelector(`#sec-${active}`)) {
+    setInspDirActive(active);
+  } else {
+    state.inspDirActive = null;
+    contentHost.scrollTop = 0;
+  }
+  if (section) {
+    const choiceIndex = section === 'choices' && inspOpts.choiceIndex !== undefined && Number.isFinite(Number(inspOpts.choiceIndex))
+      ? Number(inspOpts.choiceIndex) : undefined;
+    requestAnimationFrame(() => {
+      if (state.selectedId !== id || state.inspDirActive !== section) return;
+      if (choiceIndex !== undefined) {
+        scrollInspectorToChoice(choiceIndex);
+        return;
+      }
+      scrollInspectorToSection(section);
+    });
+  }
+}
+
+function renderInspectorDir(id, node) {
+  const dirHost = $('#inspDir');
+  if (!dirHost) return;
+  const counts = {
+    basic: null,
+    text: Array.isArray(node.text) ? Math.floor(node.text.length / 2) : 0,
+    random: Array.isArray(node.random_texts) ? node.random_texts.length : 0,
+    choices: Array.isArray(node.choices) ? node.choices.length : 0,
+    effects: Array.isArray(node.effects) ? node.effects.length : 0,
+    links: null,
+  };
+  const quick = isQuickMode();
+  const defs = quick
+    ? [
+      ['text', '正文'],
+      ['choices', '选项与条件'],
+      ['effects', '效果'],
+    ]
+    : [
+      ['basic', '基本设置'],
+      ['text', '正文段落'],
+      ['random', '随机正文'],
+      ['choices', '选项与连线'],
+      ['effects', '效果'],
+      ['links', '引用与入边'],
+    ];
+  const collapsedSet = collapsedSectionsSet();
+  const frag = document.createDocumentFragment();
+  const root = el('div', { class: 'vs-tree-item dir-root is-open', title: quick ? '节点内容' : '节点结构' },
+    el('span', { class: 'dir-arrow' }),
+    el('span', { class: 'dir-label' }, quick ? '节点内容' : '节点设置'),
+  );
+  frag.append(root);
+  for (const [key, label] of defs) {
+    const collapsed = collapsedSet.has(key);
+    const row = el('div', {
+      class: 'vs-tree-item dir-row' + (state.inspDirActive === key ? ' is-selected' : '') + (!collapsed ? ' is-open' : ''),
+      dataset: { sec: key },
+      title: `${label}（选中后展开此分区，并收起其他分区）`,
+    },
+      el('span', { class: 'dir-arrow' }),
+      el('span', { class: 'dir-label' }, label),
+      counts[key] !== null ? el('span', { class: 'dir-count' }, String(counts[key])) : null,
+    );
+    row.addEventListener('click', () => {
+      focusInspectorSection(key);
+      rerenderInspector();
+      setInspDirActive(key);
+      requestAnimationFrame(() => scrollInspectorToSection(key));
+      return;
+    });
+    frag.append(row);
+    if (!collapsed && key === 'choices' && Array.isArray(node.choices) && node.choices.length) {
+      node.choices.forEach((c, ci) => {
+        const text = String((c && c.text) || '').trim() || (c && c.to_id ? `→ ${c.to_id}` : '（占位空行）');
+        const child = el('div', { class: 'vs-tree-item dir-child', title: `定位到选项 ${choiceLabel(ci)}` },
+          el('span', { class: 'idx-badge dir-idx' }, choiceLabel(ci)),
+          el('span', { class: 'dir-label' }, text),
+        );
+        child.addEventListener('click', () => {
+          focusInspectorSection('choices');
+          rerenderInspector();
+          requestAnimationFrame(() => scrollInspectorToChoice(ci));
+        });
+        frag.append(child);
+      });
+    }
+    if (!collapsed && key === 'effects' && Array.isArray(node.effects) && node.effects.length) {
+      node.effects.forEach((eff, ei) => {
+        const opLabel = effectOpLabel(eff && eff.op);
+        const label = `${eff && eff.key ? eff.key : '?'} ${opLabel}`.trim();
+        const child = el('div', { class: 'vs-tree-item dir-child', title: `定位到效果 ${ei + 1}` },
+          el('span', { class: 'idx-badge dir-idx' }, String(ei + 1)),
+          el('span', { class: 'dir-label' }, label),
+        );
+        child.addEventListener('click', () => {
+          focusInspectorSection('effects');
+          rerenderInspector();
+          requestAnimationFrame(() => {
+            const rowEl = document.getElementById(`effect-row-${ei}`);
+            if (rowEl) {
+              rowEl.scrollIntoView({ block: 'center', behavior: 'smooth' });
+              rowEl.classList.add('flash-row');
+              setTimeout(() => rowEl.classList.remove('flash-row'), 900);
+            }
+          });
+        });
+        frag.append(child);
+      });
+    }
+  }
+  dirHost.replaceChildren(frag);
+}
+
+function setInspDirActive(key) {
+  state.inspDirActive = key;
+  const dir = $('#inspDir');
+  if (!dir) return;
+  dir.querySelectorAll('.dir-row').forEach(row => {
+    row.classList.toggle('is-selected', row.dataset.sec === key);
+  });
+  dir.querySelectorAll('.dir-child').forEach(row => row.classList.remove('is-selected'));
+}
+
+function lockInspDirSync(ms = 900) {
+  state.inspectorScrollLock = true;
+  clearTimeout(lockInspDirSync._t);
+  lockInspDirSync._t = setTimeout(() => { state.inspectorScrollLock = false; }, ms);
+}
+
+function panelZoomFactorForEl(target) {
+  const wrap = target && target.closest ? target.closest('.panel-zoom-content') : null;
+  if (!wrap || !wrap.style.zoom) return 1;
+  const z = Number(wrap.style.zoom);
+  return Number.isFinite(z) && z > 0 ? z : 1;
+}
+
+function scrollInspectorToSection(key) {
+  const sec = document.getElementById(`sec-${key}`);
+  const content = $('#inspContent');
+  if (!sec || !content) return;
+  setInspDirActive(key);
+  lockInspDirSync();
+  const z = panelZoomFactorForEl(content);
+  const cRect = content.getBoundingClientRect();
+  const sRect = sec.getBoundingClientRect();
+  const top = content.scrollTop + (sRect.top - cRect.top) / z;
+  content.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+}
+
+function syncInspDirFromScroll() {
+  const content = $('#inspContent');
+  if (!content || state.inspectorScrollLock) return;
+  const secs = Array.from(content.querySelectorAll('.insp-section'));
+  if (!secs.length) return;
+  let current = secs[0];
+  const atBottom = content.scrollTop + content.clientHeight >= content.scrollHeight - 4;
+  if (atBottom) {
+    current = secs[secs.length - 1];
+  } else {
+    const z = panelZoomFactorForEl(content);
+    const cRect = content.getBoundingClientRect();
+    const threshold = cRect.top + 14 * z;
+    for (const sec of secs) {
+      if (sec.getBoundingClientRect().top <= threshold) current = sec;
+      else break;
+    }
+  }
+  const key = String(current.id || '').replace(/^sec-/, '');
+  if (key && key !== state.inspDirActive) setInspDirActive(key);
+}
+
+function effectOpLabel(op) {
+  const labels = { set: '设置', add: '增加', sub: '减少', toggle: '取反', get: '获得道具' };
+  const key = op || 'set';
+  return labels[key] || String(key);
+}
+
+function effectValueType(v) {
+  if (typeof v === 'boolean') return 'bool';
+  if (typeof v === 'number') return 'int';
+  if (typeof v === 'string') return 'string';
+  return 'unknown';
+}
+
+function effectValueDisplay(v, type) {
+  if (type === 'bool') return v === true || v === 1 || v === 'true' ? 'true' : 'false';
+  if (type === 'int') return typeof v === 'number' ? String(v) : String(Number(v) || 0);
+  if (type === 'string') return v === undefined || v === null ? '' : String(v);
+  return '';
+}
+
+function parseEffectValue(text, type) {
+  if (type === 'bool') return /^(true|1|yes)$/i.test(String(text).trim());
+  if (type === 'int') {
+    const n = Number(String(text).trim());
+    return Number.isFinite(n) ? (Number.isInteger(n) ? n : n) : 0;
+  }
+  return String(text);
+}
+
+function buildEffectProgramBlock(operation, opControl, keyControl, valueControl, typeControl, deleteControl) {
+  const action = el('div', { class: 'effect-block effect-action' }, opControl);
+  const target = el('div', { class: 'effect-block effect-target' }, keyControl);
+  const value = el('div', { class: 'effect-block effect-value' }, valueControl, typeControl);
+  value.hidden = operation === 'toggle' || operation === 'get';
+  return el('div', { class: 'effect-program' }, action, target, value, deleteControl);
+}
+
+function appendPair(arr) {
+  if (arr.length % 2 === 1) arr.splice(arr.length - 1, 0, '', '');
+  else arr.push('', '');
+}
+
+function defaultRowOpen(rowKeyBase, pairIndex, totalPairs) {
+  if (state.rowOpen.has(`${rowKeyBase}:${pairIndex}`)) return true;
+  if (state.rowOpen.has(`!closed:${rowKeyBase}:${pairIndex}`)) return false;
+  return pairIndex < 4 || totalPairs <= 8;
+}
+
+function setRowOpen(rowKeyBase, pairIndex, open) {
+  if (open) {
+    state.rowOpen.add(`${rowKeyBase}:${pairIndex}`);
+    state.rowOpen.delete(`!closed:${rowKeyBase}:${pairIndex}`);
+  } else {
+    state.rowOpen.delete(`${rowKeyBase}:${pairIndex}`);
+    state.rowOpen.add(`!closed:${rowKeyBase}:${pairIndex}`);
+  }
+}
+
+function directiveChipModel(raw, prefix, argsText) {
+  const parts = String(argsText || '').split(',').map(value => value.trim());
+  const name = parts[0] || '';
+  const colorHex = (fallback) => {
+    const rgb = [1, 2, 3].map(i => Math.max(0, Math.min(255, Number(parts[i] ?? fallback) || 0)));
+    return '#' + rgb.map(v => Math.round(v).toString(16).padStart(2, '0')).join('');
+  };
+  switch (name) {
+    case 'stc':
+      return { tone: 'stc', icon: '⏱', label: `${parts[1] || '31'}ms`, title: '逐字速度（毫秒 / 字）' };
+    case 'sts':
+      return { tone: 'sts', icon: '⋯', label: `${parts[1] || '0'}ms`, title: '句间停顿（毫秒 / 句）' };
+    case 'fcl': {
+      const hex = colorHex('255');
+      return { tone: 'fcl', swatch: hex, label: '字色', title: `文字颜色 ${hex}` };
+    }
+    case 'bcl': {
+      const hex = colorHex('8');
+      return { tone: 'bcl', swatch: hex, label: '底色', title: `背景颜色 ${hex}` };
+    }
+    case 'stl': {
+      const alignMap = { l: '左', m: '中', r: '右' };
+      const align = parts[1] || 'l';
+      const label = alignMap[align] || align;
+      return { tone: 'stl', icon: '≡', label, title: `文字对齐：${label}` };
+    }
+    case 'cls':
+      return { tone: 'cls', icon: '✦', label: '清屏', title: '清除当前剧情画面' };
+    case 'fbk':
+      return { tone: 'fbk', icon: '↺', label: '回溯', title: '时间回溯' };
+    case 'sgm': {
+      const kind = parts[1] || '1';
+      let label = `小游戏${kind}`;
+      if (kind === '2') label = `对战${Number(parts[2] || 0) + 1}`;
+      else if (kind === '4') label = (parts[2] || 'b') === 'g' ? '女寝' : '男寝';
+      else if (kind === '6') label = '小卖部';
+      else if (kind === '7') label = '食堂点菜';
+      return { tone: 'sgm', icon: '▶', label, title: `小游戏：${label}` };
+    }
+    case 'doc': {
+      const ending = parts[1] === 'e';
+      return { tone: 'doc', icon: '▤', label: ending ? '文档■' : '文档▶', title: ending ? '结束显示文档' : '开始显示文档' };
+    }
+    case 'get': {
+      const id = parts[1] || '';
+      const item = itemList().find(entry => entry && entry.id === id);
+      const label = item?.name || id || '未选择';
+      return { tone: 'get', icon: '⬡', label, title: `获得道具：${label}${item ? `（${id}）` : ''}` };
+    }
+    case 'msc': {
+      const id = parts[1] ?? '0';
+      const track = musicTracks().find(entry => String(entry.id) === String(id));
+      if (String(id) === '0') return { tone: 'msc', icon: '♪', label: '静音', title: '停止音乐' };
+      const label = track?.name || `曲目 ${id}`;
+      return { tone: 'msc', icon: '♪', label, title: `切换音乐：${label}` };
+    }
+    case 'ach': {
+      const id = parts[1] || '';
+      const ach = achievementsList().find(entry => entry && entry.id === id);
+      const label = ach?.name || id || '未选择';
+      return { tone: 'ach', icon: '★', label, title: `解锁成就：${label}${ach ? `（${id}）` : ''}` };
+    }
+    case 'clk': {
+      const arg = parts[1] ?? '';
+      if (arg === 'c' || arg === 'C') return { tone: 'clk', icon: '◔', label: '收表盘', title: '去掉轮回表盘的显示' };
+      if (!/^-?\d+$/.test(arg)) return { tone: 'clk', icon: '◔', label: '表盘', title: '轮回表盘（参数应为整数 x 或 c）' };
+      const steps = Number(arg);
+      if (steps > 0) return { tone: 'clk', icon: '◔', label: `顺转${steps}`, title: `轮回表盘：从（当前轮回-${steps}）顺时针转到当前轮回` };
+      if (steps < 0) return { tone: 'clk', icon: '◔', label: `逆转${-steps}`, title: `轮回表盘：从（当前轮回+${-steps}）逆时针转到当前轮回` };
+      return { tone: 'clk', icon: '◔', label: '表盘', title: '轮回表盘：直接显示，不转动' };
+    }
+    default:
+      if (prefix === '@') return { tone: 'event', icon: '@', label: name || '事件', title: '事件指令' };
+      return { tone: 'unknown', icon: 'ƒ', label: name || '未知', title: '未知指令' };
+  }
+}
+
+function parseDirectiveSegments(raw) {
+  const text = String(raw ?? '');
+  const out = [];
+  const re = /([#@])\(([^)]*)\)/g;
+  let last = 0;
+  let match;
+  while ((match = re.exec(text))) {
+    if (match.index > last) out.push({ type: 'text', text: text.slice(last, match.index) });
+    const next = text[match.index + match[0].length];
+    out.push({
+      type: 'directive', raw: match[0], prefix: match[1], args: match[2],
+      noSpace: Boolean(next) && !/\s/.test(next),
+    });
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) out.push({ type: 'text', text: text.slice(last) });
+  return out;
+}
+
+function createDirectiveChipNode(segment) {
+  const model = directiveChipModel(segment.raw, segment.prefix, segment.args);
+  const children = [];
+  if (model.swatch) children.push(el('span', { class: 'dir-chip-swatch', style: { background: model.swatch } }));
+  if (model.icon) children.push(el('span', { class: 'dir-chip-icon' }, model.icon));
+  if (model.label) children.push(el('span', { class: 'dir-chip-label' }, model.label));
+  return el('span', {
+    class: `dir-chip tone-${model.tone}${segment.noSpace ? ' is-unspaced' : ''}`,
+    contenteditable: 'false',
+    tabindex: '0',
+    role: 'button',
+    title: `${model.title} · ${segment.raw}（点击编辑）${segment.noSpace ? ' · ⚠ 后面缺少空格' : ''}`,
+    'aria-label': `${model.title}：${segment.raw}`,
+    dataset: { directiveRaw: segment.raw, noSpace: segment.noSpace ? '1' : '0' },
+  }, ...children);
+}
+
+function isRichPlaceholderBr(node) {
+  if (!node || node.nodeType !== 1 || node.tagName !== 'BR') return false;
+  if (node.dataset && node.dataset.richNl === '1') return false;
+  if (node.dataset && node.dataset.richEol === '1') return true;
+  let next = node.nextSibling;
+  while (next) {
+    if (next.nodeType === 3 && !next.nodeValue) { next = next.nextSibling; continue; }
+    return false;
+  }
+  return true;
+}
+
+function serializeRichNode(node) {
+  if (node.nodeType === 3) return (node.nodeValue || '').replace(/\u00a0/g, ' ');
+  if (node.nodeType !== 1) return '';
+  if (node.dataset && node.dataset.directiveRaw !== undefined) return node.dataset.directiveRaw;
+  if (node.tagName === 'BR') return isRichPlaceholderBr(node) ? '' : '\n';
+  let out = '';
+  for (const child of node.childNodes) out += serializeRichNode(child);
+  if (/^(DIV|P|LI)$/.test(node.tagName)) out += '\n';
+  return out;
+}
+
+function serializeRichFragment(fragment) {
+  let out = '';
+  for (const node of fragment.childNodes) out += serializeRichNode(node);
+  return out;
+}
+
+function serializeRichEditor(editor) {
+  return editor ? serializeRichFragment(editor) : '';
+}
+
+let activeInlineDirective = null;
+
+function abandonActiveInlineDirective() {
+  if (!activeInlineDirective) return;
+  const current = activeInlineDirective;
+  activeInlineDirective = null;
+  if (typeof current.cleanup === 'function') current.cleanup();
+}
+
+function finishActiveInlineDirective() {
+  if (!activeInlineDirective) return;
+  const current = activeInlineDirective;
+  if (typeof current.finish === 'function') current.finish();
+  else abandonActiveInlineDirective();
+}
+
+function appendRichText(editor, text) {
+  const lines = String(text).split('\n');
+  lines.forEach((line, index) => {
+    if (index > 0) {
+      const br = document.createElement('br');
+      br.dataset.richNl = '1';
+      editor.append(br);
+    }
+    if (line) editor.append(document.createTextNode(line));
+  });
+}
+
+function renderRichEditor(editor, raw) {
+  if (activeInlineDirective && activeInlineDirective.editor === editor) abandonActiveInlineDirective();
+  const text = String(raw ?? '');
+  editor.textContent = '';
+  for (const segment of parseDirectiveSegments(text)) {
+    if (segment.type === 'text') appendRichText(editor, segment.text);
+    else editor.append(createDirectiveChipNode(segment));
+  }
+  if (text.endsWith('\n')) {
+    const br = document.createElement('br');
+    br.dataset.richEol = '1';
+    editor.append(br);
+  }
+  editor.classList.toggle('is-empty', !text);
+}
+
+function locateRichRawOffset(editor, target) {
+  let pos = 0;
+  let result = null;
+  const place = (parent, index) => { result = { node: parent, offset: index }; };
+  const visit = (node, parent, index) => {
+    if (result) return;
+    if (node.nodeType === 3) {
+      const text = node.nodeValue || '';
+      if (target <= pos + text.length) {
+        result = { node, offset: Math.max(0, Math.min(text.length, target - pos)) };
+        return;
+      }
+      pos += text.length;
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    if (node.dataset && node.dataset.directiveRaw !== undefined) {
+      const len = node.dataset.directiveRaw.length;
+      if (target <= pos + len) {
+        place(parent, target <= pos ? index : index + 1);
+        return;
+      }
+      pos += len;
+      return;
+    }
+    if (node.tagName === 'BR') {
+      if (isRichPlaceholderBr(node)) {
+        if (target <= pos) place(parent, index);
+        return;
+      }
+      if (target <= pos) { place(parent, index); return; }
+      pos += 1;
+      if (target <= pos) place(parent, index + 1);
+      return;
+    }
+    for (let i = 0; i < node.childNodes.length; i++) {
+      visit(node.childNodes[i], node, i);
+      if (result) return;
+    }
+  };
+  if (target <= 0) return { node: editor, offset: 0 };
+  for (let i = 0; i < editor.childNodes.length; i++) {
+    visit(editor.childNodes[i], editor, i);
+    if (result) return result;
+  }
+  return { node: editor, offset: editor.childNodes.length };
+}
+
+function setRichSelectionByRawOffsets(editor, start, end = start) {
+  if (!editor || !editor.isConnected) return;
+  const len = serializeRichEditor(editor).length;
+  const s = Math.max(0, Math.min(Number(start) || 0, len));
+  const rawEnd = end === null || end === undefined ? s : Number(end);
+  const e = Math.max(s, Math.min(Number.isFinite(rawEnd) ? rawEnd : s, len));
+  try {
+    const a = locateRichRawOffset(editor, s);
+    const b = locateRichRawOffset(editor, e);
+    const range = document.createRange();
+    range.setStart(a.node, a.offset);
+    range.setEnd(b.node, b.offset);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    lastRichSelection = { editor, range: range.cloneRange() };
+  } catch (e) { /* ignore invalid selection */ }
+}
+
+function containsEditableDirectiveText(editor) {
+  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    if (node.parentElement && node.parentElement.closest('.dir-chip')) continue;
+    if (/[#@]\([^)]*\)/.test(node.nodeValue || '')) return true;
+  }
+  return false;
+}
+
+function adjacentChipNode(editor, range, direction) {
+  const isChip = node => node && node.nodeType === 1 && node.classList && node.classList.contains('dir-chip');
+  const container = range.startContainer;
+  const offset = range.startOffset;
+  if (container.nodeType === 3) {
+    if (direction < 0) {
+      if (offset > 0) return null;
+      let sibling = container.previousSibling;
+      while (sibling && sibling.nodeType === 3 && !sibling.nodeValue) sibling = sibling.previousSibling;
+      return isChip(sibling) ? sibling : null;
+    }
+    if (offset < (container.nodeValue || '').length) return null;
+    let sibling = container.nextSibling;
+    while (sibling && sibling.nodeType === 3 && !sibling.nodeValue) sibling = sibling.nextSibling;
+    return isChip(sibling) ? sibling : null;
+  }
+  if (container.nodeType === 1) {
+    const children = container.childNodes;
+    if (direction < 0) {
+      let index = offset - 1;
+      while (index >= 0) {
+        const node = children[index];
+        if (node.nodeType === 3 && !node.nodeValue) { index--; continue; }
+        return isChip(node) ? node : null;
+      }
+    } else {
+      let index = offset;
+      while (index < children.length) {
+        const node = children[index];
+        if (node.nodeType === 3 && !node.nodeValue) { index++; continue; }
+        return isChip(node) ? node : null;
+      }
+    }
+  }
+  return null;
+}
+
+function createRichTextarea(textarea, opts = {}) {
+  const editor = el('div', {
+    class: `rich-editor ${opts.className || ''}`.trim(),
+    contenteditable: 'true',
+    role: 'textbox',
+    'aria-multiline': opts.multiline === false ? 'false' : 'true',
+    spellcheck: 'false',
+    'data-placeholder': opts.placeholder || textarea.placeholder || '',
+  });
+  if (textarea.id) {
+    editor.id = textarea.id;
+    textarea.removeAttribute('id');
+  }
+  textarea.classList.add('rich-source');
+  textarea.setAttribute('aria-hidden', 'true');
+  textarea.tabIndex = -1;
+  renderRichEditor(editor, textarea.value);
+  ensureRichSelectionTracker();
+  let chipActivator = null;
+  let hashHandler = null;
+  let composing = false;
+  let convertTimer = 0;
+  let suppressRender = 0;
+  const rememberSelection = () => {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    const range = sel.getRangeAt(0);
+    if (!editor.contains(range.startContainer) || !editor.contains(range.endContainer)) return null;
+    return range;
+  };
+  const getInsertRange = () => {
+    const current = rememberSelection();
+    if (current) return current.cloneRange();
+    if (lastRichSelection && lastRichSelection.editor === editor && editor.isConnected) {
+      const saved = lastRichSelection.range;
+      if (editor.contains(saved.startContainer) && editor.contains(saved.endContainer)) {
+        try { return saved.cloneRange(); } catch (e) { /* ignore */ }
+      }
+    }
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    return range;
+  };
+  const syncFromEditor = () => {
+    if (composing) return;
+    const raw = serializeRichEditor(editor);
+    editor.classList.toggle('is-empty', !raw);
+    if (textarea.value === raw) return;
+    textarea.value = raw;
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const setRawAndCaret = (raw, caret) => {
+    textarea.value = raw;
+    renderRichEditor(editor, raw);
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    editor.focus({ preventScroll: true });
+    setRichSelectionByRawOffsets(editor, caret);
+  };
+  const insertContent = (text) => {
+    const safeText = String(text ?? '').replace(/\r\n?/g, '\n');
+    if (!safeText) return;
+    const raw = serializeRichEditor(editor);
+    const selection = getRichSelectionOffsets(editor);
+    const start = selection ? selection.start : raw.length;
+    const end = selection ? selection.end : start;
+    const nextRaw = raw.slice(0, start) + safeText + raw.slice(end);
+    setRawAndCaret(nextRaw, start + safeText.length);
+  };
+  const refresh = () => {
+    clearTimeout(convertTimer);
+    convertTimer = 0;
+    const preserved = rememberSelection() ? getRichSelectionOffsets(editor) : null;
+    renderRichEditor(editor, textarea.value);
+    if (preserved) {
+      try { editor.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+      setRichSelectionByRawOffsets(editor, preserved.start, preserved.end);
+    }
+  };
+  const maybeConvertTypedDirectives = () => {
+    convertTimer = 0;
+    if (!editor.isConnected || composing) return;
+    if (!containsEditableDirectiveText(editor)) return;
+    const preserved = getRichSelectionOffsets(editor);
+    const raw = serializeRichEditor(editor);
+    if (textarea.value !== raw) {
+      textarea.value = raw;
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    renderRichEditor(editor, textarea.value);
+    editor.focus({ preventScroll: true });
+    if (preserved) setRichSelectionByRawOffsets(editor, preserved.start, preserved.end);
+  };
+  editor.addEventListener('compositionstart', () => { composing = true; });
+  editor.addEventListener('compositionend', (e) => {
+    composing = false;
+    syncFromEditor();
+    const committed = typeof e.data === 'string' ? e.data : '';
+    if (hashHandler && committed.endsWith('#')) {
+      const range = getRichSelectionOffsets(editor);
+      const raw = textarea.value;
+      const pos = range ? range.end : raw.length;
+      if (range && range.start === range.end && pos > 0 && raw[pos - 1] === '#') {
+        setRawAndCaret(raw.slice(0, pos - 1) + raw.slice(pos), pos - 1);
+        hashHandler();
+        return;
+      }
+    }
+    if (containsEditableDirectiveText(editor)) {
+      clearTimeout(convertTimer);
+      convertTimer = setTimeout(maybeConvertTypedDirectives, 0);
+    }
+  });
+  editor.addEventListener('pointerdown', (e) => {
+    if (!editor.classList.contains('is-empty')) return;
+    e.preventDefault();
+    editor.focus({ preventScroll: true });
+    setRichSelectionByRawOffsets(editor, 0, 0);
+  });
+  editor.addEventListener('beforeinput', (e) => {
+    if (composing || e.isComposing) return;
+    if (e.inputType === 'insertParagraph' || e.inputType === 'insertLineBreak') {
+      e.preventDefault();
+      insertContent('\n');
+      return;
+    }
+    if (e.inputType === 'insertText' && typeof e.data === 'string' && /[\r\n]/.test(e.data)) {
+      e.preventDefault();
+      insertContent(e.data);
+      return;
+    }
+    if (e.inputType === 'deleteContentBackward' || e.inputType === 'deleteContentForward') {
+      const selection = getRichSelectionOffsets(editor);
+      if (!selection) return;
+      const raw = serializeRichEditor(editor);
+      const collapsed = selection.start === selection.end;
+      if (!collapsed) {
+        if (!raw.slice(selection.start, selection.end).includes('\n')) return;
+        e.preventDefault();
+        setRawAndCaret(raw.slice(0, selection.start) + raw.slice(selection.end), selection.start);
+        return;
+      }
+      const pos = selection.start;
+      const newlineAt = e.inputType === 'deleteContentBackward' ? pos - 1 : pos;
+      if (newlineAt < 0 || newlineAt >= raw.length || raw[newlineAt] !== '\n') return;
+      e.preventDefault();
+      setRawAndCaret(raw.slice(0, newlineAt) + raw.slice(newlineAt + 1), newlineAt);
+      return;
+    }
+    if (!hashHandler) return;
+    if (e.inputType === 'insertText' && e.data === '#') {
+      e.preventDefault();
+      hashHandler();
+    }
+  });
+  editor.addEventListener('input', () => {
+    if (composing) return;
+    syncFromEditor();
+    if (containsEditableDirectiveText(editor)) {
+      clearTimeout(convertTimer);
+      convertTimer = setTimeout(maybeConvertTypedDirectives, 0);
+    }
+  });
+  editor.addEventListener('keydown', (e) => {
+    if (composing || e.isComposing) return;
+    if (e.key === '#' && hashHandler) {
+      e.preventDefault();
+      e.stopPropagation();
+      hashHandler();
+      return;
+    }
+    const chipTarget = e.target && e.target.closest ? e.target.closest('.dir-chip') : null;
+    if (chipTarget && editor.contains(chipTarget) && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (chipActivator) {
+        const index = Array.from(editor.querySelectorAll('.dir-chip')).indexOf(chipTarget);
+        chipActivator(index, chipTarget.dataset.directiveRaw, chipTarget);
+      }
+      return;
+    }
+    if ((e.key === 'Backspace' || e.key === 'Delete') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount && sel.isCollapsed) {
+        const range = sel.getRangeAt(0);
+        if (editor.contains(range.startContainer)) {
+          const chip = adjacentChipNode(editor, range, e.key === 'Backspace' ? -1 : 1);
+          if (chip) {
+            e.preventDefault();
+            chip.remove();
+            syncFromEditor();
+            return;
+          }
+        }
+      }
+    }
+    if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      insertContent('\n');
+    }
+  });
+  editor.addEventListener('mousedown', (e) => {
+    const chip = e.target.closest && e.target.closest('.dir-chip');
+    if (chip && editor.contains(chip)) e.preventDefault();
+  });
+  editor.addEventListener('click', (e) => {
+    const chip = e.target.closest && e.target.closest('.dir-chip');
+    if (!chip || !editor.contains(chip)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (chipActivator) {
+      const index = Array.from(editor.querySelectorAll('.dir-chip')).indexOf(chip);
+      chipActivator(index, chip.dataset.directiveRaw, chip);
+    }
+  });
+  editor.addEventListener('paste', (e) => {
+    e.preventDefault();
+    const text = (e.clipboardData || window.clipboardData)?.getData('text/plain') || '';
+    if (text) insertContent(text);
+  });
+  editor.addEventListener('copy', (e) => {
+    const selection = getRichSelectionOffsets(editor);
+    if (!selection || selection.start === selection.end) return;
+    e.preventDefault();
+    const raw = serializeRichEditor(editor);
+    if (e.clipboardData) e.clipboardData.setData('text/plain', raw.slice(selection.start, selection.end));
+  });
+  editor.addEventListener('cut', (e) => {
+    const selection = getRichSelectionOffsets(editor);
+    if (!selection || selection.start === selection.end) return;
+    e.preventDefault();
+    const raw = serializeRichEditor(editor);
+    if (e.clipboardData) e.clipboardData.setData('text/plain', raw.slice(selection.start, selection.end));
+    setRawAndCaret(raw.slice(0, selection.start) + raw.slice(selection.end), selection.start);
+  });
+  textarea.addEventListener('input', () => {
+    const raw = textarea.value;
+    editor.classList.toggle('is-empty', !raw);
+    if (suppressRender > 0) {
+      suppressRender -= 1;
+      return;
+    }
+    if (serializeRichEditor(editor) === raw) return;
+    renderRichEditor(editor, raw);
+  });
+  textarea._richEditor = {
+    editor,
+    getSelectionOffsets: () => getRichSelectionOffsets(editor),
+    setSelectionByRawOffsets: (start, end) => {
+      editor.focus({ preventScroll: true });
+      setRichSelectionByRawOffsets(editor, start, end);
+    },
+    insertText: (text) => insertContent(text),
+    setRawPreservingEditor: (raw) => {
+      textarea.value = raw;
+      editor.classList.toggle('is-empty', !raw);
+      suppressRender += 1;
+      try {
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      } catch (e) {
+        suppressRender = Math.max(0, suppressRender - 1);
+        throw e;
+      }
+    },
+    refresh,
+    focus: () => {
+      editor.focus({ preventScroll: true });
+    },
+    setChipActivator: (fn) => { chipActivator = typeof fn === 'function' ? fn : null; },
+    setHashHandler: (fn) => { hashHandler = typeof fn === 'function' ? fn : null; },
+  };
+  return el('div', { class: 'rich-editor-wrap' }, editor, textarea);
+}
+
+function focusRawEditor(area) {
+  if (area && area._richEditor) area._richEditor.focus();
+  else if (area) area.focus();
+}
+
+function buildDirectiveBar(rawArea, onChanged, nodeParam) {
+  const bar = el('div', { class: 'directive-bar' });
+  const commandOptions = [
+    { value: 'stc', label: '逐字速度' }, { value: 'sts', label: '句间停顿' },
+    { value: 'fcl', label: '文字颜色' }, { value: 'bcl', label: '背景颜色' },
+    { value: 'stl', label: '文字对齐' }, { value: 'cls', label: '清屏' },
+    { value: 'fbk', label: '时间回溯' }, { value: 'sgm', label: '小游戏' },
+    { value: 'doc', label: '文档显示' }, { value: 'get', label: '获得道具' },
+    { value: 'msc', label: '切换音乐' }, { value: 'ach', label: '解锁成就' },
+    { value: 'clk', label: '轮回表盘' },
+  ];
+  const directiveDefaultArgs = (name) => {
+    const defaults = {
+      stc: ['stc', '31'], sts: ['sts', '186'], fcl: ['fcl', '255', '255', '255'], bcl: ['bcl', '8', '8', '8'],
+      stl: ['stl', 'l'], cls: ['cls'], fbk: ['fbk'], sgm: ['sgm', '1'], doc: ['doc', 'b'],
+      get: ['get', itemList()[0]?.id ?? ''], msc: ['msc', '0'], ach: ['ach', achievementsList()[0]?.id ?? ''],
+      clk: ['clk', '1'],
+    };
+    return defaults[name] ? [...defaults[name]] : [name];
+  };
+  const addDirective = el('button', {
+    class: 'btn small primary',
+    type: 'button',
+    title: '添加剧情函数（在光标处选择类型并填写参数）',
+    'aria-label': '添加剧情函数',
+  }, '＋');
+  const addDirectiveAtCursor = () => {
+    const beforeStart = rawArea._richEditor ? rawArea._richEditor.getSelectionOffsets() : null;
+    const start = beforeStart ? beforeStart.start : (rawArea.selectionStart ?? rawArea.value.length);
+    const cancelRaw = rawArea.value;
+    const before = rawArea.value.slice(0, start);
+    let insert = `#(${directiveDefaultArgs('stc').join(',')}) `;
+    if (before && !/\s$/.test(before)) insert = ' ' + insert;
+    const directiveOffset = before.length + insert.indexOf('#');
+    insertAtCursor(rawArea, insert);
+    onChanged();
+    focusRawEditor(rawArea);
+    const editor = rawArea._richEditor && rawArea._richEditor.editor;
+    if (!editor) return;
+    const matches = [...rawArea.value.matchAll(/([#@])\(([^)]*)\)/g)];
+    const newIndex = matches.findIndex(match => match.index === directiveOffset);
+    const chips = [...editor.querySelectorAll('.dir-chip')];
+    if (newIndex >= 0 && chips[newIndex]) {
+      openInlineDirective(newIndex, chips[newIndex], { focusType: true, cancelRaw, cancelCaret: start });
+    }
+  };
+  addDirective.addEventListener('click', addDirectiveAtCursor);
+  if (rawArea._richEditor && rawArea._richEditor.setHashHandler) {
+    rawArea._richEditor.setHashHandler(addDirectiveAtCursor);
+  }
+  bar.append(addDirective);
+  if (nodeParam) {
+    const pbtn = el('button', {
+      class: 'btn small',
+      title: '在光标处插入一个 parameter 占位词（它和前后块用单引号分隔）',
+    }, '插入 parameter');
+    pbtn.addEventListener('click', () => {
+      const val = rawArea.value;
+      const richSel = rawArea._richEditor ? rawArea._richEditor.getSelectionOffsets() : null;
+      const start = richSel ? richSel.start : (rawArea.selectionStart ?? val.length);
+      const before = val.slice(0, start);
+      const after = val.slice(start);
+      let insert = 'parameter';
+      const prevCh = before.slice(-1);
+      const nextCh = after.slice(0, 1);
+      if (before && prevCh !== "'" && prevCh !== ' ') insert = "'parameter";
+      if (after && nextCh !== "'" && nextCh !== ' ') insert = insert + "'";
+      if (before && prevCh === "'" && after && nextCh === "'") insert = "parameter'";
+      insertAtCursor(rawArea, insert);
+      onChanged();
+      focusRawEditor(rawArea);
+    });
+    bar.append(pbtn);
+  }
+  const tools = el('div', { class: 'directive-tools' }, bar);
+  const arg = (parts, index, fallback = '') => parts[index] ?? fallback;
+  const numeric = (value, { min = 0, max = 100000, step = 1 } = {}) =>
+    el('input', { class: 'directive-value', type: 'number', min: String(min), max: String(max), step: String(step), value, title: '数值' });
+  const replaceAt = (directiveIndex, args, session) => {
+    const current = [...rawArea.value.matchAll(/([#@])\(([^)]*)\)/g)];
+    const match = current[directiveIndex];
+    if (!match) return;
+    const replacement = `${match[1]}(${args})`;
+    if (session) {
+      session.currentRaw = replacement;
+      session.inline.dataset.directiveRaw = replacement;
+      if (session.codeEl) session.codeEl.textContent = replacement;
+      session.inline.title = `就地编辑 ${replacement}（Enter / Esc 确认，Backspace 放弃）`;
+    }
+    if (replacement === match[0]) return;
+    const start = match.index;
+    const end = start + match[0].length;
+    const beforeCaret = rawArea.selectionStart ?? rawArea.value.length;
+    const nextRaw = rawArea.value.slice(0, start) + replacement + rawArea.value.slice(end);
+    rawArea.value = nextRaw;
+    const delta = replacement.length - match[0].length;
+    if (beforeCaret > end) rawArea.setSelectionRange(beforeCaret + delta, beforeCaret + delta);
+    else rawArea.setSelectionRange(beforeCaret, beforeCaret);
+    if (rawArea._richEditor && rawArea._richEditor.setRawPreservingEditor && activeInlineDirective === session) {
+      rawArea._richEditor.setRawPreservingEditor(nextRaw);
+    } else {
+      rawArea.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  };
+  const createChipFromRaw = (raw, noSpace) => {
+    const open = raw.indexOf('(');
+    const close = raw.lastIndexOf(')');
+    return createDirectiveChipNode({
+      raw,
+      prefix: raw.charAt(0),
+      args: open >= 0 && close > open ? raw.slice(open + 1, close) : '',
+      noSpace: Boolean(noSpace),
+    });
+  };
+  const openInlineDirective = (index, chip, openOpts = {}) => {
+    const editor = rawArea._richEditor && rawArea._richEditor.editor;
+    if (!chip || !chip.isConnected || !editor || !editor.contains(chip)) return;
+    finishActiveInlineDirective();
+    if (!chip.isConnected) return;
+    const matches = [...rawArea.value.matchAll(/([#@])\(([^)]*)\)/g)];
+    const match = matches[index];
+    if (!match) return;
+    const cancelRaw = openOpts.cancelRaw === undefined ? rawArea.value : openOpts.cancelRaw;
+    const cancelCaret = openOpts.cancelCaret === undefined ? match.index + match[0].length : openOpts.cancelCaret;
+    const parts = match[2].split(',').map(value => value.trim());
+    const name = parts[0];
+    const labels = {
+      stc: '逐字速度', sts: '句间停顿', fcl: '文字颜色', bcl: '背景颜色', stl: '文字对齐',
+      cls: '清屏', fbk: '时间回溯', sgm: '小游戏', doc: '文档显示', get: '获得道具', msc: '切换音乐', ach: '解锁成就',
+      clk: '轮回表盘',
+    };
+    const model = directiveChipModel(match[0], match[1], match[2]);
+    const inline = el('span', {
+      class: 'dir-inline-editor',
+      contenteditable: 'false',
+      title: `就地编辑 ${match[0]}（Enter / Esc 确认，Backspace 放弃）`,
+      dataset: { directiveRaw: match[0] },
+    });
+    const head = el('span', { class: 'dir-inline-head' });
+    if (model.swatch) head.append(el('span', { class: 'dir-chip-swatch', style: { background: model.swatch } }));
+    if (model.icon) head.append(el('span', { class: 'dir-chip-icon' }, model.icon));
+    const typeSel = opts(commandOptions, commandOptions.some(option => option.value === name) ? name : name);
+    typeSel.className = 'dir-inline-type';
+    typeSel.title = '选择函数类型';
+    head.append(typeSel);
+    try { enhanceSelect(typeSel); } catch (e) { /* ignore */ }
+    const codeEl = el('code', { class: 'dir-inline-code' }, match[0]);
+    head.append(codeEl);
+    const controls = el('span', { class: 'directive-card-controls dir-inline-controls' });
+    const done = el('button', { class: 'mini-btn dir-inline-done', type: 'button', title: '完成编辑' }, '✓');
+    const remove = el('button', { class: 'mini-btn directive-remove', type: 'button', title: '删除该指令' }, '✕');
+    const session = {
+      rawArea,
+      editor,
+      inline,
+      index,
+      currentRaw: match[0],
+      cancelRaw,
+      cancelCaret,
+      codeEl,
+      flushes: [],
+      cleanup: null,
+      finish: null,
+    };
+    const isTypingField = (target) => {
+      if (!target || !target.tagName) return false;
+      const tag = target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION') return true;
+      if (target.isContentEditable) return true;
+      return Boolean(target.closest && target.closest('.vs-select-search, .vs-select-menu input'));
+    };
+    function onDocMouseDown(e) {
+      const target = e.target;
+      if (!target || !target.closest) return;
+      if (inline.contains(target)) return;
+      if (target.closest('.vs-select-menu, .vs-dropdown')) return;
+      if (target.closest('.dir-chip')) return;
+      finishInline(false);
+    }
+    function onDocKeydown(e) {
+      if (e.key !== 'Backspace' || e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target;
+      if (!target || !target.closest || (!inline.contains(target) && !target.closest('.vs-select-menu, .vs-dropdown'))) return;
+      if (isTypingField(target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      session.cancel();
+    }
+    const finishInline = (focusChip) => {
+      if (activeInlineDirective !== session) return;
+      for (const flush of session.flushes) {
+        try { flush(); } catch (e) { /* ignore */ }
+      }
+      const finalRaw = inline.dataset.directiveRaw || session.currentRaw;
+      activeInlineDirective = null;
+      if (typeof session.cleanup === 'function') session.cleanup();
+      if (inline.isConnected) {
+        const currentMatches = [...rawArea.value.matchAll(/([#@])\(([^)]*)\)/g)];
+        const currentMatch = currentMatches[index];
+        const nextChar = currentMatch ? rawArea.value[currentMatch.index + currentMatch[0].length] : '';
+        const chipNode = createChipFromRaw(finalRaw, Boolean(nextChar) && !/\s/.test(nextChar));
+        inline.replaceWith(chipNode);
+        if (focusChip) {
+          try { chipNode.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+        }
+      }
+    };
+    session.finish = () => finishInline(false);
+    session.cancel = () => {
+      if (activeInlineDirective !== session) return;
+      activeInlineDirective = null;
+      if (typeof session.cleanup === 'function') session.cleanup();
+      rawArea.value = session.cancelRaw;
+      rawArea.dispatchEvent(new Event('input', { bubbles: true }));
+      requestAnimationFrame(() => {
+        if (!editor.isConnected) return;
+        editor.focus({ preventScroll: true });
+        setRichSelectionByRawOffsets(editor, session.cancelCaret, session.cancelCaret);
+      });
+    };
+    session.cleanup = () => {
+      document.removeEventListener('mousedown', onDocMouseDown, true);
+      document.removeEventListener('keydown', onDocKeydown, true);
+      try { if (typeof vsClosePopup === 'function') vsClosePopup(); } catch (e) { /* ignore */ }
+    };
+    const commit = (nextParts) => replaceAt(index, nextParts.join(','), session);
+    typeSel.addEventListener('change', () => {
+      const nextName = typeSel.value;
+      session.flushes = [];
+      commit(directiveDefaultArgs(nextName));
+      finishInline(false);
+      const nextChips = [...editor.querySelectorAll('.dir-chip')];
+      if (nextChips[index]) {
+        openInlineDirective(index, nextChips[index], { cancelRaw: session.cancelRaw, cancelCaret: session.cancelCaret });
+      }
+    });
+    const addDirective = (match) => {
+      const parts = match[2].split(',').map(value => value.trim());
+      const name = parts[0];
+      if (name === 'stc' || name === 'sts') {
+        const value = numeric(arg(parts, 1, name === 'stc' ? '31' : '186'));
+        value.dataset.dirFocus = 'value';
+        controls.append(value, el('span', { class: 'muted small' }, '毫秒', name === 'stc' ? ' / 每个字' : ' / 句'));
+        const commitValue = () => {
+          const text = value.value.trim();
+          if (text === '' || !Number.isFinite(Number(text))) return;
+          commit([name, String(Math.max(0, Math.round(Number(text))))]);
+        };
+        value.addEventListener('input', commitValue);
+        value.addEventListener('change', commitValue);
+        session.flushes.push(commitValue);
+      } else if (name === 'fcl' || name === 'bcl') {
+        const nowHex = () => '#' + channel.map(entry => Math.max(0, Math.min(255, Math.round(Number(entry.value) || 0))).toString(16).padStart(2, '0')).join('');
+        const syncColor = () => {
+          if (color) color.value = nowHex();
+        };
+        const channel = [1, 2, 3].map((partIndex, channelIndex) => {
+          const fallback = name === 'bcl' ? '8' : '255';
+          const control = numeric(arg(parts, partIndex, fallback), { min: 0, max: 255 });
+          control.dataset.dirFocus = `channel-${channelIndex}`;
+          const syncChannel = () => {
+            const text = control.value.trim();
+            if (text === '' || !Number.isFinite(Number(text))) return;
+            const rgb = channel.map((entry, i) => String(Math.max(0, Math.min(255, Math.round(Number(i === channelIndex ? text : entry.value) || 0)))));
+            syncColor();
+            commit([name, ...rgb]);
+          };
+          control.addEventListener('input', syncChannel);
+          control.addEventListener('change', syncChannel);
+          session.flushes.push(syncChannel);
+          return control;
+        });
+        const color = el('input', { class: 'directive-color', type: 'color', value: nowHex() });
+        color.dataset.dirFocus = 'color';
+        color.title = '点选颜色';
+        const applyColor = () => {
+          const hex = color.value;
+          if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return;
+          const rgb = [1, 3, 5].map(offset => String(parseInt(hex.slice(offset, offset + 2), 16)));
+          channel.forEach((value, i) => { value.value = rgb[i]; });
+          commit([name, ...rgb]);
+        };
+        color.addEventListener('input', applyColor);
+        color.addEventListener('change', applyColor);
+        controls.append(color, ...channel, el('span', { class: 'muted small' }, 'RGB（0–255）'));
+      } else if (name === 'stl') {
+        const align = opts([
+          { value: 'l', label: '左对齐' }, { value: 'm', label: '居中' }, { value: 'r', label: '右对齐' },
+        ], arg(parts, 1, 'l'));
+        align.dataset.dirFocus = 'align';
+        align.addEventListener('change', () => commit([name, align.value]));
+        controls.append(align);
+      } else if (name === 'cls' || name === 'fbk') {
+        // 无参数函数：不显示参数控件
+      } else if (name === 'sgm') {
+        const kind = opts([
+          { value: '1', label: '小游戏 1' }, { value: '2', label: '卡牌对战' },
+          { value: '3', label: '小游戏 3' }, { value: '4', label: '寝室小游戏' },
+          { value: '5', label: '小游戏 5' }, { value: '6', label: '小卖部' },
+          { value: '7', label: '食堂点菜' },
+        ], arg(parts, 1, '1'));
+        kind.dataset.dirFocus = 'kind';
+        const detail = opts(arg(parts, 1) === '2'
+          ? Array.from({ length: 7 }, (_, i) => ({ value: String(i), label: `对战 ${i + 1}` }))
+          : [{ value: 'b', label: '男生寝室' }, { value: 'g', label: '女生寝室' }], arg(parts, 2, '0'));
+        const syncDetailVisibility = () => {
+          const showDetail = kind.value === '2' || kind.value === '4';
+          detail.hidden = !showDetail;
+          const detailWrapper = detail.closest('.vs-select');
+          if (detailWrapper) detailWrapper.hidden = !showDetail;
+        };
+        const syncGame = () => {
+          const value = kind.value === '2' ? ['2', detail.value] : kind.value === '4' ? ['4', detail.value] : [kind.value];
+          commit(['sgm', ...value]);
+        };
+        kind.addEventListener('change', () => {
+          const second = kind.value === '2'
+            ? Array.from({ length: 7 }, (_, i) => ({ value: String(i), label: `对战 ${i + 1}` }))
+            : [{ value: 'b', label: '男生寝室' }, { value: 'g', label: '女生寝室' }];
+          detail.replaceChildren(...second.map(option => el('option', { value: option.value }, option.label)));
+          if (kind.value === '2') detail.value = '0';
+          else if (kind.value === '4') detail.value = 'b';
+          syncDetailVisibility();
+          syncGame();
+        });
+        detail.dataset.dirFocus = 'detail';
+        detail.addEventListener('change', syncGame);
+        controls.append(kind, detail);
+        syncDetailVisibility();
+        requestAnimationFrame(syncDetailVisibility);
+      } else if (name === 'doc') {
+        const mode = opts([{ value: 'b', label: '开始显示文档' }, { value: 'e', label: '结束显示文档' }], arg(parts, 1, 'b'));
+        mode.dataset.dirFocus = 'mode';
+        mode.addEventListener('change', () => commit([name, mode.value]));
+        controls.append(mode);
+      } else if (name === 'get') {
+        const options = itemList().map(item => ({ value: item.id, label: `${item.name || item.id} [${item.id}]` }));
+        if (arg(parts, 1) && !hasItemDefinition(arg(parts, 1))) options.push({ value: arg(parts, 1), label: `${arg(parts, 1)}（未定义）` });
+        const item = opts(options, arg(parts, 1), '选择道具…');
+        item.dataset.dirFocus = 'item';
+        item.addEventListener('change', () => commit([name, item.value]));
+        controls.append(item);
+      } else if (name === 'msc') {
+        const options = [{ value: '0', label: '停止音乐' }, ...musicTracks().map(track => ({ value: String(track.id), label: track.name }))];
+        const track = opts(options, arg(parts, 1, '0'));
+        track.dataset.dirFocus = 'track';
+        track.addEventListener('change', () => commit([name, track.value]));
+        controls.append(track);
+      } else if (name === 'ach') {
+        const options = achievementsList().map(ach => ({ value: ach.id, label: `${ach.name || ach.id} [${ach.id}]` }));
+        if (arg(parts, 1) && !achievementExists(arg(parts, 1))) options.push({ value: arg(parts, 1), label: `${arg(parts, 1)}（未定义）` });
+        const ach = opts(options, arg(parts, 1), '选择成就…');
+        ach.dataset.dirFocus = 'achievement';
+        ach.addEventListener('change', () => commit([name, ach.value]));
+        controls.append(ach);
+      } else if (name === 'clk') {
+        const rawArg = arg(parts, 1, '1');
+        const hiddenDial = rawArg === 'c' || rawArg === 'C';
+        const numVal = /^-?\d+$/.test(rawArg) ? Number(rawArg) : 1;
+        const initialMode = hiddenDial ? 'hide' : numVal > 0 ? 'forward' : numVal < 0 ? 'backward' : 'static';
+        const mode = opts([
+          { value: 'forward', label: '顺转 N' },
+          { value: 'backward', label: '逆转 N' },
+          { value: 'static', label: '表盘' },
+          { value: 'hide', label: '收表盘' },
+        ], initialMode);
+        const steps = numeric(String(Math.abs(numVal) || 1), { min: 1, max: 999 });
+        steps.title = 'N：转动的轮回格数';
+        mode.dataset.dirFocus = 'mode';
+        steps.dataset.dirFocus = 'steps';
+        const syncClkVisibility = () => {
+          const hidden = mode.value === 'hide' || mode.value === 'static';
+          steps.hidden = hidden;
+          steps.style.display = hidden ? 'none' : '';
+        };
+        const commitClk = () => {
+          if (mode.value === 'hide') {
+            commit([name, 'c']);
+            return;
+          }
+          if (mode.value === 'static') {
+            commit([name, '0']);
+            return;
+          }
+          const text = steps.value.trim();
+          if (text === '' || !Number.isFinite(Number(text))) return;
+          const n = Math.max(1, Math.round(Math.abs(Number(text))));
+          commit([name, mode.value === 'backward' ? String(-n) : String(n)]);
+        };
+        mode.addEventListener('change', () => {
+          syncClkVisibility();
+          commitClk();
+        });
+        steps.addEventListener('input', commitClk);
+        steps.addEventListener('change', commitClk);
+        session.flushes.push(commitClk);
+        controls.append(mode, steps);
+        syncClkVisibility();
+      } else {
+        controls.append(el('span', { class: 'muted small' }, '暂不支持可视化编辑；此指令已保留在正文中。'));
+      }
+          };
+          addDirective(match);
+          inline.append(head, controls, done, remove);
+          inline.addEventListener('keydown', (e) => {
+            e.stopPropagation();
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              finishInline(true);
+            } else if (e.key === 'Backspace' && !e.ctrlKey && !e.metaKey && !e.altKey && !isTypingField(e.target)) {
+              e.preventDefault();
+              session.cancel();
+            } else if (e.key === 'Enter' && !e.isComposing && e.target && e.target.tagName === 'INPUT') {
+              e.preventDefault();
+              finishInline(true);
+            }
+          });
+          for (const evt of ['paste', 'copy', 'cut', 'beforeinput', 'input']) {
+            inline.addEventListener(evt, (e) => e.stopPropagation());
+          }
+          done.addEventListener('click', () => finishInline(true));
+          remove.addEventListener('click', () => {
+            const currentMatches = [...rawArea.value.matchAll(/([#@])\(([^)]*)\)/g)];
+            const targetMatch = currentMatches[index];
+            if (activeInlineDirective === session) activeInlineDirective = null;
+            if (typeof session.cleanup === 'function') session.cleanup();
+            if (inline.isConnected) inline.remove();
+            if (!targetMatch) return;
+            rawArea.value = rawArea.value.slice(0, targetMatch.index) + rawArea.value.slice(targetMatch.index + targetMatch[0].length);
+            rawArea.dispatchEvent(new Event('input', { bubbles: true }));
+          });
+          chip.replaceWith(inline);
+          activeInlineDirective = session;
+          document.addEventListener('mousedown', onDocMouseDown, true);
+          document.addEventListener('keydown', onDocKeydown, true);
+          const typeTrigger = typeSel.closest('.vs-select')?.querySelector('.vs-select-trigger');
+          const focusTarget = openOpts.focusType
+            ? (typeTrigger || typeSel)
+            : (controls.querySelector('.vs-select-trigger, input, select, button') || done);
+          requestAnimationFrame(() => {
+            if (!inline.isConnected || activeInlineDirective !== session) return;
+            try { focusTarget.focus({ preventScroll: true }); } catch (e) { try { focusTarget.focus(); } catch (err) { /* ignore */ } }
+            if (openOpts.focusType && typeTrigger) {
+              requestAnimationFrame(() => {
+                if (inline.isConnected && activeInlineDirective === session) typeTrigger.click();
+              });
+            }
+          });
+        };
+        if (rawArea._richEditor) {
+          rawArea._richEditor.setChipActivator((index, raw, chip) => openInlineDirective(index, chip));
+        }
+        return tools;
+      }
+
+function insertAtCursor(area, text) {
+  const rich = area._richEditor;
+  let start;
+  let end;
+  if (rich) {
+    const sel = rich.getSelectionOffsets();
+    start = sel ? sel.start : area.value.length;
+    end = sel ? sel.end : area.value.length;
+  } else {
+    start = area.selectionStart ?? area.value.length;
+    end = area.selectionEnd ?? area.value.length;
+  }
+  const before = area.value.slice(0, start);
+  let insert = text;
+  if (before && !/\s$/.test(before) && !insert.startsWith(' ') && /^[#@]\(/.test(insert)) {
+    // 指令前留一个空格
+    insert = ' ' + insert;
+  }
+  if (rich) {
+    rich.insertText(insert);
+    return;
+  }
+  area.value = before + insert + area.value.slice(end);
+  const pos = before.length + insert.length;
+  area.selectionStart = area.selectionEnd = pos;
+  area.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+/* --------------------------------------------------------- passage splitting helpers */
+
+function rawToEditableLine(raw) {
+  return String(raw ?? '').replace(/'/g, '');
+}
+
+function combinedRawText(arr) {
+  if (!Array.isArray(arr)) return '';
+  const lines = [];
+  for (let p = 0; p < Math.floor(arr.length / 2); p++) {
+    lines.push(rawToEditableLine(arr[2 * p]));
+  }
+  return lines.join('\n');
+}
+
+function hasPendingWholeDrafts() {
+  const drafts = state.wholeDrafts || {};
+  return Object.keys(drafts).some(key => wholeDraftMeta.has(key));
+}
+
+async function applyWholeDraftByKey(key) {
+  const meta = wholeDraftMeta.get(key);
+  if (!meta) return false;
+  const node = getNode(meta.nodeId);
+  if (!node) throw new Error(`找不到节点 ${meta.nodeId}`);
+  let setArray = null;
+  const randMatch = /^rand-(\d+)$/.exec(meta.idPrefix || '');
+  if (meta.idPrefix === 'text') {
+    setArray = (value) => { node.text = value; };
+  } else if (randMatch) {
+    const rt = Array.isArray(node.random_texts) ? node.random_texts[Number(randMatch[1])] : null;
+    if (!rt) throw new Error(`找不到节点 ${meta.nodeId} 的第 ${Number(randMatch[1]) + 1} 条随机正文`);
+    setArray = (value) => { rt.text = value; };
+  } else {
+    return false;
+  }
+  const text = state.wholeDrafts[key];
+  const limit = Number(state.splitMaxLen) >= 4 ? clamp(Number(state.splitMaxLen) || 40, 8, 200) : 0;
+  const lines = splitPassageToLines(text, state.splitMode === 'whole' ? 'whole' : 'sentence', limit);
+  if (!lines.length) throw new Error('整段正文为空，无法写入');
+  const pairs = await linesToPairs(lines, true);
+  setArray(pairs);
+  delete state.wholeDrafts[key];
+  resetRowOpen(meta.rowKeyBase, pairs.length / 2);
+  if (meta.idPrefix === 'text' && !isQuickMode()) setTextViewSilent('sentence');
+  return true;
+}
+
+async function flushWholeDrafts() {
+  const keys = Object.keys(state.wholeDrafts || {}).filter(key => wholeDraftMeta.has(key));
+  if (!keys.length) return true;
+  for (const key of keys) {
+    try {
+      await applyWholeDraftByKey(key);
+    } catch (err) {
+      toast(`无法应用整段修改：${err.message}`, 'err');
+      return false;
+    }
+  }
+  markDirty('应用整段正文');
+  scheduleTreeRender();
+  scheduleValidate();
+  rerenderInspector();
+  return true;
+}
+
+function quoteParameterTokens(line) {
+  return String(line || '').replace(/(^|[^A-Za-z0-9_])parameter(?![A-Za-z0-9_])/g, (m, pre) => `${pre}'parameter'`);
+}
+
+function isDirectiveOnlyLine(line) {
+  const s = String(line || '');
+  return /[#@]\(/.test(s) && stripDirectives(s).trim() === '';
+}
+
+const SENTENCE_ENDERS = new Set(['。', '！', '？', '!', '?', '…', '；', ';', '｡']);
+const SENTENCE_CLOSERS = new Set(['”', '’', '」', '』', '）', ')', '】', '》', '"', "'", '…']);
+
+function splitSentences(paragraph) {
+  const s = String(paragraph || '');
+  const out = [];
+  let cur = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    cur += ch;
+    if (SENTENCE_ENDERS.has(ch)) {
+      while (i + 1 < s.length && (SENTENCE_ENDERS.has(s[i + 1]) || SENTENCE_CLOSERS.has(s[i + 1]))) {
+        i++;
+        cur += s[i];
+      }
+      if (cur.trim()) out.push(cur.trim());
+      cur = '';
+    }
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+function directiveSpans(text) {
+  const spans = [];
+  const re = /[#@]\([^)]*\)/g;
+  let m;
+  while ((m = re.exec(text))) spans.push([m.index, m.index + m[0].length]);
+  return spans;
+}
+
+function splitLongLine(line, maxLen) {
+  const text = String(line || '');
+  if (!maxLen || maxLen < 4 || text.length <= maxLen) return text ? [text] : [];
+  if (!text.trim()) return [text];
+  const out = [];
+  let rest = text;
+  const breaks = new Set(['，', ',', '、', '；', ';', '：', ':', ' ', '　']);
+  while (rest.length > maxLen) {
+    const spans = directiveSpans(rest);
+    const inDir = (pos) => spans.some(([a, b]) => pos > a && pos < b);
+    let cut = -1;
+    for (let i = Math.min(maxLen, rest.length - 1); i >= Math.floor(maxLen * 0.4); i--) {
+      if (breaks.has(rest[i]) && !inDir(i + 1)) { cut = i + 1; break; }
+    }
+    if (cut <= 0) {
+      cut = maxLen;
+      while (cut < rest.length && inDir(cut)) cut++;
+      const nextSpan = spans.find(([a, b]) => a < cut && cut < b);
+      if (nextSpan) cut = nextSpan[1];
+    }
+    const head = rest.slice(0, cut);
+    if (head) out.push(head);
+    rest = rest.slice(cut);
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
+function splitPassageToLines(text, mode = 'sentence', maxLen = 0) {
+  const normalized = String(text ?? '').replace(/\r\n?/g, '\n');
+  const whole = mode === 'whole';
+  let lines = [];
+  if (whole) {
+    // 按换行分段：完整保留每一行，包括首尾空行、空白行与所有空白字符
+    if (!normalized) return [];
+    lines = normalized.split('\n');
+  } else {
+    const rawLines = normalized.split('\n').map(s => s.trim()).filter(Boolean);
+    for (const line of rawLines) lines.push(...splitSentences(line));
+  }
+  const limit = Number(maxLen) >= 4 ? Number(maxLen) : 0;
+  if (limit) lines = lines.flatMap(l => (l ? splitLongLine(l, limit) : ['']));
+  return whole ? lines : lines.filter(Boolean);
+}
+
+function resetRowOpen(rowKeyBase, totalPairs) {
+  for (const k of [...state.rowOpen]) {
+    if (k.startsWith(`${rowKeyBase}:`) || k.startsWith(`!closed:${rowKeyBase}:`)) state.rowOpen.delete(k);
+  }
+  for (let p = 0; p < Math.min(totalPairs, 4); p++) state.rowOpen.add(`${rowKeyBase}:${p}`);
+}
+
+async function linesToPairs(lines, tokenize = true) {
+  if (!tokenize) return lines.flatMap(line => [line, '']);
+  const pairsByIndex = new Array(lines.length);
+  const normal = [];
+  lines.forEach((line, idx) => {
+    if (line === '') {
+      pairsByIndex[idx] = ['', ''];
+    } else if (isDirectiveOnlyLine(line)) {
+      pairsByIndex[idx] = [`${line}'`, ''];
+    } else {
+      normal.push({ idx, raw: quoteParameterTokens(line) });
+    }
+  });
+  if (normal.length) {
+    let results = null;
+    try {
+      const res = await fetchJSON('/api/pinyin', {
+        method: 'POST',
+        body: { mode: 'reflow_many', raws: normal.map(n => n.raw) },
+      });
+      if (Array.isArray(res.results)) results = res.results;
+    } catch (err) {
+      results = null;
+    }
+    if (!results) {
+      // 兼容旧版后端：逐条调用 reflow
+      results = [];
+      for (const n of normal) {
+        const res = await fetchJSON('/api/pinyin', { method: 'POST', body: { mode: 'reflow', raw: n.raw } });
+        results.push(res);
+      }
+    }
+    normal.forEach((n, i) => {
+      const r = results[i] || {};
+      pairsByIndex[n.idx] = [String(r.raw ?? n.raw), String(r.code ?? '')];
+    });
+  }
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const pair = pairsByIndex[i] || [lines[i], ''];
+    out.push(pair[0], pair[1]);
+  }
+  return out;
+}
+
+function appendPreviewText(parent, line) {
+  const re = /[#@]\([^)]*\)/g;
+  let pos = 0;
+  let m;
+  while ((m = re.exec(line))) {
+    if (m.index > pos) parent.append(document.createTextNode(line.slice(pos, m.index)));
+    parent.append(el('span', { class: 'bl-dir' }, m[0]));
+    pos = m.index + m[0].length;
+  }
+  if (pos < line.length) parent.append(document.createTextNode(line.slice(pos)));
+}
+
+function openBulkTextModal(opts) {
+  const { nodeId, arrGet, arrSet, rawLabel = '正文', idPrefix, rowKeyBase, onStructural, onChange } = opts;
+  const panel = el('div', { class: 'bulk-panel' });
+  panel.append(el('p', { class: 'bulk-tip' },
+    '把整段文字粘贴进来，编辑器会按「单句 / 整段」自动分行，并可逐行生成分词与拼音（写成 text 的「正文, code」成对数组）。指令如 ',
+    el('code', null, '#(sts,0)'),
+    ' 与 parameter 占位词会原样保留。',
+  ));
+  const modeRow = el('div', { class: 'bulk-row' });
+  const modeSeg = el('div', { class: 'seg', title: '选择分行方式' });
+  const btnSentence = el('button', { class: 'seg-btn' + (state.splitMode !== 'whole' ? ' active' : '') }, '单句（按标点自动分行）');
+  const btnWhole = el('button', { class: 'seg-btn' + (state.splitMode === 'whole' ? ' active' : '') }, '整段（按换行分行）');
+  modeSeg.append(btnSentence, btnWhole);
+  const maxChk = el('input', { type: 'checkbox' });
+  maxChk.checked = Number(state.splitMaxLen) >= 4;
+  const maxNum = el('input', { type: 'number', min: '8', max: '200', step: '1', value: String(Number(state.splitMaxLen) >= 4 ? state.splitMaxLen : 40) });
+  maxNum.disabled = !maxChk.checked;
+  modeRow.append(modeSeg, el('label', null, maxChk, '过长再分'), maxNum, el('span', { class: 'muted small' }, '字/行'));
+  panel.append(modeRow);
+
+  const input = el('textarea', { class: 'bulk-input', spellcheck: 'false', placeholder: '在这里粘贴或输入整段文字…' });
+  panel.append(input);
+
+  const optRow = el('div', { class: 'bulk-row' });
+  const pinyinChk = el('input', { type: 'checkbox', checked: true });
+  const countSpan = el('span', { class: 'muted small' });
+  optRow.append(el('label', null, pinyinChk, '自动生成分词与拼音（/api/pinyin）'), el('span', { class: 'spacer', style: { flex: '1' } }), countSpan);
+  panel.append(optRow);
+
+  const previewHead = el('div', { class: 'bulk-preview-head' },
+    el('span', null, '分行预览'),
+    el('span', { class: 'muted small' }, '每行会写成 text 数组里的一对「正文, code」'),
+  );
+  const preview = el('div', { class: 'bulk-preview' });
+  panel.append(previewHead, preview);
+
+  const targetRow = el('div', { class: 'bulk-row' });
+  const radioAppend = el('input', { type: 'radio', name: 'bulkTarget', value: 'append', checked: true });
+  const radioReplace = el('input', { type: 'radio', name: 'bulkTarget', value: 'replace' });
+  const errSpan = el('span', { class: 'bulk-error' });
+  targetRow.append(
+    el('span', { class: 'muted small' }, '写入方式：'),
+    el('div', { class: 'bulk-radio-row' },
+      el('label', null, radioAppend, '追加到末尾'),
+      el('label', null, radioReplace, `替换现有${rawLabel}`),
+    ),
+    errSpan,
+  );
+  panel.append(targetRow);
+
+  const currentMode = () => (btnWhole.classList.contains('active') ? 'whole' : 'sentence');
+  const currentMax = () => (maxChk.checked ? clamp(Number(maxNum.value) || 40, 8, 200) : 0);
+  const getLines = () => splitPassageToLines(input.value, currentMode(), currentMax());
+  const updatePreview = () => {
+    const lines = getLines();
+    preview.textContent = '';
+    countSpan.textContent = `共 ${lines.length} 段`;
+    if (!lines.length) {
+      preview.append(el('div', { class: 'bulk-empty' }, '输入文字后会在这里实时预览分行结果。'));
+      return;
+    }
+    const shown = lines.slice(0, 300);
+    shown.forEach((line, i) => {
+      const textWrap = el('span', { class: 'bl-text' });
+      if (line === '') textWrap.append(el('span', { class: 'muted small' }, '（空行）'));
+      else if (!line.trim()) textWrap.append(el('span', { class: 'muted small' }, `（空白 ${line.length} 字符）`));
+      else appendPreviewText(textWrap, line);
+      preview.append(el('div', { class: 'bulk-line' },
+        el('span', { class: 'bl-no' }, String(i + 1)),
+        textWrap,
+        el('span', { class: 'bl-len' }, line === '' ? '空行' : `${line.length} 字`),
+      ));
+    });
+    if (lines.length > shown.length) {
+      preview.append(el('div', { class: 'bulk-empty' }, `…还有 ${lines.length - shown.length} 段未显示`));
+    }
+  };
+  const setMode = (mode) => {
+    state.splitMode = mode === 'whole' ? 'whole' : 'sentence';
+    try { localStorage.setItem('plotEditorSplitMode', state.splitMode); } catch (e) {}
+    btnSentence.classList.toggle('active', state.splitMode === 'sentence');
+    btnWhole.classList.toggle('active', state.splitMode === 'whole');
+    updatePreview();
+  };
+  btnSentence.addEventListener('click', () => setMode('sentence'));
+  btnWhole.addEventListener('click', () => setMode('whole'));
+  maxChk.addEventListener('change', () => {
+    maxNum.disabled = !maxChk.checked;
+    state.splitMaxLen = currentMax();
+    try { localStorage.setItem('plotEditorSplitMaxLen', String(state.splitMaxLen)); } catch (e) {}
+    updatePreview();
+  });
+  maxNum.addEventListener('input', () => {
+    if (maxChk.checked) state.splitMaxLen = currentMax();
+    updatePreview();
+  });
+  input.addEventListener('input', updatePreview);
+  updatePreview();
+
+  const applyBtn = el('button', { class: 'btn primary' }, '写入正文');
+  applyBtn.addEventListener('click', async () => {
+    const lines = getLines();
+    if (!lines.length) {
+      errSpan.textContent = '请先输入文字';
+      input.focus();
+      return;
+    }
+    errSpan.textContent = '';
+    const oldLabel = applyBtn.textContent;
+    applyBtn.disabled = true;
+    applyBtn.textContent = pinyinChk.checked ? '正在生成分词与拼音…' : '正在写入…';
+    try {
+      const pairs = await linesToPairs(lines, pinyinChk.checked);
+      let arr = arrGet();
+      if (!Array.isArray(arr)) { arr = []; arrSet(arr); }
+      if (arr.length % 2 === 1) arr.splice(arr.length - 1, 0, '', '');
+      const replace = radioReplace.checked;
+      const beforePairs = Math.floor(arr.length / 2);
+      if (replace) arr.splice(0, arr.length, ...pairs);
+      else arr.push(...pairs);
+      const totalPairs = Math.floor(arr.length / 2);
+      if (replace) resetRowOpen(rowKeyBase, totalPairs);
+      else {
+        for (let p = beforePairs; p < totalPairs; p++) setRowOpen(rowKeyBase, p, totalPairs - beforePairs <= 8 || p < beforePairs + 8);
+      }
+      if (Object.prototype.hasOwnProperty.call(state.wholeDrafts, `${nodeId}:${rowKeyBase}`)) {
+        delete state.wholeDrafts[`${nodeId}:${rowKeyBase}`];
+      }
+      if (idPrefix === 'text' && !isQuickMode()) setTextViewSilent('sentence');
+      closeModal();
+      if (onStructural) onStructural(); else if (onChange) onChange();
+      toast(`已写入 ${lines.length} 段${pinyinChk.checked ? '（已生成分词与拼音）' : ''}`, 'ok');
+      const firstP = replace ? 0 : beforePairs;
+      requestAnimationFrame(() => {
+        const row = document.getElementById(`${idPrefix}-pair-${firstP}`);
+        if (row) {
+          row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          row.classList.add('flash-row');
+          setTimeout(() => row.classList.remove('flash-row'), 1100);
+        }
+      });
+    } catch (err) {
+      applyBtn.disabled = false;
+      applyBtn.textContent = oldLabel;
+      errSpan.textContent = `生成失败：${err.message}`;
+      toast(`生成分词失败：${err.message}`, 'err');
+    }
+  });
+  const cancelBtn = el('button', { class: 'btn ghost' }, '取消');
+  cancelBtn.addEventListener('click', closeModal);
+  openModal({ title: `整段输入 · 自动分行${rawLabel ? `（${rawLabel}）` : ''}`, body: panel, wide: true, buttons: [cancelBtn, applyBtn] });
+  setTimeout(() => input.focus(), 30);
+}
+
+function buildWholeTextView(container, opts) {
+  const { nodeId, arrGet, arrSet, rawLabel = '正文', idPrefix, rowKeyBase, onStructural, onChange } = opts;
+  const quick = Boolean(opts.quick);
+  const draftKey = `${nodeId}:${rowKeyBase}`;
+  wholeDraftMeta.set(draftKey, { nodeId, idPrefix, rowKeyBase });
+  const wrap = el('div', { class: 'whole-editor' });
+  if (quick) {
+    wrap.append(el('div', { class: 'whole-hint' }, '直接输入或粘贴整段剧情，选择下方分段规则，点击「保存正文」时会按规则分段并生成拼音（按换行分段时保留所有换行与空白）。'));
+  } else {
+    wrap.append(makeHintDetails(
+      '整段视图：每行对应一个段落；按换行分段时会完整保留所有换行、空行和空白字符。编辑后点击「应用并自动分行」，会按下方规则重新分行并生成分词与拼音（原有逐块拼音会被覆盖）。', '整段视图说明'));
+  }
+  const controls = el('div', { class: 'whole-opts' });
+  const modeSel = el('select', { title: '应用时如何分行' });
+  modeSel.append(
+    el('option', { value: 'sentence' }, '按句自动分行（。！？…）'),
+    el('option', { value: 'whole' }, '按换行分段（不拆句）'),
+  );
+  modeSel.value = state.splitMode === 'whole' ? 'whole' : 'sentence';
+  const maxChk = el('input', { type: 'checkbox' });
+  maxChk.checked = Number(state.splitMaxLen) >= 4;
+  const maxNum = el('input', { type: 'number', min: '8', max: '200', step: '1', value: String(Number(state.splitMaxLen) >= 4 ? state.splitMaxLen : 40), 'data-native-undo': true });
+  maxNum.disabled = !maxChk.checked;
+  controls.append(modeSel, el('label', { class: 'check' }, maxChk, '过长再分'), maxNum, el('span', { class: 'muted small' }, '字/行'));
+  wrap.append(controls);
+
+  const area = el('textarea', { rows: 10, spellcheck: 'false', placeholder: quick ? '在这里输入这段剧情的正文…' : '在这里输入或粘贴整段正文，每行一段…' });
+  if (quick && idPrefix === 'text') area.id = 'text-quick-area';
+  const currentRaw = combinedRawText(arrGet());
+  area.value = Object.prototype.hasOwnProperty.call(state.wholeDrafts, draftKey) ? state.wholeDrafts[draftKey] : currentRaw;
+  const meta = el('div', { class: 'whole-meta' });
+  const getLines = () => {
+    const limit = maxChk.checked ? clamp(Number(maxNum.value) || 40, 8, 200) : 0;
+    return splitPassageToLines(area.value, modeSel.value, limit);
+  };
+  const updateMeta = () => {
+    const lines = getLines();
+    meta.textContent = quick
+      ? `当前 ${area.value.split(/\r?\n/).length} 行 · 保存时会拆成 ${lines.length} 段`
+      : `当前 ${area.value.split(/\r?\n/).length} 行 · 按当前规则会拆成 ${lines.length} 段`;
+  };
+  modeSel.addEventListener('change', () => {
+    state.splitMode = modeSel.value;
+    try { localStorage.setItem('plotEditorSplitMode', state.splitMode); } catch (e) {}
+    updateMeta();
+  });
+  maxChk.addEventListener('change', () => {
+    maxNum.disabled = !maxChk.checked;
+    state.splitMaxLen = maxChk.checked ? clamp(Number(maxNum.value) || 40, 8, 200) : 0;
+    try { localStorage.setItem('plotEditorSplitMaxLen', String(state.splitMaxLen)); } catch (e) {}
+    updateMeta();
+  });
+  maxNum.addEventListener('input', () => {
+    if (maxChk.checked) {
+      state.splitMaxLen = clamp(Number(maxNum.value) || 40, 8, 200);
+      try { localStorage.setItem('plotEditorSplitMaxLen', String(state.splitMaxLen)); } catch (e) {}
+    }
+    updateMeta();
+  });
+  area.addEventListener('input', () => {
+    state.wholeDrafts[draftKey] = area.value;
+    recordHistory('编辑整段正文', { mergeKey: `whole:${draftKey}` });
+    updateMeta();
+    updateChrome();
+  });
+  updateMeta();
+  const richWrap = createRichTextarea(area, { className: 'whole-rich', placeholder: area.placeholder });
+  wrap.append(richWrap, buildDirectiveBar(area, () => {}, getNode(nodeId)?.parameter), meta);
+  if (!quick) {
+    wrap.append(el('div', { class: 'whole-warn' },
+      '提示：应用会重新生成 raw 的单引号分词与 code 拼音；如需保留手工分词，请切回「单句视图」逐段编辑。'));
+  }
+
+  const actions = el('div', { class: 'whole-actions' });
+  const applyBtn = el('button', { class: 'btn primary' }, quick ? '保存正文' : '应用并自动分行');
+  applyBtn.addEventListener('click', async () => {
+    const lines = getLines();
+    if (!lines.length) { toast('没有可写入的文字', 'err'); return; }
+    const oldLabel = applyBtn.textContent;
+    applyBtn.disabled = true;
+    applyBtn.textContent = quick ? '正在保存…' : '正在生成分词与拼音…';
+    try {
+      const pairs = await linesToPairs(lines, true);
+      arrSet(pairs);
+      delete state.wholeDrafts[draftKey];
+      resetRowOpen(rowKeyBase, pairs.length / 2);
+      if (idPrefix === 'text' && !quick) setTextViewSilent('sentence');
+      if (onStructural) onStructural(); else if (onChange) onChange();
+      toast(quick ? `已保存 ${lines.length} 段正文` : `已写入 ${lines.length} 段（已自动分行并生成拼音）`, 'ok');
+      if (!quick) {
+        requestAnimationFrame(() => {
+          const row = document.getElementById(`${idPrefix}-pair-0`);
+          if (row) {
+            row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+            row.classList.add('flash-row');
+            setTimeout(() => row.classList.remove('flash-row'), 1100);
+          }
+        });
+      }
+    } catch (err) {
+      applyBtn.disabled = false;
+      applyBtn.textContent = oldLabel;
+      toast(`生成分词失败：${err.message}`, 'err');
+    }
+  });
+  const bulkBtn = el('button', { class: 'btn' }, '整段输入…');
+  bulkBtn.title = '粘贴整段文字，预览分行后写入（可选追加或替换）';
+  bulkBtn.addEventListener('click', () => {
+    openBulkTextModal({ nodeId, arrGet, arrSet, rawLabel, idPrefix, rowKeyBase, onStructural, onChange });
+  });
+  const restoreBtn = el('button', { class: 'btn ghost' }, '恢复原文');
+  restoreBtn.title = '丢弃未应用的修改，恢复为当前保存的段落';
+  restoreBtn.addEventListener('click', () => {
+    const hadDraft = Object.prototype.hasOwnProperty.call(state.wholeDrafts, draftKey);
+    delete state.wholeDrafts[draftKey];
+    area.value = combinedRawText(arrGet());
+    area._richEditor?.refresh();
+    updateMeta();
+    if (hadDraft) recordHistory('恢复整段原文', { forceNew: true });
+    updateChrome();
+    toast('已恢复为当前保存的段落', 'ok');
+  });
+  if (quick) actions.append(applyBtn, restoreBtn);
+  else actions.append(applyBtn, bulkBtn, restoreBtn);
+  wrap.append(actions);
+  container.append(wrap);
+}
+
+function appendTextArrayEditor(container, opts) {
+  const { nodeId, arrGet, arrSet, idPrefix, rowKeyBase, rawLabel = '正文', onChange, onStructural, numberLabel, segmentKind = 'text', segmentRtIndex = null } = opts;
+  let arr = arrGet();
+  if (!Array.isArray(arr)) arr = null;
+
+  const editScope = () => {
+    const cur = state.segmentEdit;
+    return cur && cur.nodeId === nodeId && cur.kind === segmentKind && cur.rtIndex === segmentRtIndex ? cur : null;
+  };
+  const editMatches = (p) => {
+    const cur = editScope();
+    return Boolean(cur && cur.pairIndex === p);
+  };
+  const shiftEdit = (p, delta) => {
+    const cur = editScope();
+    if (!cur) return;
+    if (cur.pairIndex === p) cur.pairIndex = p + delta;
+    else if (cur.pairIndex === p + delta) cur.pairIndex = p;
+  };
+
+  const topRow = el('div', { class: 'row gap wrap', style: { marginBottom: '7px' } });
+  const addBtn = el('button', { class: 'btn small primary', title: '添加段落', 'aria-label': '添加段落' }, '＋');
+  addBtn.addEventListener('click', () => {
+    let a = arrGet();
+    if (!Array.isArray(a)) { a = []; arrSet(a); }
+    appendPair(a);
+    const p = Math.floor(a.length / 2) - 1;
+    state.segmentEdit = { nodeId, kind: segmentKind, rtIndex: segmentRtIndex, pairIndex: p };
+    onStructural();
+    requestAnimationFrame(() => {
+      const card = document.getElementById(`${idPrefix}-pair-${p}`);
+      card?.scrollIntoView({ block: 'center' });
+      card?.querySelector('.rich-editor, .raw-input')?.focus();
+    });
+  });
+  topRow.append(addBtn);
+  const pairs = arr ? Math.floor(arr.length / 2) : 0;
+  const bulkBtn = el('button', { class: 'btn small', title: '粘贴一段文字，自动分行并生成分词 / 拼音' }, '整段输入…');
+  bulkBtn.addEventListener('click', () => {
+    openBulkTextModal({
+      nodeId, arrGet, arrSet, rawLabel, idPrefix, rowKeyBase, onChange, onStructural,
+    });
+  });
+  topRow.append(bulkBtn);
+  container.append(topRow);
+
+  if (!arr) {
+    container.append(el('div', { class: 'empty-list' }, `这个节点的 ${rawLabel}（text）还没有设置，点「＋」开始。`));
+    return;
+  }
+
+  if (arr.length % 2 === 1) {
+    const extra = arr[arr.length - 1];
+    const warn = el('div', { class: 'notice' },
+      el('div', null, `⚠ text 数组长度是奇数（${arr.length} 项），最后一项 ${JSON.stringify(extra)} 不会成对，游戏读取时会忽略它。`),
+    );
+    const clean = el('button', { class: 'btn small', style: { marginTop: '5px' } }, '清理末尾多余项');
+    clean.addEventListener('click', () => {
+      arr.splice(Math.floor(arr.length / 2) * 2);
+      onStructural();
+    });
+    warn.append(clean);
+    container.append(warn);
+  }
+  if (pairs === 0) {
+    container.append(el('div', { class: 'empty-list' }, `还没有${rawLabel}段落。`));
+    return;
+  }
+
+  for (let p = 0; p < pairs; p++) {
+    const raw = String(arr[2 * p] ?? '');
+    const readable = readableRaw(raw);
+    const kind = readable ? '正文' : (raw.trim() === "'" || (raw.trim() && stripDirectives(raw).trim() === '') ? '指令 / 空行' : '空行');
+    const seg = {
+      nodeId,
+      kind: segmentKind,
+      rtIndex: segmentRtIndex,
+      pairIndex: p,
+      label: rawLabel ? `${rawLabel} · 段落 ${p + 1}` : `段落 ${p + 1}`,
+      arr,
+      rawIndex: 2 * p,
+      codeIndex: 2 * p + 1,
+    };
+    const mkBtn = (label, title, onClick) => {
+      const b = el('button', { class: 'mini-btn', title }, label);
+      b.addEventListener('click', (e) => { e.stopPropagation(); onClick(); });
+      return b;
+    };
+    const actions = [
+      mkBtn('↑', '上移该段', () => {
+        if (p <= 0) return;
+        const a = arrGet();
+        const tmp1 = a[2 * (p - 1)], tmp2 = a[2 * (p - 1) + 1];
+        a[2 * (p - 1)] = a[2 * p]; a[2 * (p - 1) + 1] = a[2 * p + 1];
+        a[2 * p] = tmp1; a[2 * p + 1] = tmp2;
+        shiftEdit(p, -1);
+        onStructural();
+      }),
+      mkBtn('↓', '下移该段', () => {
+        if (p >= pairs - 1) return;
+        const a = arrGet();
+        const tmp1 = a[2 * (p + 1)], tmp2 = a[2 * (p + 1) + 1];
+        a[2 * (p + 1)] = a[2 * p]; a[2 * (p + 1) + 1] = a[2 * p + 1];
+        a[2 * p] = tmp1; a[2 * p + 1] = tmp2;
+        shiftEdit(p, 1);
+        onStructural();
+      }),
+      mkBtn('⧉', '复制该段到下一段', () => {
+        const a = arrGet();
+        const copy = [a[2 * p], a[2 * p + 1]];
+        a.splice(2 * p + 2, 0, ...copy);
+        const cur = editScope();
+        if (cur && cur.pairIndex > p) cur.pairIndex += 1;
+        state.segmentEdit = { nodeId, kind: segmentKind, rtIndex: segmentRtIndex, pairIndex: p + 1 };
+        onStructural();
+      }),
+      mkBtn('✕', '删除该段', () => {
+        const a = arrGet();
+        a.splice(2 * p, 2);
+        const cur = editScope();
+        if (cur) {
+          if (cur.pairIndex === p) state.segmentEdit = null;
+          else if (cur.pairIndex > p) cur.pairIndex -= 1;
+        }
+        onStructural();
+      }),
+    ];
+    const card = renderTokenSegmentCard(seg, editMatches(p), {
+      cardId: `${idPrefix}-pair-${p}`,
+      numberLabel: numberLabel ? numberLabel(p) : String(p + 1),
+      kindText: kind,
+      actions,
+      onChange,
+      onToggleEdit: () => {
+        if (activeTokenChipEdit) activeTokenChipEdit.finish(true);
+        if (editMatches(p)) state.segmentEdit = null;
+        else state.segmentEdit = { nodeId, kind: segmentKind, rtIndex: segmentRtIndex, pairIndex: p };
+        rerenderInspector();
+        if (editMatches(p)) {
+          requestAnimationFrame(() => {
+            const cardEl = document.getElementById(`${idPrefix}-pair-${p}`);
+            cardEl?.scrollIntoView({ block: 'nearest' });
+          });
+        }
+      },
+    });
+    container.append(card);
+  }
+}
+
+/* --------------------------------------------------------- variables analysis */
+
+function collectNodeVars(node) {
+  const set = new Set();
+  for (const c of (Array.isArray(node.choices) ? node.choices : [])) {
+    if (c && c.condition) extractConditionVars(c.condition).forEach(v => set.add(v));
+  }
+  for (const rt of (Array.isArray(node.random_texts) ? node.random_texts : [])) {
+    if (rt && rt.condition) extractConditionVars(rt.condition).forEach(v => set.add(v));
+  }
+  for (const eff of (Array.isArray(node.effects) ? node.effects : [])) {
+    if (eff && eff.key && eff.op !== 'get') set.add(eff.key);
+  }
+  if (node.parameter) set.add(node.parameter);
+  return [...set].sort();
+}
+
+function analyzeVariables() {
+  const byName = new Map();
+  const ensure = (name) => {
+    if (!byName.has(name)) {
+      byName.set(name, { name, writes: [], reads: [], types: new Set(), builtin: BUILTIN_VARS[name] || null });
+    }
+    return byName.get(name);
+  };
+  for (const [name, info] of Object.entries(BUILTIN_VARS)) {
+    const v = ensure(name);
+    v.builtin = info;
+    v.types.add(info.type);
+  }
+  for (const [nid, node] of Object.entries(state.data.nodes || {})) {
+    if (!node || typeof node !== 'object') continue;
+    if (Array.isArray(node.effects)) {
+      node.effects.forEach((eff, ei) => {
+        if (!eff || typeof eff !== 'object') return;
+        if (eff.key && eff.op !== 'get') {
+          const v = ensure(eff.key);
+          v.writes.push({
+            nodeId: nid,
+            where: `effects[${ei}] ${effectOpLabel(eff.op)}`,
+            detail: `${effectOpLabel(eff.op)} ${eff.key} = ${JSON.stringify(eff.value)}`,
+            section: 'effects',
+            effectIndex: ei,
+            field: 'value',
+          });
+          if (eff.op === 'toggle') v.types.add('bool');
+          else if (eff.op === 'add' || eff.op === 'sub') {
+            if (typeof eff.value === 'number') v.types.add('int');
+            else if (typeof eff.value === 'string' && eff.op === 'add') v.types.add('string');
+          } else if (eff.op === 'set' || !eff.op) {
+            const t = effectValueType(eff.value);
+            if (t !== 'unknown') v.types.add(t);
+          }
+        }
+      });
+    }
+    const addCondition = (cond, where, extra = {}) => {
+      if (!cond || !String(cond).trim()) return;
+      for (const name of extractConditionVars(cond)) {
+        const v = ensure(name);
+        v.reads.push({ nodeId: nid, where, detail: cond, ...extra });
+      }
+    };
+    if (Array.isArray(node.effects)) {
+      node.effects.forEach((eff, ei) => {
+        if (eff && eff.condition) addCondition(eff.condition, `effects[${ei}].condition`, { section: 'effects', effectIndex: ei, field: 'condition' });
+      });
+    }
+    if (Array.isArray(node.choices)) {
+      node.choices.forEach((c, ci) => {
+        if (c && c.condition) addCondition(c.condition, `choices[${ci}].condition`, { section: 'choices', choiceIndex: ci });
+      });
+    }
+    if (Array.isArray(node.random_texts)) {
+      node.random_texts.forEach((rt, ri) => {
+        if (rt && rt.condition) addCondition(rt.condition, `random_texts[${ri}].condition`, { section: 'random', rtIndex: ri, field: 'condition' });
+      });
+    }
+    if (node.parameter) {
+      const v = ensure(node.parameter);
+      v.reads.push({ nodeId: nid, where: 'parameter', detail: `parameter = ${node.parameter}`, section: 'basic', field: 'parameter' });
+      const paramInfo = state.varMeta[node.parameter];
+      if (paramInfo && paramInfo.type) v.types.add(paramInfo.type);
+    }
+  }
+  // 字符串值引用已存在的变量：运行时按复制处理 -> 记一条读取提示
+  const allNames = new Set(byName.keys());
+  for (const [nid, node] of Object.entries(state.data.nodes || {})) {
+    if (!node || !Array.isArray(node.effects)) continue;
+    node.effects.forEach((eff, ei) => {
+      if (!eff || typeof eff !== 'object') return;
+      if ((eff.op || 'set') === 'set' && typeof eff.value === 'string' && allNames.has(eff.value)) {
+        const v = ensure(eff.value);
+        v.reads.push({
+          nodeId: nid,
+          where: `effects[${ei}].value`,
+          detail: `设置 ${eff.key} = ${eff.value}（复制变量）`,
+          section: 'effects',
+          effectIndex: ei,
+          field: 'value',
+        });
+      }
+    });
+  }
+  return { byName, allNames };
+}
+
+function varTypeLabel(types, builtin) {
+  if (builtin) return builtin.type;
+  if (!types.size) return 'unknown';
+  return [...types].join(' / ');
+}
+
+function renderVarsSide() {
+  const { byName } = analyzeVariables();
+  const filter = ($('#varFilter').value || '').trim().toLowerCase();
+  const stats = $('#varStats');
+  stats.textContent = '';
+  const all = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const builtinCount = all.filter(v => v.builtin).length;
+  const definedCount = all.filter(v => v.writes.length).length;
+  const readOnly = all.filter(v => !v.writes.length && !v.builtin && v.reads.length).length;
+  stats.append(
+    el('span', { class: 'badge' }, `共 ${all.length}`),
+    el('span', { class: 'badge' }, `effects 定义 ${definedCount}`),
+    el('span', { class: 'badge' }, `内置 ${builtinCount}`),
+  );
+  if (readOnly) {
+    stats.append(el('span', { class: 'badge', style: { color: 'var(--vs-warning)' } }, `仅条件引用 ${readOnly}`));
+  }
+  const list = $('#varList');
+  list.textContent = '';
+  const shown = all.filter(v => {
+    if (!filter) return true;
+    const meta = state.varMeta[v.name] || {};
+    return v.name.toLowerCase().includes(filter) ||
+      String(meta.description || '').toLowerCase().includes(filter);
+  });
+  if (!shown.length) {
+    list.append(el('div', { class: 'empty-list' }, '没有匹配的变量。'));
+    return;
+  }
+  for (const v of shown) {
+    const meta = state.varMeta[v.name] || {};
+    const type = varTypeLabel(v.types, v.builtin);
+    const metaText = [
+      v.builtin ? '内置' : (v.writes.length ? `写 ${v.writes.length}` : '未赋值'),
+      v.reads.length ? `读 ${v.reads.length}` : null,
+      meta.description ? '已填说明' : null,
+    ].filter(Boolean).join(' · ');
+    const item = el('div', { class: 'var-item' + (state.varsSelected === v.name ? ' active' : '') });
+    const titleRow = el('div', { class: 'row gap' },
+      el('span', { class: 'vi-name', style: { flex: '1' } }, v.name),
+      el('span', { class: `type-badge type-${type.split(' ')[0]}` }, type),
+    );
+    item.append(titleRow, el('div', { class: 'vi-meta' }, metaText));
+    item.addEventListener('click', () => {
+      state.varsSelected = v.name;
+      refreshVarsView();
+    });
+    list.append(item);
+  }
+}
+
+function renderVarsMain() {
+  const main = $('#varsMain');
+  main.textContent = '';
+  const name = state.varsSelected;
+  if (!name) {
+    main.append(el('div', { class: 'empty-panel' }, '在左侧选择一个变量查看类型、初始值、说明和所有引用位置。'));
+    return;
+  }
+  const { byName } = analyzeVariables();
+  const v = byName.get(name);
+  if (!v) {
+    main.append(el('div', { class: 'empty-panel' }, `变量 ${name} 已不存在。`));
+    return;
+  }
+  const meta = state.varMeta[name] || {};
+  const type = varTypeLabel(v.types, v.builtin);
+  main.append(el('div', { class: 'row gap', style: { marginBottom: '10px', flexWrap: 'wrap' } },
+    el('h2', { style: { margin: '0', fontFamily: 'var(--vs-mono)', fontSize: '18px' } }, name),
+    el('span', { class: `type-badge type-${type.split(' ')[0]}` }, type),
+    v.builtin ? el('span', { class: 'pill' }, '游戏内置') : null,
+    v.writes.length ? el('span', { class: 'pill ok' }, `effects 写 ${v.writes.length}`) : el('span', { class: 'pill warn' }, '从未赋值'),
+    el('span', { class: 'pill' }, `引用 ${v.reads.length}`),
+  ));
+  if (v.builtin) {
+    main.append(el('div', { class: 'notice info' }, el('b', null, '内置变量：'), v.builtin.desc, '（由游戏 C++ 逻辑写入，不需要在 effects 里定义。）'));
+  }
+  if (v.types.size > 1 && !v.builtin) {
+    main.append(el('div', { class: 'notice' },
+      el('b', null, '⚠ 类型不一致：'), `这个变量在不同地方被写成了 ${[...v.types].join(' / ')}，游戏运行期按 C++ 模板类型读取，混用可能取到默认值。`));
+  }
+  const metaSection = el('div', { class: 'var-section' });
+  metaSection.append(el('h4', null, '变量说明（随编辑器保存在工作区，不写入 plot.json）'));
+  const descInput = el('textarea', { rows: 3, placeholder: '这个变量代表什么？什么时候会被改变？' });
+  descInput.value = meta.description || (v.builtin ? v.builtin.desc : '');
+  descInput.addEventListener('input', () => {
+    state.varMeta[name] = { ...(state.varMeta[name] || {}), description: descInput.value };
+    recordHistory('修改变量说明', { mergeKey: `var-desc:${name}` });
+    scheduleWorkspaceSave();
+  });
+  metaSection.append(el('div', { class: 'field' }, el('label', null, '说明'), descInput));
+  const initInput = el('input', { type: 'text', value: meta.initial ?? '', placeholder: '初始值' });
+  initInput.addEventListener('input', () => {
+    state.varMeta[name] = { ...(state.varMeta[name] || {}), initial: initInput.value };
+    recordHistory('修改变量初始值', { mergeKey: `var-init:${name}` });
+    scheduleWorkspaceSave();
+  });
+  metaSection.append(el('div', { class: 'field' }, el('label', null, '初始值 / 默认值（备注，不一定在剧本开头赋值）'), initInput));
+  main.append(metaSection);
+
+  const renderRefs = (title, refs, kind) => {
+    const sec = el('div', { class: 'var-section' });
+    sec.append(el('h4', null, `${title}（${refs.length}）`));
+    if (!refs.length) {
+      sec.append(el('div', { class: 'empty-list' }, kind === 'write' ? '没有任何 effects 写这个变量。' : '没有任何条件 / parameter 读取这个变量。'));
+      main.append(sec);
+      return;
+    }
+    const list = el('div', { class: 'ref-list' });
+    for (const ref of refs) {
+      const item = el('div', { class: 'ref-item' });
+      item.append(
+        el('span', { class: 'ri-node' }, ref.nodeId),
+        el('span', { class: 'ri-where', title: ref.detail || ref.where }, ref.where + (ref.detail ? ` · ${ref.detail}` : '')),
+      );
+      item.addEventListener('click', () => {
+        const m = ref.where.match(/^choices\[(\d+)\]/);
+        const section = ref.section || (ref.where === 'parameter' ? 'basic' : null);
+        openNodeSection(ref.nodeId, section, m ? Number(m[1]) : undefined);
+      });
+      list.append(item);
+    }
+    sec.append(list);
+    main.append(sec);
+  };
+  renderRefs('effects 写入位置', v.writes, 'write');
+  renderRefs('条件 / parameter 读取位置', v.reads, 'read');
+
+  const extra = el('div', { class: 'var-section' });
+  extra.append(el('h4', null, '快速在选中节点添加 effect'));
+  const selectedNode = state.selectedId ? getNode(state.selectedId) : null;
+  if (!selectedNode) {
+    extra.append(el('div', { class: 'empty-list' }, '先在剧情树里选中一个节点。'));
+  } else {
+    const blocked = Boolean(v.builtin);
+    const addBtn = el('button', { class: 'btn small primary', disabled: blocked }, `为节点 ${state.selectedId} 添加「设置 ${name} = …」`);
+    addBtn.title = blocked ? '内置变量由游戏逻辑写入，一般不需要在 effects 里覆盖' : '';
+    addBtn.addEventListener('click', () => {
+      if (!Array.isArray(selectedNode.effects)) selectedNode.effects = [];
+      selectedNode.effects.push({ op: 'set', key: name, value: v.builtin ? 'true' : (v.types.has('bool') ? true : v.types.has('int') ? 0 : '') });
+      markDirty(); scheduleTreeRender(); scheduleValidate(); renderInspector(); refreshVarsView();
+      toast(`已为 ${state.selectedId} 添加效果`, 'ok');
+    });
+    extra.append(addBtn);
+  }
+  main.append(extra);
+}
+
+function refreshVarsView() {
+  renderVarsSide();
+  renderVarsMain();
+}
+
+/* --------------------------------------------------------- validation */
+
+function directiveErrors(raw) {
+  const out = [];
+  const re = /[#@]\(([^)]*)\)/g;
+  let m;
+  while ((m = re.exec(raw))) {
+    const full = m[0];
+    const inside = m[1];
+    const parts = inside.split(',').map(s => s.trim());
+    const name = parts[0];
+    if (!KNOWN_DIRECTIVES.has(name)) {
+      out.push({ severity: 'warning', message: `未知指令 ${full}（游戏不会识别，可能当成正文念出来）` });
+      continue;
+    }
+    const nextCh = raw[m.index + full.length];
+    if (nextCh && !/\s/.test(nextCh)) {
+      out.push({ severity: 'warning', message: `指令 ${full} 后面缺少空格（建议写成 "${full} "，否则会与后文连在一起）` });
+    }
+    const args = parts.slice(1);
+    const intArg = (s) => /^-?\d+$/.test(s);
+    if (name === 'fcl' || name === 'bcl') {
+      if (args.length !== 3 || !args.every(intArg) || args.some(v => Number(v) < 0 || Number(v) > 255))
+        out.push({ severity: 'warning', message: `指令 ${full} 需要 3 个 0..255 的数字，如 #(${name},8,8,8)` });
+    } else if (name === 'stc' || name === 'sts') {
+      if (args.length !== 1 || !intArg(args[0]) || Number(args[0]) < 0)
+        out.push({ severity: 'warning', message: `指令 ${full} 需要 1 个非负整数毫秒值` });
+    } else if (name === 'stl') {
+      if (args.length !== 1 || !['l', 'm', 'r'].includes(args[0]))
+        out.push({ severity: 'warning', message: `指令 ${full} 的对齐只能是 l / m / r` });
+    } else if (name === 'cls' || name === 'fbk') {
+      if (args.length !== 0 && !(args.length === 1 && args[0] === ''))
+        out.push({ severity: 'warning', message: `指令 ${full} 不需要参数` });
+    } else if (name === 'sgm') {
+      const kind = args[0];
+      const ok = (kind === '1' || kind === '3' || kind === '5' || kind === '6' || kind === '7') && args.length === 1 ||
+        (kind === '2' && args.length === 2 && /^[0-6]$/.test(args[1])) ||
+        (kind === '4' && args.length === 2 && ['b', 'g'].includes(args[1]));
+      if (!ok) out.push({ severity: 'warning', message: `指令 ${full} 参数不合法（支持 1 / 2,0..6 / 3 / 4,b|g / 5 / 6 / 7）` });
+    } else if (name === 'doc') {
+      if (args.length !== 1 || !['b', 'e'].includes(args[0]))
+        out.push({ severity: 'warning', message: `指令 ${full} 需要 b 或 e（#(doc,b) / #(doc,e)）` });
+    } else if (name === 'get') {
+      if (args.length !== 1 || !args[0])
+        out.push({ severity: 'warning', message: `指令 ${full} 需要一个道具编号，如 #(get,1)` });
+      else if (!hasItemDefinition(args[0]))
+        out.push({ severity: 'warning', message: `指令 ${full} 引用了 items.json 中不存在的道具编号` });
+    } else if (name === 'msc') {
+      if (args.length !== 1 || !intArg(args[0]) || Number(args[0]) < 0 || (Number(args[0]) !== 0 && !musicTrackExists(Number(args[0]))))
+        out.push({ severity: 'warning', message: `指令 ${full} 的曲号应为 0（停止）或 music.json 中已定义的曲目编号` });
+    } else if (name === 'ach') {
+      if (args.length !== 1 || !args[0])
+        out.push({ severity: 'warning', message: `指令 ${full} 需要一个成就编号，如 #(ach,first_ending)` });
+      else if (!achievementExists(args[0]))
+        out.push({ severity: 'warning', message: `指令 ${full} 引用了 achievements.json 中不存在的成就编号` });
+    } else if (name === 'clk') {
+      if (args.length !== 1 || !(args[0] === 'c' || args[0] === 'C' || intArg(args[0])))
+        out.push({ severity: 'warning', message: `指令 ${full} 需要整数 x（表盘转动）或 c（收起表盘），如 #(clk,1) / #(clk,-2) / #(clk,c)` });
+    }
+  }
+  const withoutValid = raw.replace(/[#@]\([^)]*\)/g, '');
+  if (/[#@]\([^)]*$/.test(withoutValid)) {
+    out.push({ severity: 'error', message: '指令括号没有闭合（缺少右括号 ")"）' });
+  }
+  return out;
+}
+
+function issueMapSignature(map) {
+  if (!map || !map.size) return '';
+  let s = '';
+  for (const [id, rec] of map) s += `${id}:${rec.errors}:${rec.warnings};`;
+  return s;
+}
+
+function validateAll() {
+  const issues = [];
+  const prevIssueSig = issueMapSignature(state.nodeIssues);
+  const nodes = state.data.nodes || {};
+  const ids = Object.keys(nodes);
+  const push = (severity, nodeId, section, message, extra = {}) => {
+    issues.push({ severity, nodeId: nodeId || null, section: section || null, message, ...extra });
+  };
+  if (!ids.length) push('error', null, null, '剧情里没有任何节点。');
+  if (typeof state.data.start_node !== 'string' || !state.data.start_node) {
+    if (ids.length) push('warning', null, null, '没有设置 start_node，游戏会回退到第一个节点。');
+  } else if (!nodes[state.data.start_node]) {
+    push('error', state.data.start_node, 'basic', `start_node 指向不存在的节点「${state.data.start_node}」。`, { field: 'id' });
+  }
+  const analyze = analyzeVariables();
+  const allVars = analyze.byName;
+
+  const checkCondition = (cond, nodeId, where, section, extra = {}) => {
+    if (!cond || !String(cond).trim()) return;
+    const err = conditionSyntaxError(cond);
+    if (err) push('error', nodeId, section, `${where} 条件语法错误：${err}（条件：${cond}）`, extra);
+    for (const itemId of conditionItemIds(cond)) {
+      if (!hasItemDefinition(itemId)) push('error', nodeId, section, `${where} 引用了不存在的道具编号「${itemId}」。`, extra);
+    }
+  };
+  const checkTextArray = (arr, nodeId, where, section, locBase = {}) => {
+    if (arr === undefined) return;
+    if (!Array.isArray(arr)) {
+      if (typeof arr === 'string' && arr === '') {
+        push('warning', nodeId, section, `${where} 是空字符串而不是数组（游戏会忽略它）；在检查器里添加段落会自动改成数组。`, { ...locBase });
+      } else {
+        push('error', nodeId, section, `${where} 必须是数组（当前是 ${typeof arr}，游戏会忽略这段正文）。`, { ...locBase });
+      }
+      return;
+    }
+    arr.forEach((item, i) => {
+      const loc = {
+        ...locBase,
+        arrayIndex: i,
+        pairIndex: Math.floor(i / 2),
+        field: i % 2 === 0 ? 'raw' : 'code',
+      };
+      if (typeof item !== 'string') {
+        push('error', nodeId, section, `${where}[${i}] 不是字符串，游戏读取时会崩。`, loc);
+        return;
+      }
+      const errs = directiveErrors(item);
+      for (const e of errs) push(e.severity, nodeId, section, `${where}[${i}]：${e.message}`, loc);
+    });
+    if (arr.length % 2 === 1) {
+      push('warning', nodeId, section, `${where} 数组长度是奇数（${arr.length}），最后一项会被游戏忽略。`, {
+        ...locBase,
+        pairIndex: Math.floor(arr.length / 2),
+        field: 'raw',
+      });
+    }
+  };
+  const refExtra = (ref) => {
+    if (!ref) return {};
+    const out = {};
+    if (ref.section) out.section = ref.section;
+    if (ref.choiceIndex !== undefined && ref.choiceIndex !== null) out.choiceIndex = ref.choiceIndex;
+    if (ref.rtIndex !== undefined && ref.rtIndex !== null) out.rtIndex = ref.rtIndex;
+    if (ref.effectIndex !== undefined && ref.effectIndex !== null) out.effectIndex = ref.effectIndex;
+    if (ref.field) out.field = ref.field;
+    return out;
+  };
+
+  for (const [id, nodeRaw] of Object.entries(nodes)) {
+    if (!nodeRaw || typeof nodeRaw !== 'object' || Array.isArray(nodeRaw)) {
+      push('error', id, 'node', '节点数据不是对象，游戏读取时会崩。');
+      continue;
+    }
+    const node = nodeRaw;
+    if (node.parameter !== undefined && typeof node.parameter !== 'string') {
+      push('warning', id, 'basic', 'parameter 必须是字符串；游戏会忽略非字符串值。', { field: 'parameter' });
+    } else if (typeof node.parameter === 'string' && node.parameter.trim()) {
+      const texts = [];
+      if (Array.isArray(node.text)) texts.push(...node.text.map(String));
+      if (Array.isArray(node.random_texts)) {
+        for (const rt of node.random_texts) if (rt && Array.isArray(rt.text)) texts.push(...rt.text.map(String));
+      }
+      const hasToken = texts.some(s => s.split("'").includes('parameter'));
+      if (!hasToken) push('warning', id, 'basic', `设置了 parameter="${node.parameter}"，但没有任何段落包含单独的 parameter 占位块。`, { field: 'parameter' });
+      const pInfo = allVars.get(node.parameter);
+      if (pInfo && !pInfo.writes.length && !pInfo.builtin) {
+        push('warning', id, 'basic', `parameter 引用的变量 ${node.parameter} 没有被任何 effects 或游戏逻辑赋值。`, { field: 'parameter' });
+      }
+    }
+    if (node.hide_bar !== undefined && typeof node.hide_bar !== 'boolean') {
+      push('warning', id, 'basic', 'hide_bar 必须是 true / false。', { field: 'hideBar' });
+    }
+    checkTextArray(node.text, id, 'text', 'text');
+    if (node.random_texts !== undefined) {
+      if (!Array.isArray(node.random_texts)) push('error', id, 'random', 'random_texts 必须是数组。');
+      else {
+        node.random_texts.forEach((rt, ri) => {
+          if (!rt || typeof rt !== 'object') {
+            push('error', id, 'random', `random_texts[${ri}] 不是对象。`, { rtIndex: ri });
+            return;
+          }
+          checkTextArray(rt.text, id, `random_texts[${ri}].text`, 'random', { rtIndex: ri });
+          checkCondition(rt.condition, id, `random_texts[${ri}]`, 'random', { rtIndex: ri, field: 'condition' });
+        });
+      }
+    }
+    if (node.choices !== undefined) {
+      if (!Array.isArray(node.choices)) {
+        push('error', id, 'choices', 'choices 必须是数组。');
+      } else {
+        node.choices.forEach((c, ci) => {
+          if (!c || typeof c !== 'object') {
+            push('error', id, 'choices', `choices[${ci}] 不是对象。`, { choiceIndex: ci });
+            return;
+          }
+          if (typeof c.text !== 'string') {
+            push('error', id, 'choices', `choices[${ci}].text 缺失或不是字符串（游戏读取时会崩）。`, { choiceIndex: ci, field: 'text' });
+          }
+          if (typeof c.to_id !== 'string') {
+            push('error', id, 'choices', `choices[${ci}].to_id 缺失或不是字符串（游戏读取时会崩）。`, { choiceIndex: ci, field: 'to_id' });
+          } else if (c.to_id && !nodes[c.to_id]) {
+            push('error', id, 'choices', `choices[${ci}] 的 to_id「${c.to_id}」指向不存在的节点。`, { choiceIndex: ci, field: 'to_id' });
+          }
+          checkCondition(c.condition, id, `choices[${ci}]`, 'choices', { choiceIndex: ci, field: 'condition' });
+          if (c.condition !== undefined && typeof c.condition !== 'string') {
+            push('error', id, 'choices', `choices[${ci}].condition 必须是字符串。`, { choiceIndex: ci, field: 'condition' });
+          }
+        });
+      }
+    }
+    if (node.effects !== undefined) {
+      if (!Array.isArray(node.effects)) push('error', id, 'effects', 'effects 必须是数组。');
+      else {
+        node.effects.forEach((eff, ei) => {
+          if (!eff || typeof eff !== 'object') {
+            push('error', id, 'effects', `effects[${ei}] 不是对象。`, { effectIndex: ei });
+            return;
+          }
+          const op = eff.op;
+          if (!['set', 'add', 'sub', 'toggle', 'get'].includes(op)) {
+            push('error', id, 'effects', `effects[${ei}].op = ${JSON.stringify(op)} 不认识（支持：设置 / 增加 / 减少 / 取反 / 获得道具）。`, { effectIndex: ei, field: 'op' });
+          }
+          if (op === 'get') {
+            if (typeof eff.key !== 'string' || !eff.key.trim()) {
+              push('error', id, 'effects', `effects[${ei}] 获得道具没有选择道具编号。`, { effectIndex: ei, field: 'key' });
+            } else if (!hasItemDefinition(eff.key)) {
+              push('error', id, 'effects', `effects[${ei}] 引用了不存在的道具编号「${eff.key}」。`, { effectIndex: ei, field: 'key' });
+            }
+          } else if (typeof eff.key !== 'string' || !eff.key.trim()) {
+            push('warning', id, 'effects', `effects[${ei}] 没有填写变量名 key，游戏里不会生效。`, { effectIndex: ei, field: 'key' });
+          }
+          checkCondition(eff.condition, id, `effects[${ei}]`, 'effects', { effectIndex: ei, field: 'condition' });
+          if (eff.condition !== undefined && typeof eff.condition !== 'string') {
+            push('error', id, 'effects', `effects[${ei}].condition 必须是字符串。`, { effectIndex: ei, field: 'condition' });
+          }
+          if (op === 'set' && !('value' in eff)) {
+            push('error', id, 'effects', `effects[${ei}] 是设置操作但没有 value。`, { effectIndex: ei, field: 'value' });
+          }
+          if (op === 'set' && 'value' in eff && !['boolean', 'number', 'string'].includes(typeof eff.value)) {
+            push('error', id, 'effects', `effects[${ei}].value 类型不支持（只能是 bool / number / string）。`, { effectIndex: ei, field: 'value' });
+          }
+          if (op === 'add' && !['number', 'string'].includes(typeof eff.value)) {
+            push('warning', id, 'effects', `effects[${ei}] 增加操作的 value 不是数字或字符串，游戏里会忽略。`, { effectIndex: ei, field: 'value' });
+          }
+          if (op === 'sub' && typeof eff.value !== 'number') {
+            push('warning', id, 'effects', `effects[${ei}] 减少操作的 value 必须是数字。`, { effectIndex: ei, field: 'value' });
+          }
+          if ((op === 'set' || op === 'add' || op === 'sub') && eff.value === undefined) {
+            push('warning', id, 'effects', `effects[${ei}] 缺少 value。`, { effectIndex: ei, field: 'value' });
+          }
+        });
+      }
+    }
+    // 变量只在条件里读、从未赋值
+  }
+  // 未赋值变量（按变量聚合，提示一次）
+  for (const v of allVars.values()) {
+    if (v.builtin) continue;
+    if (v.reads.length && !v.writes.length) {
+      const first = v.reads[0];
+      push('warning', first.nodeId, first.section || 'basic', `变量 ${v.name} 只在条件/parameter 中被读取，从未被任何 effects 或游戏逻辑赋值，运行期会取默认值 / 条件不成立。`, refExtra(first));
+    }
+    if (v.types.size > 1) {
+      const first = (v.writes[0] || v.reads[0]);
+      push('warning', first ? first.nodeId : null, first ? (first.section || 'effects') : 'effects', `变量 ${v.name} 在不同位置被写成 ${[...v.types].join(' / ')}，类型不一致。`, refExtra(first));
+    }
+  }
+  // 不可达
+  if (ids.length) {
+    updateReachability();
+    if (state.reachable && state.reachable.size < ids.length) {
+      for (const id of ids) {
+        if (!state.reachable.has(id)) {
+          push('warning', id, 'node', `节点不可达：从 start_node「${state.data.start_node}」出发走不到这里。`);
+        }
+      }
+    }
+  }
+  const order = { error: 0, warning: 1, info: 2 };
+  const locNum = (v) => (typeof v === 'number' ? v : 9999);
+  issues.sort((a, b) => (order[a.severity] - order[b.severity])
+    || String(a.nodeId || '').localeCompare(String(b.nodeId || ''))
+    || locNum(a.pairIndex) - locNum(b.pairIndex)
+    || locNum(a.rtIndex) - locNum(b.rtIndex)
+    || locNum(a.choiceIndex) - locNum(b.choiceIndex)
+    || locNum(a.effectIndex) - locNum(b.effectIndex));
+  state.issues = issues;
+  state.nodeIssues = new Map();
+  for (const it of issues) {
+    if (!it.nodeId) continue;
+    let rec = state.nodeIssues.get(it.nodeId);
+    if (!rec) { rec = { errors: 0, warnings: 0 }; state.nodeIssues.set(it.nodeId, rec); }
+    if (it.severity === 'error') rec.errors += 1;
+    else if (it.severity === 'warning') rec.warnings += 1;
+  }
+  if (state.activeIssue) {
+    const key = issueKey(state.activeIssue);
+    const same = issues.find(it => issueKey(it) === key);
+    state.activeIssue = same || null;
+  }
+  updateChrome();
+  if (state.loaded && issueMapSignature(state.nodeIssues) !== prevIssueSig) scheduleTreeRender();
+  return issues;
+}
+
+const validateDebounced = () => {
+  clearTimeout(state.validateTimer);
+  state.validateTimer = setTimeout(() => {
+    validateAll();
+    if (panelShown('issues')) renderIssues();
+    if (panelShown('variables')) renderVarsSide();
+  }, 260);
+};
+
+function scheduleValidate() {
+  validateDebounced();
+}
+
+function validateNow() {
+  validateAll();
+  if (panelShown('issues')) renderIssues();
+  if (panelShown('variables')) refreshVarsView();
+}
+
+function issueKey(it) {
+  if (!it) return '';
+  return [
+    it.severity, it.nodeId || '', it.section || '', it.message || '',
+    it.pairIndex ?? '', it.rtIndex ?? '', it.choiceIndex ?? '', it.effectIndex ?? '', it.field || '',
+  ].join('|');
+}
+
+function filteredIssues() {
+  const f = state.issueFilter || 'all';
+  if (f === 'error') return state.issues.filter(i => i.severity === 'error');
+  if (f === 'warning') return state.issues.filter(i => i.severity === 'warning');
+  return state.issues;
+}
+
+function issueLocation(issue) {
+  const parts = [];
+  if (issue.nodeId) parts.push(`节点：${issue.nodeId}`);
+  const sec = issue.section === 'node' ? 'basic' : issue.section;
+  if (sec) parts.push(`位置：${sec}`);
+  if (issue.pairIndex !== undefined && issue.pairIndex !== null) parts.push(`段落 ${issue.pairIndex + 1}`);
+  if (issue.rtIndex !== undefined && issue.rtIndex !== null) parts.push(`随机正文 ${issue.rtIndex + 1}`);
+  if (issue.choiceIndex !== undefined && issue.choiceIndex !== null) parts.push(`选项 ${choiceLabel(issue.choiceIndex)}`);
+  if (issue.effectIndex !== undefined && issue.effectIndex !== null) parts.push(`效果 ${issue.effectIndex + 1}`);
+  if (issue.field) parts.push(`字段：${issue.field}`);
+  return parts.join(' · ');
+}
+
+function issueFieldSelector(field) {
+  switch (field) {
+    case 'raw': return '.rich-editor, .raw-input';
+    case 'code': return '.code-input';
+    case 'condition': return '.condition-editor';
+    case 'text': return '.choice-text';
+    case 'to_id': return '.choice-target';
+    case 'op': return '.e-op';
+    case 'key': return '.e-key';
+    case 'value': return '.e-val';
+    default: return null;
+  }
+}
+
+function flashElement(node, cls, ms) {
+  if (!node) return;
+  node.classList.remove(cls);
+  // 重新触发动画
+  void node.offsetWidth;
+  node.classList.add(cls);
+  setTimeout(() => node.classList.remove(cls), ms);
+}
+
+function jumpToIssue(issue) {
+  if (!issue) return;
+  state.activeIssue = issue;
+  if (!issue.nodeId || !getNode(issue.nodeId)) {
+    if (state.activePanel !== 'issues') switchTab('issues');
+    renderIssues();
+    toast(issue.message);
+    return;
+  }
+  const id = issue.nodeId;
+  const section = issue.section === 'node' ? 'basic' : (issue.section || 'basic');
+  const needProInQuick = isQuickMode() && (
+    section === 'basic' || section === 'random' || section === 'links'
+    || (section === 'text' && issue.field && issue.field !== 'raw')
+  );
+  if (needProInQuick) {
+    setEditorMode('pro', { rerender: false });
+    toast('这个问题涉及高级字段，已切换到专业模式', '');
+  }
+  if (state.activePanel !== 'tree') switchTab('tree');
+  if (issue.rtIndex !== undefined && issue.rtIndex !== null) {
+    state.randomOpen.add(`${id}:rand:${issue.rtIndex}`);
+  }
+  if (section === 'text' && !isQuickMode() && state.textView === 'paragraph') {
+    setTextViewSilent('sentence');
+  }
+  if (section === 'random' && issue.pairIndex !== undefined && issue.pairIndex !== null && state.randomTextView === 'paragraph') {
+    setRandomTextViewSilent('sentence');
+  }
+  if (section === 'text' && !isQuickMode() && issue.pairIndex !== undefined && issue.pairIndex !== null) {
+    state.segmentEdit = { nodeId: id, kind: 'text', rtIndex: null, pairIndex: issue.pairIndex };
+  }
+  if (section === 'random' && issue.rtIndex !== undefined && issue.rtIndex !== null && issue.pairIndex !== undefined && issue.pairIndex !== null) {
+    state.segmentEdit = { nodeId: id, kind: 'random', rtIndex: issue.rtIndex, pairIndex: issue.pairIndex };
+  }
+  selectNode(id);
+  if (focusInspectorSection(section)) rerenderInspector();
+  centerOnNode(id);
+  renderIssues();
+  requestAnimationFrame(() => {
+    let target = null;
+    if (section === 'text' && isQuickMode()) {
+      target = document.getElementById('text-quick-area');
+    } else if (section === 'text' && issue.pairIndex !== undefined && issue.pairIndex !== null) {
+      target = document.getElementById(`text-pair-${issue.pairIndex}`);
+    } else if (section === 'random') {
+      if (issue.rtIndex !== undefined && issue.rtIndex !== null && issue.pairIndex !== undefined && issue.pairIndex !== null) {
+        target = document.getElementById(`rand-${issue.rtIndex}-pair-${issue.pairIndex}`);
+      } else if (issue.rtIndex !== undefined && issue.rtIndex !== null) {
+        target = document.getElementById(`random-row-${issue.rtIndex}`);
+      }
+    } else if (section === 'choices' && issue.choiceIndex !== undefined && issue.choiceIndex !== null) {
+      target = document.getElementById(`choice-row-${issue.choiceIndex}`);
+    } else if (section === 'effects' && issue.effectIndex !== undefined && issue.effectIndex !== null) {
+      target = document.getElementById(`effect-row-${issue.effectIndex}`);
+    }
+    let fieldEl = null;
+    if (section === 'text' && isQuickMode()) {
+      fieldEl = target;
+    } else if (issue.field) {
+      const sel = issueFieldSelector(issue.field);
+      if (sel && target) fieldEl = target.matches(sel) ? target : target.querySelector(sel);
+      if (!fieldEl) {
+        if (issue.field === 'parameter') fieldEl = document.getElementById('param-input');
+        else if (issue.field === 'hideBar') fieldEl = document.getElementById('hide-bar-check');
+        else if (issue.field === 'id') fieldEl = document.getElementById('node-id-input');
+        else if (sel) fieldEl = document.querySelector(`#inspector ${sel.split(',')[0].trim()}`);
+      }
+    }
+    if (!target) target = fieldEl ? (fieldEl.closest('.field') || fieldEl.closest('.token-seg, .choice-row, .effect-row, .random-row') || fieldEl) : null;
+    if (!target && section) target = document.getElementById(`sec-${section}`);
+    if (target) {
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      flashElement(target, 'flash-row', 1400);
+    }
+    if (fieldEl) {
+      flashElement(fieldEl, 'flash-field', 1600);
+      try {
+        fieldEl.focus({ preventScroll: true });
+        if (typeof fieldEl.select === 'function' && fieldEl.tagName === 'INPUT') fieldEl.select();
+      } catch (e) {}
+    }
+  });
+}
+
+function stepIssue(dir) {
+  validateAll();
+  if (state.activePanel !== 'issues') {
+    switchTab('issues');
+  } else {
+    renderIssues();
+  }
+  const list = filteredIssues();
+  if (!list.length) {
+    toast(state.issueFilter === 'all' ? '✓ 没有发现任何问题' : '当前筛选下没有问题');
+    return;
+  }
+  let idx = state.activeIssue ? list.findIndex(it => issueKey(it) === issueKey(state.activeIssue)) : -1;
+  if (idx < 0) idx = dir > 0 ? 0 : list.length - 1;
+  else idx = (idx + dir + list.length) % list.length;
+  jumpToIssue(list[idx]);
+}
+
+function renderIssues() {
+  const list = $('#issuesList');
+  if (!list) return;
+  list.textContent = '';
+  const issues = state.issues;
+  const errors = issues.filter(i => i.severity === 'error').length;
+  const warnings = issues.filter(i => i.severity === 'warning').length;
+  const shown = filteredIssues();
+  const filterLabel = state.issueFilter === 'error' ? '仅错误' : state.issueFilter === 'warning' ? '仅警告' : '';
+  $('#issueSummary').textContent = `共 ${issues.length} 个问题：错误 ${errors} · 警告 ${warnings}`
+    + (filterLabel ? `（当前筛选：${filterLabel}，${shown.length} 条）` : '');
+  for (const btn of $$('#issueFilter .seg-btn')) {
+    btn.classList.toggle('active', btn.dataset.filter === (state.issueFilter || 'all'));
+  }
+  if (!issues.length) {
+    list.append(el('div', { class: 'issue-empty' }, '✓ 没有发现语法 / 连线 / 指令 / 变量问题。'));
+    return;
+  }
+  if (!shown.length) {
+    list.append(el('div', { class: 'issue-filter-empty' }, `当前筛选（${filterLabel || '全部'}）下没有问题。切换到「全部」可查看其余问题。`));
+    return;
+  }
+  const activeKey = state.activeIssue ? issueKey(state.activeIssue) : null;
+  for (const issue of shown) {
+    const isActive = activeKey && issueKey(issue) === activeKey;
+    const row = el('div', { class: `issue-item ${issue.severity}${isActive ? ' active' : ''}` });
+    const sev = el('span', { class: 'sev' }, issue.severity === 'error' ? '错误' : issue.severity === 'warning' ? '警告' : '提示');
+    const where = issueLocation(issue);
+    const main = el('div', { class: 'issue-main' },
+      el('div', { class: 'issue-msg' }, issue.message),
+      el('div', { class: 'issue-where' },
+        where ? el('span', { class: 'issue-loc' }, where) : null,
+        el('span', { class: 'issue-jump', title: '定位到对应节点 / 段落 / 字段' }, '跳转 ↗'),
+      ),
+    );
+    row.append(sev, main);
+    row.addEventListener('click', () => jumpToIssue(issue));
+    list.append(row);
+  }
+}
+
+function openHelpModal() {
+  const card = (title, rows) => el('div', { class: 'help-card' },
+    el('h4', {}, title),
+    ...rows.map(([k, v]) => el('div', { class: 'help-row' },
+      k ? el('kbd', {}, k) : null,
+      el('span', {}, v),
+    )),
+  );
+  const body = el('div', { class: 'help-grid' },
+    card('快捷键', [
+      ['Ctrl + S', '保存 plot.json'],
+      ['Ctrl + Z / Ctrl + Y', '撤回 / 回退：涵盖正文、选项、效果、变量、道具、曲库与未应用的整段草稿（Shift + Ctrl + Z 也可回退）'],
+      ['Ctrl + K', '查找节点 / 文本'],
+      ['Ctrl + D', '复制当前节点'],
+      ['Tab', '在标签栏中的面板之间切换（默认：剧情树 / 道具 / 音乐 / 成就 / 变量 / 问题）'],
+      ['F8 / Shift + F8', '跳转到下一处 / 上一处问题'],
+      ['F1', '打开本帮助'],
+      ['Esc', '取消连线 / 关闭菜单或弹窗'],
+      ['空格 + 拖拽', '平移画布（右键 / 中键拖拽同效）'],
+      ['方向键', '移动选中的节点'],
+      ['滚轮 / 缩放按钮', '缩放剧情树画布'],
+      ['Ctrl + 滚轮 / Ctrl + + - / Ctrl + 0', '缩放当前标签页（每个标签页独立记忆，Ctrl + 0 重置为 100%）'],
+      ['拖动标签页 / 标题栏', '标签页左右拖动可重排；拖出标签栏或拖动面板标题栏，可按居中停靠指引停靠到左 / 右 / 底部、放回标签栏或浮动'],
+      ['左上角工具栏', '撤回 / 回退 / 保存 · 预览 · 导入 / 导出 · 重新加载 / 主题 / 帮助'],
+    ]),
+    card('编辑模式', [
+      ['快速模式', '只显示正文（整段）、选项与条件、效果，适合不熟悉文档结构的新手快速上手'],
+      ['专业模式', '显示全部字段：parameter、hide_bar、随机正文、引用与入边等'],
+      ['切换方式', '顶栏右侧「快速 / 专业」按钮，选择会记住；问题涉及高级字段时自动切到专业模式'],
+    ]),
+    card('文本与指令', [
+      ['text', '成对数组：[正文, code, 正文, code, …]'],
+      ['\'', '用单引号分隔分词块，code 与正文块一一对应'],
+      ['#(fcl,0) / #(bcl,0)', '文字前景 / 背景色，0–15'],
+      ['#(stc,x) / #(sts,x)', '逐字速度 / 句停顿（毫秒）'],
+      ['#(stl,x)', '固定该行对齐方式（l / m / r）'],
+      ['#(cls)', '清屏，准备下一页'],
+      ['#(fbk,…)', '回溯已显示的段落'],
+      ['#(sgm,N)', '触发第 N 个小游戏'],
+      ['#(doc,…)', '弹出文档'],
+      ['#(get,id)', '获得道具'],
+      ['#(msc,N)', '切换背景音乐（0 = 停止）'],
+      ['#(ach,id)', '解锁成就（id 见「成就」标签页；重演 / 回想重放不会重复解锁）'],
+      ['#(clk,x)', '轮回表盘动画：x > 0 从（当前轮回 - x）顺时针转到当前；x < 0 从当前逆时针转到（当前 + x）；0 直接显示；#(clk,c) 收起表盘'],
+      ['图形指令', '正文里的 #(…) / @(…) 自动显示为紧凑图形令牌；点击令牌可在原地切换类型并编辑参数（✓ / Enter / Esc / 点击别处完成），工具栏 ＋ 或正文里手动输入半角 #（包括中文输入法）都会在光标处插入指令并立刻打开类型与参数选择，指令后缺少空格会显示警告；手动输入或粘贴完整指令会自动转换，光标紧邻令牌时按 Backspace / Delete 删除。函数编辑时按 Backspace 会放弃并恢复原文；条件文字表达式在图形编辑上方并双向同步，图形编辑采用 Scratch 式拼接，支持分组 / 拆组；剧情 effects 与消耗品效果均使用 Scratch 风格积木编辑，无值操作不显示值控件。'],
+      ['parameter', '单独的 parameter 块会被替换成节点 parameter 变量值'],
+    ]),
+    card('整段输入 / 自动分行', [
+      ['整段输入…', '粘贴一段文字，自动切句 / 拆行，实时预览后写入 text'],
+      ['单句视图', '逐段显示分词 / 拼音逐块配对预览：单击预览块改拼音，点 ✎ 展开原文与拼音编辑'],
+      ['整段视图', '把当前 text 拼成可读段落编辑，点「应用并自动分行」写回'],
+      ['过长再分', '超过指定字数时优先在逗号 / 顿号 / 分号处再拆行'],
+    ]),
+    card('校验与跳转', [
+      ['问题页', '按错误 / 警告筛选，点击任意条目直接定位到节点、段落和字段'],
+      ['节点徽标', '卡片右上角显示该节点的错误 / 警告数量'],
+      ['自动校验', '编辑后约 0.3 秒自动校验，也可点顶栏「校验」立即刷新'],
+      ['画布菜单', '搜索节点 / 自动整理 / 清除位置 / 自动布局 / 小地图开关 / 展开折叠'],
+      ['折叠节点', '节点标题栏右侧箭头可折叠分支：无法从其他可见节点到达的子节点会一并隐藏；工具栏「展开折叠」可全部恢复'],
+      ['双击画布', '在鼠标位置新增节点；拖节点右侧圆点可连线'],
+    ]),
+    card('面板与层级', [
+      ['检查器目录', '选中分区会自动展开该分区并收起其他分区；滚动时目录自动高亮'],
+      ['折叠标志', '目录 / 分区 / 随机正文统一使用直角 > 形折叠标志，展开时旋转 90°'],
+      ['标签拖拽', '拖动标签页可单独拖出成浮动窗口或停靠到左 / 右 / 底部；拖出后不在当前标签栏显示，可从「视图」菜单随时切换回来'],
+      ['标题栏拖拽', '拖动面板标题栏可停靠到左 / 右 / 底 / 中间区域或浮动；靠近边缘出现吸附区，双击恢复默认'],
+      ['视图菜单', '标签栏右侧「视图」菜单列出全部面板及所在位置，可切换面板或用 ⇤ 一键放回标签栏'],
+      ['浮动窗口', '拖出为浮动窗口后可拖动标题栏移动，拖拽四周 / 四角（含右下角）调整大小，点击自动置前'],
+      ['分屏器', '拖动面板之间的分屏条调整宽度 / 高度，双击恢复默认'],
+      ['面板按钮', '标题栏右侧按钮可一键浮动 / 放回标签栏 / 停靠回默认'],
+    ]),
+  );
+  openModal({
+    title: '帮助 · 快捷键与格式说明',
+    body,
+    wide: true,
+    buttons: [el('button', { class: 'btn primary', on: { click: closeModal } }, '知道了')],
+  });
+}
+
+/* --------------------------------------------------------- pinyin helpers */
+
+async function fetchJSON(url, options = {}) {
+  if (url === '/api/pinyin' && state.staticMode) {
+    const body = options.body && typeof options.body === 'string' ? JSON.parse(options.body) : (options.body || {});
+    return await staticPinyinRequest(body);
+  }
+  const isPinyin = url === '/api/pinyin';
+  let endActivity = null;
+  let prevStatus = '';
+  if (isPinyin) {
+    prevStatus = $('#statusText') ? $('#statusText').textContent : '';
+    endActivity = beginActivity('正在生成分词 / 拼音…');
+  }
+  try {
+    const init = { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } };
+    if (options.body && typeof options.body !== 'string') init.body = JSON.stringify(options.body);
+    const res = await fetch(url, init);
+    let data;
+    try { data = await res.json(); } catch (e) { throw new Error(`服务器响应异常（HTTP ${res.status}）`); }
+    if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  } finally {
+    if (endActivity) {
+      endActivity();
+      if (!statusActivityCount && prevStatus) setStatus(prevStatus);
+    }
+  }
+}
+
+let activeTokenChipEdit = null;
+
+function buildTokenChips(raw, code) {
+  const parts = rawParts(raw);
+  const codeTokens = codeTokenList(code);
+  const chips = el('div', { class: 'token-chips' });
+  let ti = 0;
+  for (const part of parts) {
+    if (part.type === 'dir') {
+      const chip = el('div', { class: 'token-pair dir', title: '指令' });
+      chip.append(el('span', { class: 'tp-char' }, part.raw.trim()), el('span', { class: 'tp-py' }, 'dir'));
+      chips.append(chip);
+      continue;
+    }
+    for (const rawT of textTokensInPart(part.raw)) {
+      const py = codeTokens[ti] !== undefined ? codeTokens[ti] : '';
+      const chip = el('div', { class: 'token-pair' + (py === '' ? ' empty-py' : ''), title: rawT ? `正文块 ${ti + 1}（点击修改拼音）` : '空块（点击修改拼音）', dataset: { tokenIndex: String(ti) } });
+      chip.append(el('span', { class: 'tp-char' }, rawT || '∅'), el('span', { class: 'tp-py' }, py || '∅'));
+      chips.append(chip);
+      ti++;
+    }
+  }
+  if (codeTokens.length > ti) {
+    for (let k = ti; k < codeTokens.length; k++) {
+      const chip = el('div', { class: 'token-pair empty-py', title: `多出来的拼音块 ${k + 1}（点击修改拼音）`, style: { borderColor: 'var(--vs-warning)', background: 'var(--vs-warning-bg)' }, dataset: { tokenIndex: String(k) } });
+      chip.append(el('span', { class: 'tp-char' }, '—'), el('span', { class: 'tp-py', style: { color: 'var(--vs-warning)' } }, codeTokens[k] || '∅'));
+      chips.append(chip);
+    }
+  }
+  return chips;
+}
+
+function renderTokenSegmentCard(seg, isEditing, opts = {}) {
+  const card = el('div', { class: 'token-seg' + (isEditing ? ' editing' : '') });
+  if (opts.cardId) card.id = opts.cardId;
+  const getRaw = () => String(seg.arr[seg.rawIndex] ?? '');
+  const getCode = () => String(seg.arr[seg.codeIndex] ?? '');
+  const notifyChange = () => {
+    if (typeof opts.onChange === 'function') opts.onChange();
+    else { markDirty(); scheduleTreeRender(); scheduleValidate(); }
+    syncInspectorIfSelected(seg.nodeId);
+  };
+
+  const header = el('div', { class: 'token-seg-head' });
+  if (opts.numberLabel !== undefined && opts.numberLabel !== null) {
+    header.append(el('span', { class: 'idx-badge s-idx' }, String(opts.numberLabel)));
+  }
+  if (opts.kindText) header.append(el('span', { class: 's-kind' }, opts.kindText));
+  if (opts.headerTitle) header.append(el('span', { class: 'token-seg-title' }, opts.headerTitle));
+  header.append(el('span', { class: 'spacer' }));
+  for (const action of (opts.actions || [])) header.append(action);
+  const previewBox = el('div', { class: 'token-seg-preview' });
+  const editBtn = el('button', {
+    class: 'token-edit-icon' + (isEditing ? ' active' : ''),
+    type: 'button',
+    title: isEditing ? '收起编辑' : '编辑这一段的原文与拼音',
+    'aria-label': isEditing ? '收起编辑' : '编辑这一段的原文与拼音',
+    'aria-expanded': isEditing ? 'true' : 'false',
+  }, '✎');
+  editBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (opts.onToggleEdit) opts.onToggleEdit();
+  });
+  card.append(header, el('div', { class: 'token-seg-preview-row' }, previewBox, editBtn));
+
+  const stats = el('div', { class: 'token-stats token-seg-stats' });
+  card.append(stats);
+
+  const updateStatsDOM = () => {
+    const r = getRaw(), c = getCode();
+    const st = tokenStats(r, c);
+    stats.textContent = '';
+    stats.append(
+      el('span', null, `正文块 ${st.rawCount}`),
+      el('span', null, `拼音块 ${st.codeCount}`),
+      el('span', null, `指令 ${(r.match(/[#@]\([^)]*\)/g) || []).length}`),
+      st.rawCount === 0 ? el('span', null, '（这行没有正文）')
+        : (st.mismatch ? el('span', { class: 'token-mismatch', style: { margin: '0' } }, '⚠ 正文块与拼音块数量不一致，游戏会按顺序配对并给缺少的补空格') : el('span', { style: { color: 'var(--vs-success)' } }, '✓ 块数对齐')),
+    );
+  };
+
+  let rawArea = null;
+  let codeArea = null;
+
+  const startChipEdit = (chip, idx) => {
+    if (activeTokenChipEdit) {
+      if (activeTokenChipEdit.chip === chip) {
+        activeTokenChipEdit.input.focus();
+        return;
+      }
+      activeTokenChipEdit.finish(true);
+    }
+    const pyHost = chip.querySelector('.tp-py');
+    if (!pyHost || pyHost.querySelector('input')) return;
+    const originalCode = getCode();
+    const originalPy = codeTokenList(originalCode)[idx] ?? '';
+    const input = el('input', {
+      class: 'token-py-input',
+      type: 'text',
+      value: originalPy,
+      placeholder: '拼音',
+      spellcheck: 'false',
+      'aria-label': `第 ${idx + 1} 块拼音`,
+    });
+    pyHost.textContent = '';
+    pyHost.append(input);
+    chip.classList.add('editing-py');
+    input.focus();
+    input.select();
+    let done = false;
+    let changed = false;
+    const writeValue = (value) => {
+      const rawNow = flattenRawTokens(getRaw());
+      const toks = codeTokenList(getCode());
+      while (toks.length < Math.max(rawNow.length, idx + 1)) toks.push('');
+      toks[idx] = value;
+      let newCode = toks.join("'");
+      if (rawNow.length === 0 && toks.length === 1 && toks[0] === '') newCode = '';
+      seg.arr[seg.codeIndex] = newCode;
+      if (codeArea) codeArea.value = newCode;
+      updateStatsDOM();
+    };
+    const finish = (commit) => {
+      if (done) return;
+      done = true;
+      if (activeTokenChipEdit && activeTokenChipEdit.chip === chip) activeTokenChipEdit = null;
+      chip.classList.remove('editing-py');
+      if (!commit) {
+        seg.arr[seg.codeIndex] = originalCode;
+        if (codeArea) codeArea.value = originalCode;
+        updateStatsDOM();
+      } else if (changed) {
+        notifyChange();
+      }
+      const finalPy = codeTokenList(getCode())[idx] ?? '';
+      pyHost.textContent = finalPy || '∅';
+      chip.classList.toggle('empty-py', finalPy === '');
+    };
+    input.addEventListener('input', () => {
+      changed = input.value !== originalPy;
+      writeValue(input.value);
+    });
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
+      else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    });
+    input.addEventListener('blur', () => finish(true));
+    activeTokenChipEdit = { chip, input, finish };
+  };
+
+  const renderPreviewDOM = () => {
+    if (activeTokenChipEdit && previewBox.contains(activeTokenChipEdit.chip)) {
+      activeTokenChipEdit.finish(true);
+    }
+    updateStatsDOM();
+    const r = getRaw();
+    const st = tokenStats(r, getCode());
+    previewBox.textContent = '';
+    const chips = buildTokenChips(r, getCode());
+    if (!chips.childNodes.length) {
+      previewBox.append(el('div', { class: 'empty-list' }, '这一行没有正文块（可能只有指令或为空行）。'));
+    } else {
+      chips.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        if (e.target.closest('input')) return;
+        const chip = e.target.closest('.token-pair');
+        if (!chip || chip.classList.contains('dir')) return;
+        const idx = Number(chip.dataset.tokenIndex);
+        if (!Number.isInteger(idx)) return;
+        e.preventDefault();
+        startChipEdit(chip, idx);
+      });
+      previewBox.append(
+        el('div', { class: 'muted small token-preview-label' }, `逐块配对预览（共 ${st.rawCount} 个正文块）`),
+        chips,
+      );
+    }
+  };
+
+  if (isEditing) {
+    const editor = el('div', { class: 'token-seg-editor' });
+
+    const toolbar = el('div', { class: 'row gap wrap', style: { marginBottom: '10px' } });
+    const btnReflow = el('button', { class: 'btn primary small', type: 'button' }, '重新分词 + 拼音');
+    const btnCode = el('button', { class: 'btn small', type: 'button' }, '按原分词生成拼音');
+    const btnClose = el('button', { class: 'btn small', type: 'button' }, '收起');
+    btnClose.addEventListener('click', () => { if (opts.onToggleEdit) opts.onToggleEdit(); });
+    const applyPinyin = async (mode, okText) => {
+      try {
+        const res = await fetchJSON('/api/pinyin', { method: 'POST', body: { mode, raw: getRaw() } });
+        seg.arr[seg.rawIndex] = res.raw;
+        seg.arr[seg.codeIndex] = res.code;
+        if (rawArea) {
+          rawArea.value = res.raw;
+          rawArea._richEditor?.refresh();
+        }
+        if (codeArea) codeArea.value = res.code;
+        renderPreviewDOM();
+        notifyChange();
+        toast(`${okText}（${seg.nodeId} · ${seg.label}）`, 'ok');
+      } catch (err) { toast(`生成失败：${err.message}`, 'err'); }
+    };
+    btnReflow.addEventListener('click', () => applyPinyin('reflow', '已重新分词并生成拼音'));
+    btnCode.addEventListener('click', () => applyPinyin('code', '已按原分词生成拼音'));
+    toolbar.append(btnReflow, btnCode, btnClose);
+    editor.append(toolbar);
+
+    const rawField = el('div', { class: 'field' });
+    rawField.append(el('label', null, '原文 raw（含指令与单引号分词）'));
+    rawArea = el('textarea', { class: 'raw-input', rows: 4, spellcheck: 'false', style: { width: '100%' } });
+    rawArea.value = getRaw();
+    const rawEditor = createRichTextarea(rawArea, { className: 'token-rich' });
+    rawField.append(rawEditor, buildDirectiveBar(rawArea, () => {}, getNode(seg.nodeId)?.parameter));
+    editor.append(rawField);
+
+    const codeField = el('div', { class: 'field' });
+    codeField.append(el('label', null, '拼音 code（单引号分隔，与正文块按顺序对应）'));
+    codeArea = el('textarea', { class: 'code-input', rows: 3, spellcheck: 'false', style: { width: '100%' } });
+    codeArea.value = getCode();
+    codeField.append(codeArea);
+    editor.append(codeField);
+
+    rawArea.addEventListener('input', () => {
+      seg.arr[seg.rawIndex] = rawArea.value;
+      if (seg.arr.length <= seg.codeIndex) seg.arr[seg.codeIndex] = '';
+      renderPreviewDOM();
+      notifyChange();
+    });
+    codeArea.addEventListener('input', () => {
+      seg.arr[seg.codeIndex] = codeArea.value;
+      renderPreviewDOM();
+      notifyChange();
+    });
+
+    card.append(editor);
+  }
+
+  renderPreviewDOM();
+  return card;
+}
+
+function syncInspectorIfSelected(nodeId) {
+  if (state.selectedId === nodeId && state.activePanel === 'tree') {
+    // 不重绘整个检查器以免丢失其它焦点，只安排刷新树
+  }
+  if (state.selectedId === nodeId) {
+    // 下次切回树时 renderInspector 会拿最新数据
+  }
+}
+
+/* --------------------------------------------------------- tabs */
+
+const DOCK_PANELS = {
+  tree: { title: '剧情树', def: 'center', tab: true },
+  items: { title: '道具管理', def: 'center', tab: true },
+  music: { title: '音乐曲库', def: 'center', tab: true },
+  achievements: { title: '成就', def: 'center', tab: true },
+  variables: { title: '变量管理', def: 'center', tab: true },
+  issues: { title: '问题与校验', def: 'center', tab: true },
+  inspector: { title: '检查器', def: 'right', tab: true },
+};
+const DOCK_ZONES = ['center', 'left', 'right', 'bottom', 'float'];
+const DOCK_ZONE_LABELS = { center: '标签页', left: '左侧', right: '右侧', bottom: '底部', float: '浮动' };
+const DOCK_DEFAULT_WIDTHS = { left: 300, right: 640, bottom: 220 };
+const DOCK_FLOAT_MIN_W = 260;
+const DOCK_FLOAT_MIN_H = 180;
+
+function defaultDockState() {
+  const panels = {};
+  for (const [id, def] of Object.entries(DOCK_PANELS)) panels[id] = def.def;
+  return {
+    panels,
+    activeCenter: 'tree',
+    activePanel: 'tree',
+    tabOrder: Object.keys(DOCK_PANELS).filter(id => DOCK_PANELS[id].tab),
+    widths: { ...DOCK_DEFAULT_WIDTHS },
+    floats: {},
+  };
+}
+
+function loadDockState() {
+  const base = defaultDockState();
+  try {
+    const raw = localStorage.getItem('plotEditorDock');
+    if (!raw) return base;
+    const obj = JSON.parse(raw);
+    if (!obj || typeof obj !== 'object') return base;
+    if (obj.panels && typeof obj.panels === 'object') {
+      for (const id of Object.keys(DOCK_PANELS)) {
+        if (DOCK_ZONES.includes(obj.panels[id])) base.panels[id] = obj.panels[id];
+      }
+    }
+    if (obj.widths && typeof obj.widths === 'object') {
+      for (const key of ['left', 'right', 'bottom']) {
+        const n = Number(obj.widths[key]);
+        if (Number.isFinite(n)) base.widths[key] = n;
+      }
+    }
+    if (obj.floats && typeof obj.floats === 'object') base.floats = obj.floats;
+    if (obj.activeCenter && DOCK_PANELS[obj.activeCenter] && DOCK_PANELS[obj.activeCenter].tab) {
+      base.activeCenter = obj.activeCenter;
+    }
+    if (obj.activePanel && DOCK_PANELS[obj.activePanel]) base.activePanel = obj.activePanel;
+    if (Array.isArray(obj.tabOrder)) {
+      const order = [];
+      for (const id of obj.tabOrder) {
+        if (DOCK_PANELS[id] && DOCK_PANELS[id].tab && !order.includes(id)) order.push(id);
+      }
+      for (const id of base.tabOrder) if (!order.includes(id)) order.push(id);
+      base.tabOrder = order;
+    }
+    base.widths.left = clamp(base.widths.left, 200, 520);
+    base.widths.right = clamp(base.widths.right, 320, 900);
+    base.widths.bottom = clamp(base.widths.bottom, 120, 480);
+  } catch (e) { /* ignore broken dock state */ }
+  return base;
+}
+
+function saveDockState() {
+  if (state.dock && state.activePanel) state.dock.activePanel = state.activePanel;
+  try { localStorage.setItem('plotEditorDock', JSON.stringify(state.dock)); } catch (e) { /* ignore */ }
+}
+
+function dockPanelEl(id) {
+  return document.querySelector(`.dock-panel[data-panel="${id}"]`);
+}
+
+function panelZone(id) {
+  const z = state.dock && state.dock.panels ? state.dock.panels[id] : '';
+  return DOCK_ZONES.includes(z) ? z : DOCK_PANELS[id].def;
+}
+
+function panelShown(id) {
+  if (!DOCK_PANELS[id]) return false;
+  if (!state.dock) return true;
+  return panelZone(id) !== 'center' || state.dock.activeCenter === id;
+}
+
+/* --------------------------------------------------------- per-panel zoom */
+
+const PANEL_ZOOM_KEY = 'plotEditorPanelZoom';
+const PANEL_ZOOM_MIN = 0.5;
+const PANEL_ZOOM_MAX = 2.0;
+const PANEL_ZOOM_STEP = 0.1;
+
+function loadPanelZoom() {
+  const out = {};
+  try {
+    const raw = JSON.parse(localStorage.getItem(PANEL_ZOOM_KEY) || '{}');
+    if (raw && typeof raw === 'object') {
+      for (const id of Object.keys(DOCK_PANELS)) {
+        const n = Number(raw[id]);
+        if (Number.isFinite(n)) out[id] = clamp(Math.round(n * 100) / 100, PANEL_ZOOM_MIN, PANEL_ZOOM_MAX);
+      }
+    }
+  } catch (e) { /* ignore broken zoom state */ }
+  return out;
+}
+
+function savePanelZoom() {
+  try { localStorage.setItem(PANEL_ZOOM_KEY, JSON.stringify(state.panelZoom || {})); } catch (e) { /* ignore */ }
+}
+
+function getPanelZoom(id) {
+  if (id === 'tree') return clamp(Number(state.view.k) || 1, 0.12, 2.6);
+  const z = Number(state.panelZoom && state.panelZoom[id]);
+  return clamp(Number.isFinite(z) && z > 0 ? z : 1, PANEL_ZOOM_MIN, PANEL_ZOOM_MAX);
+}
+
+function activeZoomPanelId() {
+  const cur = state.activePanel || state.activeTab || (state.dock && state.dock.activeCenter) || 'tree';
+  return DOCK_PANELS[cur] ? cur : 'tree';
+}
+
+function updatePanelZoomUI() {
+  const label = $('#panelZoomLabel');
+  if (!label) return;
+  const id = activeZoomPanelId();
+  const z = getPanelZoom(id);
+  setTextIfChanged(label, `${Math.round(z * 100)}%`);
+  const host = label.closest('.status-zoom');
+  if (host) host.title = `${DOCK_PANELS[id] ? DOCK_PANELS[id].title : ''}缩放（Ctrl+滚轮 / Ctrl+加减号，Ctrl+0 重置）`;
+}
+
+function applyPanelZoom(id) {
+  if (id === 'tree') { updatePanelZoomUI(); return; }
+  const panel = dockPanelEl(id);
+  const wrap = panel ? panel.querySelector(':scope > .panel-zoom-content') : null;
+  if (wrap) {
+    const z = getPanelZoom(id);
+    wrap.style.zoom = Math.abs(z - 1) < 0.001 ? '' : String(z);
+  }
+  updatePanelZoomUI();
+}
+
+function setPanelZoom(id, value, opts = {}) {
+  if (!DOCK_PANELS[id]) return;
+  if (id === 'tree') {
+    zoomTreeTo(value);
+    updatePanelZoomUI();
+    return;
+  }
+  const z = clamp(Math.round(value * 100) / 100, PANEL_ZOOM_MIN, PANEL_ZOOM_MAX);
+  state.panelZoom[id] = z;
+  applyPanelZoom(id);
+  savePanelZoom();
+  if (!opts.silent) setStatus(`${DOCK_PANELS[id].title} 缩放 ${Math.round(z * 100)}%`);
+}
+
+function adjustPanelZoom(id, delta) {
+  if (!DOCK_PANELS[id]) return;
+  if (id === 'tree') {
+    const cur = state.view.k || 1;
+    zoomTreeTo(Math.round((cur + delta) * 100) / 100);
+    updatePanelZoomUI();
+    return;
+  }
+  setPanelZoom(id, getPanelZoom(id) + delta);
+}
+
+function resetPanelZoom(id) {
+  if (!DOCK_PANELS[id]) return;
+  if (id === 'tree') { zoomTreeTo(1); updatePanelZoomUI(); return; }
+  setPanelZoom(id, 1);
+}
+
+function initPanelZoom() {
+  state.panelZoom = loadPanelZoom();
+  for (const id of Object.keys(DOCK_PANELS)) {
+    if (id === 'tree') continue;
+    const panel = dockPanelEl(id);
+    if (!panel) continue;
+    let wrap = panel.querySelector(':scope > .panel-zoom-content');
+    if (!wrap) {
+      wrap = el('div', { class: 'panel-zoom-content' });
+      const children = Array.from(panel.children).filter(c => !c.classList.contains('panel-titlebar') && !c.classList.contains('panel-float-resize'));
+      for (const child of children) wrap.append(child);
+      panel.append(wrap);
+    }
+    applyPanelZoom(id);
+    panel.addEventListener('wheel', (e) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      adjustPanelZoom(id, e.deltaY < 0 ? PANEL_ZOOM_STEP : -PANEL_ZOOM_STEP);
+    }, { passive: false });
+  }
+  const treePanel = dockPanelEl('tree');
+  if (treePanel) {
+    treePanel.addEventListener('wheel', (e) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.target.closest && e.target.closest('#treeViewport')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      adjustPanelZoom('tree', e.deltaY < 0 ? PANEL_ZOOM_STEP : -PANEL_ZOOM_STEP);
+    }, { passive: false });
+  }
+  const zoomOut = $('#btnStatusZoomOut');
+  const zoomIn = $('#btnStatusZoomIn');
+  const zoomReset = $('#btnStatusZoomReset');
+  if (zoomOut) zoomOut.addEventListener('click', () => adjustPanelZoom(activeZoomPanelId(), -PANEL_ZOOM_STEP));
+  if (zoomIn) zoomIn.addEventListener('click', () => adjustPanelZoom(activeZoomPanelId(), PANEL_ZOOM_STEP));
+  if (zoomReset) zoomReset.addEventListener('click', () => resetPanelZoom(activeZoomPanelId()));
+  updatePanelZoomUI();
+}
+
+function ensureFloatRect(id, el) {
+  const floats = state.dock.floats || (state.dock.floats = {});
+  const saved = floats[id];
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const r = el ? el.getBoundingClientRect() : { width: 0, height: 0 };
+  const w = clamp(Number(saved && saved.width) || Math.max(360, Math.round(r.width) || 560), DOCK_FLOAT_MIN_W, Math.max(DOCK_FLOAT_MIN_W, vw - 20));
+  const h = clamp(Number(saved && saved.height) || Math.max(240, Math.round(r.height) || 460), DOCK_FLOAT_MIN_H, Math.max(DOCK_FLOAT_MIN_H, vh - 20));
+  const left = Number.isFinite(Number(saved && saved.left)) ? Number(saved.left) : Math.round((vw - w) / 2);
+  const top = Number.isFinite(Number(saved && saved.top)) ? Number(saved.top) : Math.round((vh - h) / 2);
+  const rect = {
+    left: Math.round(clamp(left, 0, Math.max(0, vw - w))),
+    top: Math.round(clamp(top, 0, Math.max(0, vh - h))),
+    width: Math.round(w),
+    height: Math.round(h),
+  };
+  floats[id] = rect;
+  return rect;
+}
+
+function ensureFloatHandles(panel) {
+  if (panel.querySelector('.panel-float-resize')) return;
+  for (const dir of ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']) {
+    panel.append(el('div', { class: `panel-float-resize dir-${dir}`, dataset: { resizeDir: dir }, title: '拖动调整浮动窗口大小' }));
+  }
+}
+
+function raiseFloating(panel) {
+  if (!panel || panelZone(panel.dataset.panel) !== 'float') return;
+  const others = $$('.dock-panel.floating').filter(p => p !== panel);
+  let z = 100;
+  for (const p of others) {
+    z += 1;
+    p.style.zIndex = String(z);
+  }
+  panel.style.zIndex = String(z + 1);
+}
+
+function updateActivePanelStyles() {
+  for (const id of Object.keys(DOCK_PANELS)) {
+    const panel = dockPanelEl(id);
+    if (panel) panel.classList.toggle('is-active-panel', state.activePanel === id);
+  }
+}
+
+function renderViewsMenu() {
+  const menu = $('#viewsMenu');
+  if (!menu || !state.dock) return;
+  const frag = document.createDocumentFragment();
+  for (const [id, def] of Object.entries(DOCK_PANELS)) {
+    const zone = panelZone(id);
+    const active = state.activePanel === id && (zone !== 'center' || state.dock.activeCenter === id);
+    const row = el('div', { class: `menu-item view-item${active ? ' is-active' : ''}`, role: 'menuitem', dataset: { panel: id } },
+      el('span', { class: 'mi-icon' }, active ? '●' : '○'),
+      el('span', { class: 'view-item-name' }, def.title),
+      el('span', { class: 'view-item-zone' }, DOCK_ZONE_LABELS[zone] || ''),
+      zone !== 'center' ? el('button', { class: 'view-return-btn', type: 'button', title: '放回标签栏' }, '⇤') : null,
+    );
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('.view-return-btn')) {
+        e.stopPropagation();
+        closeMenus();
+        setPanelDock(id, 'center');
+        return;
+      }
+      closeMenus();
+      switchTab(id);
+    });
+    frag.append(row);
+  }
+  menu.replaceChildren(frag);
+}
+
+function flashPanel(panel) {
+  if (!panel) return;
+  panel.classList.remove('panel-focus-flash');
+  void panel.offsetWidth;
+  panel.classList.add('panel-focus-flash');
+  setTimeout(() => panel.classList.remove('panel-focus-flash'), 750);
+}
+
+function applyTabOrder() {
+  const tabsBar = $('#tabs');
+  if (!tabsBar || !state.dock) return;
+  const order = Array.isArray(state.dock.tabOrder) ? state.dock.tabOrder : [];
+  const viewWrap = tabsBar.querySelector('.tab-view-wrap');
+  for (const id of order) {
+    const btn = tabsBar.querySelector(`.tab[data-tab="${id}"]`);
+    if (btn) tabsBar.insertBefore(btn, viewWrap || null);
+  }
+}
+
+function applyDockLayout() {
+  if (!state.dock) state.dock = defaultDockState();
+  applyTabOrder();
+  const root = $('#dockRoot');
+  const centerHost = $('#centerHost');
+  const leftArea = $('#dockLeft');
+  const rightArea = $('#dockRight');
+  const bottomArea = $('#dockBottom');
+  const centerEmpty = $('#dockCenterEmpty');
+  const tabsBar = $('#tabs');
+  if (!root || !centerHost || !leftArea || !rightArea || !bottomArea) return;
+  const areas = { left: leftArea, right: rightArea, bottom: bottomArea };
+  for (const id of Object.keys(DOCK_PANELS)) {
+    const panel = dockPanelEl(id);
+    if (!panel) continue;
+    const zone = panelZone(id);
+    panel.dataset.dock = zone;
+    if (zone === 'center') {
+      if (panel.parentElement !== centerHost) centerHost.insertBefore(panel, centerEmpty || null);
+      panel.classList.remove('floating');
+      panel.style.left = ''; panel.style.top = ''; panel.style.width = ''; panel.style.height = ''; panel.style.zIndex = '';
+    } else if (zone === 'float') {
+      if (panel.parentElement !== document.body) document.body.append(panel);
+      panel.classList.add('floating');
+      ensureFloatHandles(panel);
+      const rect = ensureFloatRect(id, panel);
+      panel.style.left = `${rect.left}px`;
+      panel.style.top = `${rect.top}px`;
+      panel.style.width = `${rect.width}px`;
+      panel.style.height = `${rect.height}px`;
+      if (!panel.style.zIndex) panel.style.zIndex = '100';
+    } else {
+      const area = areas[zone];
+      if (panel.parentElement !== area) area.append(panel);
+      panel.classList.remove('floating');
+      panel.style.left = ''; panel.style.top = ''; panel.style.width = ''; panel.style.height = ''; panel.style.zIndex = '';
+    }
+    const tag = panel.querySelector('[data-dock-tag]');
+    if (tag) tag.textContent = DOCK_ZONE_LABELS[zone] || '';
+    const floatBtn = panel.querySelector('[data-panel-action="float"]');
+    if (floatBtn) floatBtn.title = zone === 'float' ? '停靠回默认位置' : '浮动窗口';
+    const tabBtn = panel.querySelector('[data-panel-action="tab"]');
+    if (tabBtn) tabBtn.title = zone === 'center' ? '已在标签栏' : '放回标签栏';
+  }
+  const zones = Object.keys(DOCK_PANELS).map(panelZone);
+  const hasLeft = zones.includes('left');
+  const hasRight = zones.includes('right');
+  const hasBottom = zones.includes('bottom');
+  leftArea.classList.toggle('hidden', !hasLeft);
+  $('#dockLeftSplit')?.classList.toggle('hidden', !hasLeft);
+  rightArea.classList.toggle('hidden', !hasRight);
+  $('#dockRightSplit')?.classList.toggle('hidden', !hasRight);
+  bottomArea.classList.toggle('hidden', !hasBottom);
+  $('#dockBottomSplit')?.classList.toggle('hidden', !hasBottom);
+  root.style.setProperty('--dock-left-w', `${Math.round(state.dock.widths.left)}px`);
+  root.style.setProperty('--dock-right-w', `${Math.round(state.dock.widths.right)}px`);
+  root.style.setProperty('--dock-bottom-h', `${Math.round(state.dock.widths.bottom)}px`);
+  let active = state.dock.activeCenter;
+  if (!active || !DOCK_PANELS[active] || !DOCK_PANELS[active].tab || panelZone(active) !== 'center') {
+    active = Object.keys(DOCK_PANELS).find(id => DOCK_PANELS[id].tab && panelZone(id) === 'center') || null;
+    state.dock.activeCenter = active;
+  }
+  state.activeTab = active || null;
+  if (!state.activePanel || !DOCK_PANELS[state.activePanel]
+      || (panelZone(state.activePanel) === 'center' && state.activePanel !== active)) {
+    state.activePanel = active || Object.keys(DOCK_PANELS).find(id => panelZone(id) !== 'center') || null;
+  }
+  for (const btn of $$('#tabs .tab')) {
+    const tab = btn.dataset.tab;
+    const inCenter = DOCK_PANELS[tab] && panelZone(tab) === 'center';
+    btn.classList.toggle('hidden', !inCenter);
+    btn.classList.toggle('active', inCenter && tab === active);
+  }
+  if (tabsBar) tabsBar.classList.remove('hidden');
+  for (const id of Object.keys(DOCK_PANELS)) {
+    const view = dockPanelEl(id);
+    if (!view) continue;
+    if (panelZone(id) === 'center') view.classList.toggle('active', id === active);
+    else view.classList.remove('active');
+    view.classList.toggle('is-active-panel', state.activePanel === id);
+  }
+  if (centerEmpty) centerEmpty.classList.toggle('hidden', !!active);
+  renderViewsMenu();
+  updatePanelZoomUI();
+  requestAnimationFrame(() => {
+    if (state.loaded) {
+      refreshViewportSize();
+      scheduleMinimapRender();
+    }
+  });
+}
+
+function refreshTabContent(tab) {
+  if (tab === 'tree') {
+    if (state.selectedId && getNode(state.selectedId)) renderInspector();
+    renderTree();
+  } else if (tab === 'items') {
+    renderItemsView();
+  } else if (tab === 'music') {
+    renderMusicView();
+  } else if (tab === 'achievements') {
+    renderAchievementsView();
+  } else if (tab === 'variables') {
+    const { byName } = analyzeVariables();
+    if (!state.varsSelected || !byName.has(state.varsSelected)) {
+      state.varsSelected = [...byName.keys()].sort()[0] || null;
+    }
+    refreshVarsView();
+  } else if (tab === 'issues') {
+    validateAll();
+    renderIssues();
+  } else if (tab === 'inspector') {
+    renderInspector();
+  }
+}
+
+function setPanelDock(id, zone, opts = {}) {
+  if (!DOCK_PANELS[id] || !DOCK_ZONES.includes(zone)) return;
+  if (!state.dock) state.dock = defaultDockState();
+  const prevZone = panelZone(id);
+  const prevActiveCenter = state.dock.activeCenter;
+  if (zone === 'float' && prevZone !== 'float') {
+    const panel = dockPanelEl(id);
+    const r = panel ? panel.getBoundingClientRect() : null;
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const maxW = Math.max(DOCK_FLOAT_MIN_W, vw - 20);
+    const maxH = Math.max(DOCK_FLOAT_MIN_H, vh - 20);
+    const saved = state.dock.floats && state.dock.floats[id];
+    const defW = clamp(Math.round((r && r.width) || 560), 420, Math.min(760, maxW));
+    const defH = clamp(Math.round((r && r.height) || 460), 260, Math.min(720, maxH));
+    const w = Math.round(clamp(Number(saved && saved.width) || defW, DOCK_FLOAT_MIN_W, maxW));
+    const h = Math.round(clamp(Number(saved && saved.height) || defH, DOCK_FLOAT_MIN_H, maxH));
+    const anchor = opts.anchor;
+    let left, top;
+    if (anchor) {
+      left = Math.round(clamp(anchor.x - Math.min(140, w * 0.35), 0, Math.max(0, vw - w)));
+      top = Math.round(clamp(anchor.y - 14, 0, Math.max(0, vh - h)));
+    } else if (saved && Number.isFinite(Number(saved.left)) && Number.isFinite(Number(saved.top))) {
+      left = Math.round(clamp(Number(saved.left), 0, Math.max(0, vw - w)));
+      top = Math.round(clamp(Number(saved.top), 0, Math.max(0, vh - h)));
+    } else {
+      left = Math.round(Math.max(0, (vw - w) * 0.5));
+      top = Math.round(Math.max(0, (vh - h) * 0.35));
+    }
+    state.dock.floats[id] = { left, top, width: w, height: h };
+  }
+  state.dock.panels[id] = zone;
+  if (zone === 'center' && DOCK_PANELS[id].tab) {
+    state.dock.activeCenter = id;
+    state.activeTab = id;
+    state.activePanel = id;
+  } else if (opts.activate !== false) {
+    state.activePanel = id;
+  }
+  applyDockLayout();
+  saveDockState();
+  if (!opts.silent) {
+    refreshTabContent(id);
+    if (state.dock.activeCenter && state.dock.activeCenter !== id && state.dock.activeCenter !== prevActiveCenter) {
+      refreshTabContent(state.dock.activeCenter);
+    }
+    if (zone === 'float') {
+      const panel = dockPanelEl(id);
+      if (panel) raiseFloating(panel);
+    }
+  }
+}
+
+function resetPanelDock(id) {
+  setPanelDock(id, DOCK_PANELS[id].def);
+}
+
+function switchTab(tab) {
+  if (!DOCK_PANELS[tab] || !DOCK_PANELS[tab].tab) return;
+  if (!state.dock) state.dock = loadDockState();
+  if (panelZone(tab) !== 'center') {
+    focusPanel(tab);
+    return;
+  }
+  state.dock.activeCenter = tab;
+  state.activeTab = tab;
+  state.activePanel = tab;
+  applyDockLayout();
+  saveDockState();
+  refreshTabContent(tab);
+}
+
+function focusPanel(id) {
+  if (!DOCK_PANELS[id]) return;
+  if (!state.dock) state.dock = loadDockState();
+  if (panelZone(id) === 'center') {
+    switchTab(id);
+    return;
+  }
+  state.activePanel = id;
+  const panel = dockPanelEl(id);
+  if (panel && panelZone(id) === 'float') raiseFloating(panel);
+  applyDockLayout();
+  saveDockState();
+  refreshTabContent(id);
+  if (panel) {
+    if (panelZone(id) !== 'float') panel.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    flashPanel(panel);
+  }
+}
+
+function startPanelDrag(panelId, startEvent, opts = {}) {
+  if (!DOCK_PANELS[panelId]) return;
+  const panel = dockPanelEl(panelId);
+  if (!panel) return;
+  const fromTab = !!opts.fromTab;
+  const floating = panelZone(panelId) === 'float';
+  const overlay = $('#dockOverlay');
+  const main = $('#main');
+  const tabsBar = $('#tabs');
+  const tabIndicator = $('#tabDropIndicator');
+  const preview = $('#dockPreview');
+  const guide = $('#dockGuide');
+  const hint = $('#dockDropHint');
+  const startX = startEvent.clientX, startY = startEvent.clientY;
+  const startRect = floating ? ensureFloatRect(panelId, panel) : null;
+  const origin = floating ? { left: startRect.left, top: startRect.top } : null;
+  let dragging = false;
+  let hovered = null;
+  let ghost = null;
+  let tabDrop = null;
+  const mainRect = main ? main.getBoundingClientRect() : { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+  const insideMain = (x, y) => x >= mainRect.left && x <= mainRect.right && y >= mainRect.top && y <= mainRect.bottom;
+  const positionGuide = () => {
+    if (!guide) return;
+    const center = $('#dockCenter');
+    const cr = center ? center.getBoundingClientRect() : mainRect;
+    const gx = clamp(cr.left + cr.width / 2 - mainRect.left, 140, Math.max(140, mainRect.width - 140));
+    const gy = clamp(cr.top + cr.height / 2 - mainRect.top, 140, Math.max(140, mainRect.height - 140));
+    guide.style.left = `${Math.round(gx)}px`;
+    guide.style.top = `${Math.round(gy)}px`;
+  };
+  const updatePreview = (zone) => {
+    if (preview) {
+      if (!zone || zone === 'float') {
+        preview.classList.add('hidden');
+      } else {
+        const w = mainRect.width, h = mainRect.height;
+        let rect = null;
+        if (zone === 'left') rect = { left: 0, top: 0, width: Math.min(320, Math.round(w * 0.3)), height: h };
+        else if (zone === 'right') rect = { left: Math.max(0, w - Math.min(560, Math.round(w * 0.4))), top: 0, width: Math.min(560, Math.round(w * 0.4)), height: h };
+        else if (zone === 'bottom') rect = { left: 0, top: Math.max(0, h - Math.min(260, Math.round(h * 0.36))), width: w, height: Math.min(260, Math.round(h * 0.36)) };
+        else if (zone === 'center') {
+          const center = $('#dockCenter');
+          const cr = center ? center.getBoundingClientRect() : mainRect;
+          const left = Math.max(0, cr.left - mainRect.left);
+          const top = Math.max(0, cr.top - mainRect.top);
+          rect = { left, top, width: Math.max(0, Math.min(w - left, cr.width)), height: Math.max(0, Math.min(h - top, cr.height)) };
+        }
+        if (rect) {
+          preview.style.left = `${Math.round(rect.left)}px`;
+          preview.style.top = `${Math.round(rect.top)}px`;
+          preview.style.width = `${Math.round(rect.width)}px`;
+          preview.style.height = `${Math.round(rect.height)}px`;
+          preview.classList.remove('hidden');
+        } else {
+          preview.classList.add('hidden');
+        }
+      }
+    }
+    if (hint) {
+      if (zone) {
+        hint.classList.add('hidden');
+      } else {
+        hint.textContent = floating ? '拖到上方区域外松开可保持浮动' : '拖到上方区域外松开可浮动为独立窗口';
+        hint.classList.remove('hidden');
+      }
+    }
+  };
+  const showOverlay = (show) => {
+    if (!overlay) return;
+    overlay.classList.toggle('hidden', !show);
+    if (show) positionGuide();
+    if (!show) {
+      overlay.querySelectorAll('.dock-zone').forEach(z => z.classList.remove('is-hover'));
+      if (preview) preview.classList.add('hidden');
+      if (hint) hint.classList.add('hidden');
+      hovered = null;
+    }
+  };
+  const zoneAt = (x, y) => {
+    if (!overlay || overlay.classList.contains('hidden')) return null;
+    for (const z of overlay.querySelectorAll('.dock-zone')) {
+      const r = z.getBoundingClientRect();
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return z;
+    }
+    return null;
+  };
+  const tabBarHit = (x, y) => {
+    if (!tabsBar) return false;
+    const r = tabsBar.getBoundingClientRect();
+    return x >= r.left && x <= r.right && y >= r.top - 4 && y <= r.bottom + 10;
+  };
+  const visibleCenterTabs = () => $$('#tabs .tab').filter(btn => !btn.classList.contains('hidden'));
+  const hideTabIndicator = () => {
+    if (tabIndicator) tabIndicator.classList.add('hidden');
+  };
+  const computeTabDrop = (x, y) => {
+    if (!fromTab || !tabsBar || !tabBarHit(x, y)) {
+      hideTabIndicator();
+      return null;
+    }
+    const br = tabsBar.getBoundingClientRect();
+    const others = visibleCenterTabs().filter(btn => btn.dataset.tab !== panelId);
+    let beforeId = null, afterId = null, gapX = br.left + 4;
+    if (others.length) {
+      const idx = others.findIndex(btn => {
+        const r = btn.getBoundingClientRect();
+        return x < r.left + r.width / 2;
+      });
+      if (idx >= 0) {
+        const r = others[idx].getBoundingClientRect();
+        beforeId = others[idx].dataset.tab;
+        gapX = r.left;
+      } else {
+        const last = others[others.length - 1];
+        afterId = last.dataset.tab;
+        gapX = last.getBoundingClientRect().right;
+      }
+    }
+    if (tabIndicator) {
+      tabIndicator.style.left = `${Math.round(gapX - br.left)}px`;
+      tabIndicator.classList.remove('hidden');
+    }
+    return { beforeId, afterId };
+  };
+  const reorderCenterTab = (id, drop) => {
+    if (!state.dock) return;
+    const order = Array.isArray(state.dock.tabOrder) ? state.dock.tabOrder.slice() : Object.keys(DOCK_PANELS).filter(k => DOCK_PANELS[k].tab);
+    const cur = order.indexOf(id);
+    if (cur >= 0) order.splice(cur, 1);
+    let insertAt = order.length;
+    if (drop && drop.beforeId) {
+      const i = order.indexOf(drop.beforeId);
+      if (i >= 0) insertAt = i;
+    } else if (drop && drop.afterId) {
+      const i = order.indexOf(drop.afterId);
+      if (i >= 0) insertAt = i + 1;
+    }
+    order.splice(insertAt, 0, id);
+    state.dock.tabOrder = order;
+  };
+  const onMove = (ev) => {
+    const dx = ev.clientX - startX, dy = ev.clientY - startY;
+    if (!dragging && Math.hypot(dx, dy) > 5) {
+      dragging = true;
+      document.body.classList.add('dock-dragging');
+      panel.classList.add('is-drag-source');
+      if (fromTab && opts.sourceEl) opts.sourceEl.classList.add('dragging');
+      ghost = el('div', { class: 'dock-drag-ghost' }, DOCK_PANELS[panelId].title);
+      document.body.append(ghost);
+    }
+    if (!dragging) return;
+    if (ev.cancelable) ev.preventDefault();
+    if (ghost) ghost.style.transform = `translate(${Math.round(ev.clientX + 14)}px, ${Math.round(ev.clientY + 12)}px)`;
+    if (fromTab) {
+      tabDrop = computeTabDrop(ev.clientX, ev.clientY);
+      if (tabDrop) {
+        showOverlay(false);
+        hovered = null;
+        return;
+      }
+    }
+    if (floating) {
+      const rect = state.dock.floats[panelId];
+      rect.left = Math.round(clamp(origin.left + dx, 0, Math.max(0, window.innerWidth - rect.width)));
+      rect.top = Math.round(clamp(origin.top + dy, 0, Math.max(0, window.innerHeight - rect.height)));
+      panel.style.left = `${rect.left}px`;
+      panel.style.top = `${rect.top}px`;
+    }
+    if (insideMain(ev.clientX, ev.clientY)) showOverlay(true);
+    else showOverlay(false);
+    let z = zoneAt(ev.clientX, ev.clientY);
+    if (!z && !fromTab && tabBarHit(ev.clientX, ev.clientY)) {
+      z = overlay ? overlay.querySelector('.dock-zone[data-zone="center"]') : null;
+    }
+    if (overlay && !overlay.classList.contains('hidden')) {
+      overlay.querySelectorAll('.dock-zone').forEach(node => node.classList.toggle('is-hover', node === z));
+    }
+    hovered = z ? z.dataset.zone : null;
+    updatePreview(hovered);
+  };
+  const onUp = (ev) => {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    document.body.classList.remove('dock-dragging');
+    panel.classList.remove('is-drag-source');
+    if (fromTab && opts.sourceEl) opts.sourceEl.classList.remove('dragging');
+    hideTabIndicator();
+    const dropZone = hovered;
+    showOverlay(false);
+    if (ghost) { ghost.remove(); ghost = null; }
+    if (!dragging) return;
+    if (fromTab) {
+      state.tabDragGuard = true;
+      setTimeout(() => { state.tabDragGuard = false; }, 0);
+    }
+    const anchor = { x: ev.clientX, y: ev.clientY };
+    if (fromTab) {
+      if (tabDrop) {
+        reorderCenterTab(panelId, tabDrop);
+        if (state.dock.activeCenter !== panelId) {
+          state.dock.activeCenter = panelId;
+          state.activeTab = panelId;
+          state.activePanel = panelId;
+        }
+        applyDockLayout();
+        saveDockState();
+        refreshTabContent(panelId);
+        return;
+      }
+      setPanelDock(panelId, dropZone || 'float', { anchor });
+      return;
+    }
+    if (dropZone) {
+      setPanelDock(panelId, dropZone, { anchor });
+    } else if (floating) {
+      saveDockState();
+    } else {
+      const own = panel.getBoundingClientRect();
+      const outsideOwn = !(ev.clientX >= own.left - 8 && ev.clientX <= own.right + 8 && ev.clientY >= own.top - 8 && ev.clientY <= own.bottom + 8);
+      if (outsideOwn || Math.hypot(ev.clientX - startX, ev.clientY - startY) > 36) {
+        setPanelDock(panelId, 'float', { anchor });
+      }
+    }
+  };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+}
+
+function bindDockEvents() {
+  // splitter resizing
+  const bindSplitter = (elId, axis, getStart, onMove) => {
+    const split = document.getElementById(elId);
+    if (!split) return;
+    let drag = null;
+    split.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || split.classList.contains('hidden')) return;
+      e.preventDefault();
+      drag = { startX: e.clientX, startY: e.clientY, start: getStart() };
+      split.classList.add('dragging');
+      document.body.classList.add('resizing-dock', axis === 'col' ? 'resizing-col' : 'resizing-row');
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!drag) return;
+      onMove(drag, e);
+    });
+    window.addEventListener('mouseup', () => {
+      if (!drag) return;
+      drag = null;
+      split.classList.remove('dragging');
+      document.body.classList.remove('resizing-dock', 'resizing-col', 'resizing-row');
+      saveDockState();
+      refreshViewportSize();
+      renderMinimap();
+    });
+    split.addEventListener('dblclick', () => {
+      if (elId === 'dockLeftSplit') state.dock.widths.left = DOCK_DEFAULT_WIDTHS.left;
+      else if (elId === 'dockRightSplit') state.dock.widths.right = DOCK_DEFAULT_WIDTHS.right;
+      else state.dock.widths.bottom = DOCK_DEFAULT_WIDTHS.bottom;
+      applyDockLayout();
+      saveDockState();
+    });
+  };
+  bindSplitter('dockLeftSplit', 'col', () => $('#dockLeft').getBoundingClientRect().width, (drag, e) => {
+    state.dock.widths.left = clamp(drag.start + (e.clientX - drag.startX), 200, 520);
+    $('#dockRoot').style.setProperty('--dock-left-w', `${Math.round(state.dock.widths.left)}px`);
+  });
+  bindSplitter('dockRightSplit', 'col', () => $('#dockRight').getBoundingClientRect().width, (drag, e) => {
+    state.dock.widths.right = clamp(drag.start + (drag.startX - e.clientX), 320, 900);
+    $('#dockRoot').style.setProperty('--dock-right-w', `${Math.round(state.dock.widths.right)}px`);
+  });
+  bindSplitter('dockBottomSplit', 'row', () => $('#dockBottom').getBoundingClientRect().height, (drag, e) => {
+    state.dock.widths.bottom = clamp(drag.start + (drag.startY - e.clientY), 120, 480);
+    $('#dockRoot').style.setProperty('--dock-bottom-h', `${Math.round(state.dock.widths.bottom)}px`);
+  });
+
+  // panel focus / floating z-order
+  document.addEventListener('mousedown', (e) => {
+    const panel = e.target.closest && e.target.closest('.dock-panel[data-panel]');
+    if (!panel) return;
+    const id = panel.dataset.panel;
+    if (panelZone(id) === 'float') raiseFloating(panel);
+    if (state.activePanel !== id) {
+      state.activePanel = id;
+      updateActivePanelStyles();
+      renderViewsMenu();
+      updatePanelZoomUI();
+      saveDockState();
+    }
+  }, true);
+
+  // titlebar drag / docking
+  for (const titlebar of $$('.panel-titlebar')) {
+    const panelId = titlebar.dataset.dragPanel;
+    titlebar.addEventListener('dblclick', (e) => {
+      if (e.target.closest('.panel-icon-btn')) return;
+      resetPanelDock(panelId);
+    });
+    titlebar.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.target.closest('.panel-icon-btn') || e.target.closest('button')) return;
+      e.preventDefault();
+      startPanelDrag(panelId, e, { fromTab: false });
+    });
+    titlebar.addEventListener('click', (e) => {
+      const btn = e.target.closest('.panel-icon-btn');
+      if (!btn) return;
+      e.stopPropagation();
+      const action = btn.dataset.panelAction;
+      if (action === 'float') {
+        setPanelDock(panelId, panelZone(panelId) === 'float' ? DOCK_PANELS[panelId].def : 'float');
+      } else if (action === 'tab') {
+        setPanelDock(panelId, 'center');
+      } else if (action === 'dock') {
+        setPanelDock(panelId, DOCK_PANELS[panelId].def);
+      }
+    });
+  }
+
+  // tabs can be dragged out like VS2026 document tabs
+  for (const tabBtn of $$('#tabs .tab')) {
+    const panelId = tabBtn.dataset.tab;
+    tabBtn.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      if (!panelId || panelZone(panelId) !== 'center') return;
+      startPanelDrag(panelId, e, { fromTab: true, sourceEl: tabBtn });
+    });
+  }
+
+  // floating panel resize handles (8 directions)
+  document.addEventListener('mousedown', (e) => {
+    const handle = e.target.closest && e.target.closest('.panel-float-resize');
+    if (!handle || e.button !== 0) return;
+    const panel = handle.closest('.dock-panel[data-panel]');
+    if (!panel) return;
+    const id = panel.dataset.panel;
+    if (panelZone(id) !== 'float') return;
+    const dir = handle.dataset.resizeDir || 'se';
+    const rect = ensureFloatRect(id, panel);
+    const start = { x: e.clientX, y: e.clientY, left: rect.left, top: rect.top, w: rect.width, h: rect.height };
+    e.preventDefault();
+    e.stopPropagation();
+    document.body.classList.add('resizing-float');
+    const onMove = (ev) => {
+      const dx = ev.clientX - start.x, dy = ev.clientY - start.y;
+      const vw = window.innerWidth, vh = window.innerHeight;
+      let left = start.left, top = start.top, w = start.w, h = start.h;
+      if (dir.includes('e')) {
+        w = Math.round(clamp(start.w + dx, DOCK_FLOAT_MIN_W, Math.max(DOCK_FLOAT_MIN_W, vw - start.left)));
+      }
+      if (dir.includes('s')) {
+        h = Math.round(clamp(start.h + dy, DOCK_FLOAT_MIN_H, Math.max(DOCK_FLOAT_MIN_H, vh - start.top)));
+      }
+      if (dir.includes('w')) {
+        const right = start.left + start.w;
+        left = Math.round(clamp(start.left + dx, 0, Math.max(0, right - DOCK_FLOAT_MIN_W)));
+        w = right - left;
+      }
+      if (dir.includes('n')) {
+        const bottom = start.top + start.h;
+        top = Math.round(clamp(start.top + dy, 0, Math.max(0, bottom - DOCK_FLOAT_MIN_H)));
+        h = bottom - top;
+      }
+      rect.left = left; rect.top = top; rect.width = w; rect.height = h;
+      panel.style.left = `${left}px`;
+      panel.style.top = `${top}px`;
+      panel.style.width = `${w}px`;
+      panel.style.height = `${h}px`;
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.classList.remove('resizing-float');
+      saveDockState();
+      refreshViewportSize();
+      scheduleMinimapRender();
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  });
+}
+
+function initDockLayout() {
+  state.dock = loadDockState();
+  state.activePanel = state.dock.activePanel || state.dock.activeCenter || 'tree';
+  if (!localStorage.getItem('plotEditorDock')) {
+    const legacyW = Number(localStorage.getItem('plotEditorInspectorWidth') || 0);
+    if (legacyW >= 320 && legacyW <= 900) state.dock.widths.right = legacyW;
+  }
+  applyDockLayout();
+  bindDockEvents();
+}
+
+/* --------------------------------------------------------- import / export / save */
+
+function serializeForExport(data) {
+  let text = JSON.stringify(data, null, 2);
+  text = text.replace(/\r\n/g, '\n').replace(/\n/g, '\r\n');
+  return '\ufeff' + text;
+}
+
+async function savePlot() {
+  if (!state.loaded) return false;
+  const endActivity = beginActivity('保存中…');
+  try {
+    if (state.staticMode) {
+      const savedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      try {
+        localStorage.setItem(STATIC_PLOT_KEY, JSON.stringify({ data: state.data, savedAt, path: state.path }));
+      } catch (err) {
+        setStatus('保存失败');
+        toast(`保存失败：${err.message}`, 'err');
+        return false;
+      }
+      state.dirty = false;
+      state.savedHistoryIndex = state.historyIndex;
+      state.savedPlotJson = JSON.stringify(state.data);
+      state.savedAt = savedAt;
+      updateChrome();
+      updateHistoryButtons();
+      setStatus('已保存到浏览器本地');
+      toast('已保存到浏览器本地（导出可下载 plot.json）', 'ok');
+      return true;
+    }
+    const res = await fetchJSON('/api/plot', { method: 'POST', body: { data: state.data } });
+    state.dirty = false;
+    state.savedHistoryIndex = state.historyIndex;
+    state.savedPlotJson = JSON.stringify(state.data);
+    state.savedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    updateChrome();
+    updateHistoryButtons();
+    setStatus(`已保存到 ${res.path}`);
+    toast(`已保存 ${res.path}`, 'ok');
+    return true;
+  } catch (err) {
+    setStatus('保存失败');
+    toast(`保存失败：${err.message}`, 'err');
+    return false;
+  } finally {
+    endActivity();
+  }
+}
+
+async function saveAll() {
+  if (!await flushWholeDrafts()) return;
+  if (!state.dirty && !state.itemsDirty && !state.musicDirty && !state.achDirty) {
+    toast('没有未保存的修改', 'ok');
+    return;
+  }
+  if (state.dirty && !await savePlot()) return;
+  if (state.itemsDirty && !await saveItems()) return;
+  if (state.musicDirty) await saveMusic();
+  if (state.achDirty) await saveAchievements();
+}
+
+function openImportModal() {
+  const body = el('div');
+  body.append(
+    el('p', null, state.staticMode
+      ? '导入一个 plot.json（仅改变编辑器内存数据；点「保存」会存到浏览器本地，导出可下载文件）。'
+      : '导入一个 plot.json（不会立刻覆盖磁盘文件；导入后请检查并在需要时点「保存」写回当前目标文件）。'),
+    el('label', { class: 'field-label' }, '选择文件'),
+  );
+  const fileInput = el('input', { class: 'file-picker-input', type: 'file', accept: '.json,application/json', 'aria-label': '选择 plot.json 文件' });
+  const fileName = el('span', { class: 'file-picker-name' }, '未选择文件');
+  const filePicker = el('div', { class: 'file-picker' },
+    el('label', { class: 'btn file-picker-button' },
+      el('span', { class: 'css-icon icon-import', 'aria-hidden': 'true' }),
+      el('span', null, '选择 JSON 文件'),
+      fileInput,
+    ),
+    fileName,
+  );
+  body.append(filePicker);
+  body.append(el('label', { class: 'field-label' }, '或直接粘贴 plot.json 内容'));
+  const area = el('textarea', { placeholder: '在此粘贴 plot.json 内容…' });
+  body.append(area);
+  fileInput.addEventListener('change', () => {
+    const f = fileInput.files && fileInput.files[0];
+    if (!f) return;
+    fileName.textContent = f.name;
+    const reader = new FileReader();
+    reader.onload = () => { area.value = String(reader.result || ''); };
+    reader.readAsText(f, 'utf-8');
+  });
+  const doImport = () => {
+    try {
+      let text = area.value.trim();
+      if (!text) { toast('请选择文件或粘贴 JSON 内容', 'err'); return; }
+      if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+      const obj = JSON.parse(text);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj) || !obj.nodes || typeof obj.nodes !== 'object' || Array.isArray(obj.nodes)) {
+        throw new Error('顶层需要是对象，且包含 nodes 对象');
+      }
+      if (!obj.start_node || typeof obj.start_node !== 'string') obj.start_node = Object.keys(obj.nodes)[0] || '';
+      state.data = { ...obj, nodes: obj.nodes };
+      pruneCollapsedNodes();
+      state.wholeDrafts = {};
+      wholeDraftMeta.clear();
+      if (state.staticMode) state.path = 'plot.json';
+      state.selectedId = null;
+      state.searchHits.clear();
+      state.segmentEdit = null;
+      state.dirty = true;
+      state.issues = [];
+      // 仅保留仍存在的节点布局，其余交给自动布局
+      for (const id of Object.keys(state.layout)) if (!state.data.nodes[id]) delete state.layout[id];
+      ensurePositions(false);
+      recordHistory('导入 plot.json', { forceNew: true });
+      validateAll();
+      renderAllDerived();
+      renderTree();
+      renderInspector();
+      fitViewToNodes();
+      updatePathUI();
+      if (state.staticMode) setStatus(`已导入 ${Object.keys(state.data.nodes).length} 个节点（点「保存」存到浏览器本地）`);
+      closeModal();
+      toast(`已导入 ${Object.keys(state.data.nodes).length} 个节点`, 'ok');
+    } catch (err) {
+      toast(`导入失败：${err.message}`, 'err');
+    }
+  };
+  const bodyWrap = el('div');
+  bodyWrap.append(body);
+  openModal({
+    title: '导入 plot.json',
+    body: bodyWrap,
+    wide: true,
+    buttons: [
+      el('button', { class: 'btn ghost', on: { click: closeModal } }, '取消'),
+      el('button', { class: 'btn primary', on: { click: doImport } }, '导入到编辑器'),
+    ],
+  });
+}
+
+function openExportModal() {
+  const text = serializeForExport(state.data);
+  const body = el('div');
+  body.append(el('p', null, `当前剧情共 ${nodeIds().length} 个节点。导出为可直接交给游戏的 plot.json（UTF-8 BOM + CRLF + 2 空格缩进，与仓库内格式一致）。`));
+  const area = el('textarea', { readonly: true });
+  area.value = text.replace(/^\ufeff/, '');
+  body.append(area);
+  const download = () => {
+    const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = el('a', { href: url, download: 'plot.json' });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已下载 plot.json', 'ok');
+  };
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text.replace(/^\ufeff/, ''));
+      toast('已复制 JSON 到剪贴板', 'ok');
+    } catch (err) {
+      area.focus(); area.select();
+      toast('无法访问剪贴板，已全选文本，可手动复制', 'err');
+    }
+  };
+  const bodyWrap = el('div');
+  bodyWrap.append(body);
+  openModal({
+    title: '导出 plot.json',
+    body: bodyWrap,
+    wide: true,
+    buttons: [
+      el('button', { class: 'btn ghost', on: { click: closeModal } }, '关闭'),
+      el('button', { class: 'btn', on: { click: copy } }, '复制文本'),
+      el('button', { class: 'btn primary', on: { click: download } }, '下载 plot.json'),
+    ],
+  });
+}
+
+/* --------------------------------------------------------- modal & confirm */
+
+function openModal({ title, body, buttons = [], wide = false, onClose = null }) {
+  vsClosePopup();
+  state.modalOnClose = onClose;
+  state.modalOpen = true;
+  $('#modalTitle').textContent = title;
+  const mb = $('#modalBody');
+  mb.textContent = '';
+  mb.append(body);
+  const foot = $('#modalFoot');
+  foot.textContent = '';
+  for (const btn of buttons) foot.append(btn);
+  $('#modal').classList.toggle('wide', Boolean(wide));
+  $('#modalBackdrop').classList.remove('hidden');
+}
+
+function closeModal() {
+  if (!state.modalOpen) return;
+  vsClosePopup();
+  state.modalOpen = false;
+  $('#modalBackdrop').classList.add('hidden');
+  stopPreviewTimer();
+  const cb = state.modalOnClose;
+  state.modalOnClose = null;
+  if (cb) cb();
+}
+
+function askConfirm(title, message, okLabel = '确定', danger = false) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      closeModal();
+      resolve(val);
+    };
+    const body = el('div');
+    for (const line of String(message).split('\n')) {
+      body.append(el('p', { style: { margin: '0 0 6px', whiteSpace: 'pre-wrap' } }, line || '\u00a0'));
+    }
+    openModal({
+      title,
+      body,
+      onClose: () => { if (!settled) { settled = true; resolve(false); } },
+      buttons: [
+        el('button', { class: 'btn ghost', on: { click: () => finish(false) } }, '取消'),
+        el('button', { class: `btn ${danger ? 'danger' : 'primary'}`, on: { click: () => finish(true) } }, okLabel),
+      ],
+    });
+  });
+}
+
+/* --------------------------------------------------------- preview */
+
+function stopPreviewTimer() {
+  if (state.preview.timer) {
+    clearInterval(state.preview.timer);
+    state.preview.timer = null;
+  }
+  state.preview = { timer: null };
+}
+
+function extractDirectiveInfo(raw) {
+  const info = { fg: null, bg: null, align: null, stc: 31, sts: 186, directives: [], parameter: false };
+  const re = /[#@]\(([^)]*)\)/g;
+  let m;
+  while ((m = re.exec(raw))) {
+    info.directives.push(m[0]);
+    const parts = m[1].split(',').map(s => s.trim());
+    const name = parts[0];
+    if (name === 'fcl' && parts.length >= 4) info.fg = `rgb(${parts[1]},${parts[2]},${parts[3]})`;
+    else if (name === 'bcl' && parts.length >= 4) info.bg = `rgb(${parts[1]},${parts[2]},${parts[3]})`;
+    else if (name === 'stl' && parts.length >= 2) info.align = parts[1] === 'l' ? 'left' : parts[1] === 'm' ? 'center' : parts[1] === 'r' ? 'right' : null;
+    else if (name === 'stc' && parts.length >= 2) info.stc = Number(parts[1]) || 0;
+    else if (name === 'sts' && parts.length >= 2) info.sts = Number(parts[1]) || 0;
+  }
+  return info;
+}
+
+function buildPreviewTokens(raw, code, replaceParam) {
+  const contentTokens = flattenRawTokens(raw);
+  const codeTokens = codeTokenList(code);
+  return contentTokens.map((content, i) => {
+    let ch = content;
+    const py = codeTokens[i] ?? ' ';
+    if (replaceParam && content === 'parameter') ch = replaceParam;
+    return { ch, py };
+  });
+}
+
+function openPreviewModal() {
+  const id = state.selectedId;
+  const node = id ? getNode(id) : null;
+  if (!id || !node) { toast('请先选中一个节点', 'err'); return; }
+  stopPreviewTimer();
+  const segments = [];
+  if (Array.isArray(node.text)) {
+    for (let p = 0; p < Math.floor(node.text.length / 2); p++) {
+      segments.push({ label: `正文 · 段落 ${p + 1}`, raw: String(node.text[2 * p] ?? ''), code: String(node.text[2 * p + 1] ?? '') });
+    }
+  }
+  if (Array.isArray(node.random_texts)) {
+    node.random_texts.forEach((rt, ri) => {
+      if (rt && Array.isArray(rt.text)) {
+        for (let p = 0; p < Math.floor(rt.text.length / 2); p++) {
+          segments.push({
+            label: `随机 ${ri + 1}${rt.condition ? ` [${rt.condition}]` : ''} · 段落 ${p + 1}`,
+            raw: String(rt.text[2 * p] ?? ''),
+            code: String(rt.text[2 * p + 1] ?? ''),
+          });
+        }
+      }
+    });
+  }
+  const body = el('div');
+  body.append(el('div', { class: 'preview-meta' },
+    el('span', null, `节点：${id}`),
+    Array.isArray(node.choices) && node.choices.length ? el('span', null, `选项 ${node.choices.length} 条`) : el('span', null, '结局节点（无选项）'),
+    node.parameter ? el('span', null, `parameter = ${node.parameter}`) : null,
+    node.hide_bar ? el('span', null, 'hide_bar') : null,
+  ));
+  if (!segments.length) {
+    body.append(el('div', { class: 'empty-list' }, '这个节点没有可预览的正文段落。'));
+    openModal({
+      title: `预览 · ${id}`,
+      body,
+      wide: true,
+      buttons: [el('button', { class: 'btn primary', on: { click: closeModal } }, '关闭')],
+    });
+    return;
+  }
+  const segSelect = el('select');
+  segments.forEach((s, i) => segSelect.append(el('option', { value: String(i) }, s.label)));
+  const firstVisible = segments.findIndex(s => flattenRawTokens(s.raw).some(t => String(t).trim()));
+  if (firstVisible > 0) segSelect.value = String(firstVisible);
+  const paramInput = el('input', { type: 'text', value: node.parameter ? (state.varMeta[node.parameter]?.initial || '（parameter）') : '', placeholder: 'parameter 替换值' });
+  const alignSel = opts([
+    { value: 'left', label: '左对齐' },
+    { value: 'center', label: '居中' },
+    { value: 'right', label: '右对齐' },
+  ], 'left');
+  const speedInput = el('input', { type: 'number', min: '0', max: '500', step: '5', value: '31', style: { width: '70px' } });
+  const controls = el('div', { class: 'preview-controls' });
+  controls.append(
+    el('label', { class: 'muted small' }, '段落 ', segSelect),
+    node.parameter ? el('label', { class: 'muted small' }, ' parameter 值 ', paramInput) : '',
+    el('label', { class: 'muted small' }, '速度(ms) ', speedInput),
+    el('button', { class: 'btn small', id: 'btnPrevPlay' }, '▶ 重新播放'),
+    el('button', { class: 'btn small', id: 'btnPrevAll' }, '全部显示'),
+  );
+  const line = el('div', { class: 'preview-line' });
+  const metaLine = el('div', { class: 'preview-meta' });
+  const rawLine = el('div', { class: 'muted small', style: { fontFamily: 'var(--vs-mono)', whiteSpace: 'pre-wrap', wordBreak: 'break-all', marginTop: '8px' } });
+  body.append(controls, line, metaLine, rawLine);
+  let tokens = [];
+  let shown = 0;
+  const renderLine = () => {
+    line.textContent = '';
+    const limit = shown === null ? tokens.length : shown;
+    for (let i = 0; i < limit && i < tokens.length; i++) {
+      const t = tokens[i];
+      const showPy = t.py && t.py.trim() && t.py.trim() !== t.ch.trim() && /[\u4e00-\u9fffA-Za-z]/.test(t.ch);
+      const ruby = el('span', { class: 'ruby' });
+      ruby.append(el('span', { class: 'py' }, showPy ? t.py : ' '), el('span', { class: 'ch' }, t.ch));
+      line.append(ruby);
+    }
+  };
+  const applySegment = () => {
+    stopPreviewTimer();
+    const seg = segments[Number(segSelect.value || 0)];
+    const info = extractDirectiveInfo(seg.raw);
+    tokens = buildPreviewTokens(seg.raw, seg.code, node.parameter ? (paramInput.value || '') : null);
+    if (info.align) alignSel.value = info.align;
+    speedInput.value = String(info.stc || 0);
+    line.style.color = info.fg || '#f7f7f7';
+    line.style.background = info.bg || '#080808';
+    line.style.textAlign = alignSel.value;
+    metaLine.textContent = '';
+    metaLine.append(
+      el('span', null, `前景 ${info.fg || '默认'}`),
+      el('span', null, `背景 ${info.bg || '默认'}`),
+      el('span', null, `对齐 ${alignSel.value}`),
+      el('span', null, `逐字 ${info.stc}ms · 句停顿 ${info.sts}ms`),
+      el('span', null, `指令：${info.directives.length ? info.directives.join(' ') : '无'}`),
+    );
+    rawLine.textContent = seg.raw;
+    shown = null;
+    renderLine();
+  };
+  segSelect.addEventListener('change', applySegment);
+  paramInput.addEventListener('input', () => {
+    const seg = segments[Number(segSelect.value || 0)];
+    const info = extractDirectiveInfo(seg.raw);
+    tokens = buildPreviewTokens(seg.raw, seg.code, node.parameter ? (paramInput.value || '') : null);
+    renderLine();
+  });
+  alignSel.addEventListener('change', () => { line.style.textAlign = alignSel.value; });
+  const playBtn = controls.querySelector('#btnPrevPlay');
+  const allBtn = controls.querySelector('#btnPrevAll');
+  const play = () => {
+    stopPreviewTimer();
+    shown = 0;
+    renderLine();
+    const delay = clamp(Number(speedInput.value) || 0, 0, 1000);
+    state.preview.timer = setInterval(() => {
+      if (shown >= tokens.length) {
+        stopPreviewTimer();
+        shown = null;
+        renderLine();
+        return;
+      }
+      shown++;
+      renderLine();
+    }, Math.max(1, delay));
+  };
+  playBtn.addEventListener('click', play);
+  allBtn.addEventListener('click', () => {
+    stopPreviewTimer();
+    shown = null;
+    renderLine();
+  });
+  const scrollWrap = el('div');
+  scrollWrap.append(body);
+  openModal({
+    title: `预览 · ${id}`,
+    body: scrollWrap,
+    wide: true,
+    onClose: () => stopPreviewTimer(),
+    buttons: [el('button', { class: 'btn primary', on: { click: closeModal } }, '关闭')],
+  });
+  applySegment();
+}
+
+/* --------------------------------------------------------- find box */
+
+function openFind() {
+  const box = $('#findBox');
+  box.classList.remove('hidden');
+  const input = $('#findInput');
+  input.focus();
+  input.select();
+  renderFindResults(input.value || '');
+}
+
+function closeFind() {
+  $('#findBox').classList.add('hidden');
+}
+
+function selectSearchHit(id) {
+  if (!getNode(id)) return;
+  state.searchHits = new Set([id]);
+  switchTab('tree');
+  renderTree();
+  selectNode(id, { center: true });
+  setTimeout(() => {
+    state.searchHits.clear();
+    setSelectionClasses();
+  }, 1800);
+  closeFind();
+}
+
+function renderFindResults(query) {
+  const wrap = $('#findResults');
+  wrap.textContent = '';
+  const q = String(query || '').trim().toLowerCase();
+  const results = [];
+  for (const [id, node] of Object.entries(state.data.nodes || {})) {
+    if (!node) continue;
+    const preview = nodeTextPreview(node, 120);
+    const choicesText = (Array.isArray(node.choices) ? node.choices : [])
+      .map(c => c && c.text ? c.text : '').join(' ');
+    const hay = `${id}\n${preview}\n${choicesText}`.toLowerCase();
+    if (!q || hay.includes(q)) results.push({ id, preview });
+    if (results.length >= 40) break;
+  }
+  if (!results.length) {
+    wrap.append(el('div', { class: 'find-item muted' }, '没有匹配的节点'));
+    return;
+  }
+  for (const r of results) {
+    const item = el('div', { class: 'find-item' },
+      el('div', { class: 'fi-id' }, r.id),
+      el('div', { class: 'fi-text' }, r.preview || '(无正文)'),
+    );
+    item.addEventListener('click', () => selectSearchHit(r.id));
+    wrap.append(item);
+  }
+}
+
+/* --------------------------------------------------------- custom select & combobox */
+
+let vsPopup = null;
+
+function vsClosePopup() {
+  if (!vsPopup) return;
+  const cur = vsPopup;
+  vsPopup = null;
+  try { if (cur.cleanup) cur.cleanup(); } catch (e) { /* ignore */ }
+  if (cur.menu && cur.menu.parentNode) cur.menu.remove();
+  if (cur.wrapper) cur.wrapper.classList.remove('open');
+  if (cur.trigger) cur.trigger.setAttribute('aria-expanded', 'false');
+  if (cur.kind === 'combo' && cur.anchor) cur.anchor.classList.remove('vs-combo-open');
+}
+
+function vsPositionPopup(menu, anchorRect, opts = {}) {
+  const margin = 8;
+  const vw = window.innerWidth || document.documentElement.clientWidth;
+  const vh = window.innerHeight || document.documentElement.clientHeight;
+  const minW = opts.minWidth ?? 140;
+  const cap = opts.maxHeight ?? 320;
+  let width = Math.max(anchorRect.width, minW);
+  width = Math.min(width, Math.max(80, vw - margin * 2));
+  menu.style.width = `${Math.round(width)}px`;
+  menu.style.maxHeight = 'none';
+  const fullH = Math.max(menu.scrollHeight, 28);
+  const below = vh - anchorRect.bottom - margin - 4;
+  const above = anchorRect.top - margin - 4;
+  let openUp = Boolean(opts.preferUp);
+  if (!openUp && below < Math.min(fullH, cap) && above > below) openUp = true;
+  const avail = Math.max(64, openUp ? above : below);
+  const maxH = Math.max(64, Math.min(cap, avail));
+  const finalH = Math.min(fullH, maxH);
+  menu.style.maxHeight = `${Math.round(maxH)}px`;
+  let left = clamp(anchorRect.left, margin, Math.max(margin, vw - width - margin));
+  let top = openUp ? anchorRect.top - finalH - 4 : anchorRect.bottom + 4;
+  if (top < margin) top = margin;
+  if (top + finalH > vh - margin) top = Math.max(margin, vh - margin - finalH);
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+}
+
+function vsAttachPopupDismiss(menu, anchor, closeFn) {
+  const onPointerDown = (e) => {
+    if (menu.contains(e.target) || (anchor && anchor.contains(e.target))) return;
+    closeFn();
+  };
+  const onScroll = (e) => {
+    if (e.target && menu.contains(e.target)) return;
+    closeFn();
+  };
+  const onResize = () => closeFn();
+  document.addEventListener('pointerdown', onPointerDown, true);
+  document.addEventListener('scroll', onScroll, true);
+  window.addEventListener('resize', onResize);
+  return () => {
+    document.removeEventListener('pointerdown', onPointerDown, true);
+    document.removeEventListener('scroll', onScroll, true);
+    window.removeEventListener('resize', onResize);
+  };
+}
+
+function vsBuildMenuItem({ label, selected, mono, onPick, onHover, tooltip }) {
+  const attrs = {
+    type: 'button',
+    class: 'vs-dropdown-item' + (selected ? ' is-selected' : '') + (mono ? ' is-mono' : ''),
+    role: 'option',
+    'aria-selected': selected ? 'true' : 'false',
+  };
+  if (tooltip) attrs['data-tooltip-title'] = tooltip;
+  const btn = el('button', attrs);
+  const text = el('span', { class: 'vs-dd-label' }, label);
+  const check = el('span', { class: 'vs-dd-check', 'aria-hidden': 'true' });
+  btn.append(text, check);
+  btn.addEventListener('mousedown', (e) => e.preventDefault());
+  btn.addEventListener('mouseenter', () => { if (onHover) onHover(); });
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (onPick) onPick();
+  });
+  return btn;
+}
+
+function vsSyncSelectLabel(sel, wrapper) {
+  const trigger = wrapper.querySelector('.vs-select-trigger');
+  const label = wrapper.querySelector('.vs-select-label');
+  if (!trigger || !label) return;
+  const opt = sel.options[sel.selectedIndex];
+  const text = opt ? (opt.textContent || opt.label || opt.value || '') : '';
+  label.textContent = text || '\u00a0';
+  trigger.disabled = Boolean(sel.disabled);
+  wrapper.classList.toggle('is-disabled', Boolean(sel.disabled));
+  const title = sel.getAttribute('data-tooltip-title') || sel.getAttribute('title');
+  if (title) trigger.setAttribute('data-tooltip-title', title);
+  else trigger.removeAttribute('data-tooltip-title');
+  trigger.removeAttribute('title');
+  const aria = sel.getAttribute('aria-label');
+  if (aria) trigger.setAttribute('aria-label', aria);
+  const copied = wrapper._vsCopiedClasses || new Set();
+  for (const c of Array.from(copied)) {
+    if (!sel.classList.contains(c)) {
+      wrapper.classList.remove(c);
+      copied.delete(c);
+    }
+  }
+  for (const c of Array.from(sel.classList)) {
+    if (!wrapper.classList.contains(c)) wrapper.classList.add(c);
+    copied.add(c);
+  }
+  wrapper._vsCopiedClasses = copied;
+}
+
+function vsPatchSelectProps(sel, sync) {
+  for (const prop of ['value', 'disabled']) {
+    const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, prop);
+    if (!desc || !desc.get || !desc.set) continue;
+    try {
+      Object.defineProperty(sel, prop, {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get() { return desc.get.call(sel); },
+        set(v) { desc.set.call(sel, v); sync(); },
+      });
+    } catch (e) { /* ignore */ }
+  }
+}
+
+function vsEnsureSelectReady(sel) {
+  sel.dispatchEvent(new Event('mousedown', { bubbles: false }));
+  sel.dispatchEvent(new Event('focus', { bubbles: false }));
+}
+
+function vsOpenSelectMenu(sel, wrapper, trigger) {
+  vsClosePopup();
+  vsEnsureSelectReady(sel);
+  vsSyncSelectLabel(sel, wrapper);
+  if (sel.disabled) return;
+  const entries = [];
+  for (const child of Array.from(sel.children)) {
+    if (child.tagName === 'OPTION') {
+      if (!child.disabled) entries.push({ type: 'option', opt: child });
+    } else if (child.tagName === 'OPTGROUP') {
+      const options = Array.from(child.children).filter(o => o.tagName === 'OPTION' && !o.disabled);
+      if (!options.length) continue;
+      entries.push({ type: 'group', label: child.label || '' });
+      for (const opt of options) entries.push({ type: 'option', opt });
+    }
+  }
+  const menu = el('div', { class: 'vs-dropdown vs-select-menu', role: 'listbox' });
+  const items = [];
+  let selectedIdx = -1;
+  const popup = { kind: 'select', anchor: trigger, wrapper, menu, items, active: -1 };
+  function setActive(i, scroll = true) {
+    if (!items.length) { popup.active = -1; return; }
+    i = clamp(i, 0, items.length - 1);
+    items.forEach((it, idx) => it.item.classList.toggle('is-active', idx === i));
+    popup.active = i;
+    if (!scroll || !menu.isConnected) return;
+    const elItem = items[i].item;
+    const mr = menu.getBoundingClientRect();
+    const ir = elItem.getBoundingClientRect();
+    if (ir.top < mr.top + 4) menu.scrollTop -= (mr.top + 4 - ir.top);
+    else if (ir.bottom > mr.bottom - 4) menu.scrollTop += (ir.bottom - mr.bottom + 4);
+  }
+  for (const entry of entries) {
+    if (entry.type === 'group') {
+      menu.append(el('div', { class: 'vs-dropdown-group' }, entry.label));
+      continue;
+    }
+    const opt = entry.opt;
+    const idx = items.length;
+    const isSel = opt.selected || (sel.selectedIndex >= 0 && opt === sel.options[sel.selectedIndex]);
+    if (isSel) selectedIdx = idx;
+    const item = vsBuildMenuItem({
+      label: opt.textContent || opt.label || opt.value || '',
+      selected: isSel,
+      onHover: () => setActive(idx, false),
+      onPick: () => vsPickSelectOption(sel, wrapper, trigger, opt.value),
+    });
+    items.push({ opt, item, value: opt.value });
+    menu.append(item);
+  }
+  if (!items.length) return;
+  document.body.append(menu);
+  wrapper.classList.add('open');
+  trigger.setAttribute('aria-expanded', 'true');
+  vsPositionPopup(menu, trigger.getBoundingClientRect(), { minWidth: 140 });
+  setActive(selectedIdx >= 0 ? selectedIdx : 0, true);
+  popup.move = (delta) => {
+    if (!items.length) return;
+    const next = popup.active < 0 ? 0 : (popup.active + delta + items.length) % items.length;
+    setActive(next, true);
+  };
+  popup.chooseActive = () => {
+    if (popup.active >= 0 && items[popup.active]) items[popup.active].item.click();
+  };
+  vsPopup = popup;
+  popup.cleanup = vsAttachPopupDismiss(menu, trigger, vsClosePopup);
+}
+
+function vsPickSelectOption(sel, wrapper, trigger, value) {
+  const prev = sel.value;
+  sel.value = value;
+  vsClosePopup();
+  if (sel.value !== prev) {
+    sel.dispatchEvent(new Event('input', { bubbles: true }));
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  try { trigger.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+}
+
+function vsHandleSelectKey(sel, wrapper, trigger, e) {
+  if (sel.disabled) return;
+  const open = vsPopup && vsPopup.kind === 'select' && vsPopup.anchor === trigger;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!open) { vsOpenSelectMenu(sel, wrapper, trigger); return; }
+    vsPopup.move(e.key === 'ArrowDown' ? 1 : -1);
+    return;
+  }
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!open) vsOpenSelectMenu(sel, wrapper, trigger);
+    else if (vsPopup.chooseActive) vsPopup.chooseActive();
+    return;
+  }
+  if (e.key === 'Escape') {
+    if (open) {
+      e.preventDefault();
+      e.stopPropagation();
+      vsClosePopup();
+    }
+    return;
+  }
+  if (e.key === 'Home' || e.key === 'End') {
+    if (open) {
+      e.preventDefault();
+      e.stopPropagation();
+      vsPopup.move(e.key === 'Home' ? -9999 : 9999);
+    }
+    return;
+  }
+  if (e.key === 'Tab' && open) vsClosePopup();
+}
+
+function enhanceSelect(sel) {
+  if (!sel || sel.dataset.vsEnhanced === '1') return;
+  if (!sel.parentNode || sel.closest('.vs-select')) {
+    sel.dataset.vsEnhanced = '1';
+    return;
+  }
+  sel.dataset.vsEnhanced = '1';
+  const wrapper = el('span', { class: 'vs-select' });
+  const trigger = el('button', {
+    type: 'button',
+    class: 'vs-select-trigger',
+    'aria-haspopup': 'listbox',
+    'aria-expanded': 'false',
+  });
+  const label = el('span', { class: 'vs-select-label' });
+  const arrow = el('span', { class: 'vs-select-arrow', 'aria-hidden': 'true' });
+  trigger.append(label, arrow);
+  const parent = sel.parentNode;
+  parent.insertBefore(wrapper, sel);
+  wrapper.append(sel, trigger);
+  sel.tabIndex = -1;
+  sel.setAttribute('aria-hidden', 'true');
+  wrapper.focus = (opts) => trigger.focus(opts);
+  wrapper.select = () => trigger.focus();
+  const sync = () => vsSyncSelectLabel(sel, wrapper);
+  vsPatchSelectProps(sel, sync);
+  sync();
+  if (typeof MutationObserver !== 'undefined') {
+    const mo = new MutationObserver(sync);
+    mo.observe(sel, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['class', 'disabled', 'title', 'aria-label'],
+    });
+  }
+  trigger.addEventListener('click', (e) => {
+    e.preventDefault();
+    if (sel.disabled) return;
+    if (vsPopup && vsPopup.kind === 'select' && vsPopup.anchor === trigger) {
+      vsClosePopup();
+      return;
+    }
+    vsOpenSelectMenu(sel, wrapper, trigger);
+  });
+  trigger.addEventListener('keydown', (e) => vsHandleSelectKey(sel, wrapper, trigger, e));
+  sel.addEventListener('focus', () => {
+    if (document.activeElement === sel) {
+      try { trigger.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    }
+  });
+}
+
+function vsOpenComboMenu(input, filterByValue) {
+  const listId = input.dataset.vsList;
+  const list = listId ? document.getElementById(listId) : null;
+  if (!list) return;
+  const all = [];
+  const labels = new Map();
+  for (const opt of Array.from(list.querySelectorAll('option'))) {
+    const v = opt.value ?? opt.textContent ?? '';
+    if (v && !all.includes(v)) {
+      all.push(v);
+      labels.set(v, opt.label || opt.textContent || v);
+    }
+  }
+  const q = filterByValue ? String(input.value || '').trim().toLowerCase() : '';
+  let values = all;
+  if (q) {
+    const exact = [];
+    const starts = [];
+    const contains = [];
+    for (const v of all) {
+      const lv = v.toLowerCase();
+      const lab = String(labels.get(v) || '').toLowerCase();
+      if (lv === q) exact.push(v);
+      else if (lv.startsWith(q)) starts.push(v);
+      else if (lab.startsWith(q)) starts.push(v);
+      else if (lv.includes(q) || lab.includes(q)) contains.push(v);
+    }
+    const byLen = (a, b) => a.length - b.length || a.localeCompare(b);
+    starts.sort(byLen);
+    contains.sort(byLen);
+    values = [...exact, ...starts, ...contains];
+  }
+  const existing = vsPopup && vsPopup.kind === 'combo' && vsPopup.anchor === input ? vsPopup : null;
+  const prevActiveVal = existing && existing.active >= 0 && existing.items[existing.active]
+    ? existing.items[existing.active].value : null;
+  if (!values.length) {
+    if (existing) vsClosePopup();
+    return;
+  }
+  vsClosePopup();
+  const menu = el('div', { class: 'vs-dropdown vs-combo-menu', role: 'listbox' });
+  const items = [];
+  const mono = listId === 'varNameList' || listId === 'nodeIdList';
+  const popup = { kind: 'combo', anchor: input, menu, items, active: -1 };
+  function setActive(i, scroll = true) {
+    if (!items.length) { popup.active = -1; return; }
+    i = clamp(i, 0, items.length - 1);
+    items.forEach((it, idx) => it.item.classList.toggle('is-active', idx === i));
+    popup.active = i;
+    if (!scroll || !menu.isConnected) return;
+    const elItem = items[i].item;
+    const mr = menu.getBoundingClientRect();
+    const ir = elItem.getBoundingClientRect();
+    if (ir.top < mr.top + 4) menu.scrollTop -= (mr.top + 4 - ir.top);
+    else if (ir.bottom > mr.bottom - 4) menu.scrollTop += (ir.bottom - mr.bottom + 4);
+  }
+  for (const value of values) {
+    const idx = items.length;
+    const display = labels.get(value) || value;
+    const item = vsBuildMenuItem({
+      label: display,
+      tooltip: display,
+      selected: value === input.value,
+      mono,
+      onHover: () => setActive(idx, false),
+      onPick: () => vsPickComboValue(input, value),
+    });
+    items.push({ value, item });
+    menu.append(item);
+  }
+  document.body.append(menu);
+  input.classList.add('vs-combo-open');
+  vsPositionPopup(menu, input.getBoundingClientRect(), { minWidth: 180, maxHeight: 240 });
+  let active = 0;
+  if (prevActiveVal) {
+    const idx = items.findIndex(it => it.value === prevActiveVal);
+    if (idx >= 0) active = idx;
+  } else {
+    const curIdx = items.findIndex(it => it.value === input.value);
+    if (curIdx >= 0) active = curIdx;
+  }
+  setActive(active, true);
+  popup.move = (delta) => {
+    if (!items.length) return;
+    const next = popup.active < 0 ? 0 : (popup.active + delta + items.length) % items.length;
+    setActive(next, true);
+  };
+  popup.chooseActive = () => {
+    if (popup.active >= 0 && items[popup.active]) items[popup.active].item.click();
+  };
+  vsPopup = popup;
+  popup.cleanup = vsAttachPopupDismiss(menu, input, vsClosePopup);
+}
+
+let vsComboPicking = false;
+function vsPickComboValue(input, value) {
+  const changed = input.value !== value;
+  vsComboPicking = true;
+  try {
+    if (changed) {
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  } finally {
+    vsComboPicking = false;
+  }
+  vsClosePopup();
+  try {
+    input.focus({ preventScroll: true });
+    const n = input.value.length;
+    input.setSelectionRange(n, n);
+  } catch (e) { /* ignore */ }
+}
+
+function vsHandleComboKey(input, e) {
+  const open = vsPopup && vsPopup.kind === 'combo' && vsPopup.anchor === input;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!open) { vsOpenComboMenu(input, true); return; }
+    vsPopup.move(e.key === 'ArrowDown' ? 1 : -1);
+    return;
+  }
+  if (e.key === 'Enter') {
+    if (open && vsPopup.active >= 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      vsPopup.chooseActive();
+    }
+    return;
+  }
+  if (e.key === 'Escape') {
+    if (open) {
+      e.preventDefault();
+      e.stopPropagation();
+      vsClosePopup();
+    }
+    return;
+  }
+  if (e.key === 'Tab' && open) vsClosePopup();
+}
+
+function enhanceComboInput(input) {
+  if (!input || input.dataset.vsCombo === '1') return;
+  const listId = input.getAttribute('list');
+  if (!listId) return;
+  input.dataset.vsCombo = '1';
+  input.dataset.vsList = listId;
+  input.removeAttribute('list');
+  if (!input.hasAttribute('autocomplete')) input.setAttribute('autocomplete', 'off');
+  input.addEventListener('click', (e) => {
+    if (e.button !== 0 || input.disabled || input.readOnly) return;
+    vsOpenComboMenu(input, false);
+  });
+  input.addEventListener('input', () => {
+    if (vsComboPicking || input.disabled || input.readOnly) return;
+    vsOpenComboMenu(input, true);
+  });
+  input.addEventListener('keydown', (e) => vsHandleComboKey(input, e));
+}
+
+function enhanceCustomControlTree(root) {
+  if (!root || root.nodeType !== 1) return;
+  if (root.matches('select')) enhanceSelect(root);
+  else if (root.matches('input[list]')) enhanceComboInput(root);
+  if (root.querySelectorAll) {
+    for (const node of Array.from(root.querySelectorAll('select, input[list]'))) {
+      if (node.matches('select')) enhanceSelect(node);
+      else enhanceComboInput(node);
+    }
+  }
+}
+
+let vsControlsObserver = null;
+function initCustomControls() {
+  enhanceCustomControlTree(document.body);
+  if (typeof MutationObserver === 'undefined' || vsControlsObserver) return;
+  vsControlsObserver = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      for (const node of Array.from(m.addedNodes)) {
+        if (node.nodeType === 1) enhanceCustomControlTree(node);
+      }
+    }
+  });
+  vsControlsObserver.observe(document.body, { childList: true, subtree: true });
+}
+
+/* --------------------------------------------------------- datalists & refresh */
+
+function refreshDatalists() {
+  let nodeList = document.getElementById('nodeIdList');
+  if (!nodeList) {
+    nodeList = el('datalist', { id: 'nodeIdList' });
+    document.body.append(nodeList);
+  }
+  nodeList.textContent = '';
+  for (const id of nodeIds()) {
+    const node = getNode(id);
+    const preview = node ? nodeTextPreview(node, 24) : '';
+    nodeList.append(el('option', { value: id, label: preview ? `${id} · ${preview}` : id }));
+  }
+
+  let itemListEl = document.getElementById('itemIdList');
+  if (!itemListEl) {
+    itemListEl = el('datalist', { id: 'itemIdList' });
+    document.body.append(itemListEl);
+  }
+  itemListEl.textContent = '';
+  for (const item of itemList()) {
+    if (!item || typeof item.id !== 'string') continue;
+    itemListEl.append(el('option', { value: item.id, label: `${item.name || item.id} [${item.id}]` }));
+  }
+
+  let varList = document.getElementById('varNameList');
+  if (!varList) {
+    varList = el('datalist', { id: 'varNameList' });
+    document.body.append(varList);
+  }
+  varList.textContent = '';
+  const names = new Set([...Object.keys(BUILTIN_VARS), ...analyzeVariables().byName.keys()]);
+  for (const name of [...names].sort()) {
+    const desc = (BUILTIN_VARS[name] && BUILTIN_VARS[name].desc) || state.varMeta[name]?.description || '';
+    varList.append(el('option', { value: name, label: desc ? `${name} · ${desc}` : name }));
+  }
+}
+
+function renderAllDerived() {
+  refreshDatalists();
+  updateChrome();
+  updateSelInfo();
+  if (panelShown('items')) renderItemsView();
+  if (panelShown('music')) renderMusicView();
+  if (panelShown('achievements')) renderAchievementsView();
+  if (panelShown('variables')) refreshVarsView();
+  if (panelShown('issues')) renderIssues();
+}
+
+/* --------------------------------------------------------- load plot */
+
+async function loadPlot() {
+  const endActivity = beginActivity('加载 plot.json…');
+  try {
+    state.staticMode = await detectStaticMode();
+    let plot;
+    let ws = { layout: {}, varMeta: {} };
+    if (state.staticMode) {
+      plot = await loadStaticPlot();
+      ws = readStaticWorkspace();
+      state.itemsData = await loadStaticItems();
+      state.musicData = await loadStaticMusic();
+      state.achData = await loadStaticAchievements();
+    } else {
+      plot = await fetchJSON('/api/plot');
+      try { ws = await fetchJSON('/api/workspace'); } catch (e) { /* ignore */ }
+      const items = await fetchJSON('/api/items');
+      state.itemsData = validateItemsData(items.data);
+      const music = await fetchJSON('/api/music');
+      state.musicData = validateMusicData(music.data);
+      const ach = await fetchJSON('/api/achievements');
+      state.achData = validateAchievementsData(ach.data);
+    }
+    state.itemsDirty = false;
+    state.musicDirty = false;
+    state.achDirty = false;
+    state.selectedItemIndex = itemList().length ? 0 : -1;
+    state.selectedMusicIndex = musicTracks().length ? 0 : -1;
+    state.selectedAchIndex = achievementsList().length ? 0 : -1;
+    const data = plot.data;
+    if (!data.nodes || typeof data.nodes !== 'object' || Array.isArray(data.nodes)) data.nodes = {};
+    if (typeof data.start_node !== 'string') data.start_node = Object.keys(data.nodes)[0] || '';
+    state.data = data;
+    pruneCollapsedNodes();
+    state.path = plot.path || 'plot.json';
+    state.absPath = plot.absPath || '';
+    state.savedAt = plot.savedAt || '';
+    state.layout = ws.layout && typeof ws.layout === 'object' ? ws.layout : {};
+    state.varMeta = ws.varMeta && typeof ws.varMeta === 'object' ? ws.varMeta : {};
+    state.selectedId = null;
+    state.searchHits.clear();
+    state.issues = [];
+    state.dirty = false;
+    state.wholeDrafts = {};
+    wholeDraftMeta.clear();
+    state.savedPlotJson = JSON.stringify(state.data);
+    state.savedItemsJson = JSON.stringify(state.itemsData);
+    state.savedMusicJson = JSON.stringify(state.musicData);
+    state.savedAchJson = JSON.stringify(state.achData);
+    state.loaded = true;
+    state.segmentEdit = null;
+    state.rowOpen.clear();
+    state.randomOpen.clear();
+    ensurePositions(false);
+    validateAll();
+    renderAllDerived();
+    renderTree();
+    renderInspector();
+    fitViewToNodes();
+    resetHistory('加载');
+    if (plot.missing) {
+      setStatus('静态模式：尚未加载 plot.json，请点击「导入」选择本地 plot.json');
+    } else if (plot.example) {
+      setStatus(`已加载示例剧情 · ${nodeIds().length} 个节点（从顶栏「导入」可替换为你的 plot.json）`);
+    } else {
+      setStatus(`已加载 ${nodeIds().length} 个节点 · ${state.path}${state.staticMode ? '（静态模式）' : ''}`);
+    }
+    updatePathUI();
+  } catch (err) {
+    setStatus('加载失败');
+    toast(`加载 plot.json 失败：${err.message}`, 'err');
+  } finally {
+    endActivity();
+  }
+}
+
+/* --------------------------------------------------------- events */
+
+function closeMenus() {
+  for (const [menuId, btnId] of [['viewsMenu', 'btnViews']]) {
+    const menu = document.getElementById(menuId);
+    const btn = document.getElementById(btnId);
+    if (menu) menu.classList.add('hidden');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function toggleMenu(menuId, btnId) {
+  const menu = document.getElementById(menuId);
+  const btn = document.getElementById(btnId);
+  if (!menu || !btn) return;
+  const willOpen = menu.classList.contains('hidden');
+  closeMenus();
+  if (willOpen) {
+    menu.classList.remove('hidden');
+    btn.setAttribute('aria-expanded', 'true');
+  }
+}
+
+function bindEvents() {
+  // topbar
+  $('#btnSave').addEventListener('click', saveAll);
+  $('#btnItemAdd').addEventListener('click', addItem);
+  $('#btnItemSave').addEventListener('click', saveItems);
+  $('#btnItemImport').addEventListener('click', () => $('#itemFileInput').click());
+  $('#btnItemExport').addEventListener('click', exportItems);
+  $('#itemFilter').addEventListener('input', renderItemsView);
+  $('#btnMusicAdd').addEventListener('click', addMusicTrack);
+  $('#btnMusicSave').addEventListener('click', saveMusic);
+  $('#btnMusicImport').addEventListener('click', () => $('#musicFileInput').click());
+  $('#btnMusicExport').addEventListener('click', exportMusic);
+  $('#musicFilter').addEventListener('input', renderMusicView);
+  $('#musicFileInput').addEventListener('change', async () => {
+    const file = $('#musicFileInput').files?.[0];
+    await importMusicFile(file);
+    $('#musicFileInput').value = '';
+  });
+  $('#btnAchAdd').addEventListener('click', addAchievement);
+  $('#btnAchSave').addEventListener('click', saveAchievements);
+  $('#btnAchImport').addEventListener('click', () => $('#achFileInput').click());
+  $('#btnAchExport').addEventListener('click', exportAchievements);
+  $('#achFilter').addEventListener('input', renderAchievementsView);
+  $('#achFileInput').addEventListener('change', async () => {
+    const file = $('#achFileInput').files?.[0];
+    await importAchievementsFile(file);
+    $('#achFileInput').value = '';
+  });
+  $('#itemFileInput').addEventListener('change', async () => {
+    const file = $('#itemFileInput').files?.[0];
+    await importItemsFile(file);
+    $('#itemFileInput').value = '';
+  });
+  $('#btnUndo').addEventListener('click', undo);
+  $('#btnRedo').addEventListener('click', redo);
+  const inspContentEl = $('#inspContent');
+  if (inspContentEl) inspContentEl.addEventListener('scroll', syncInspDirFromScroll, { passive: true });
+  $('#btnRefresh').addEventListener('click', async () => {
+    if (state.dirty || state.itemsDirty || state.musicDirty || state.achDirty || hasPendingWholeDrafts()) {
+      const msg = state.staticMode
+        ? '当前有未保存的修改，重新加载会丢弃它们。确定继续吗？'
+        : '当前有未保存的修改，重新从磁盘加载会丢弃它们。确定继续吗？';
+      const ok = await askConfirm('重新加载', msg, '丢弃并重新加载', true);
+      if (!ok) return;
+    }
+    await loadPlot();
+    toast(state.staticMode ? '已重新加载' : '已从磁盘重新加载', 'ok');
+  });
+  $('#btnImport').addEventListener('click', openImportModal);
+  $('#btnExport').addEventListener('click', openExportModal);
+  $('#btnValidate').addEventListener('click', () => {
+    validateAll();
+    renderIssues();
+    switchTab('issues');
+    const e = state.issues.filter(i => i.severity === 'error').length;
+    const w = state.issues.filter(i => i.severity === 'warning').length;
+    toast(e || w ? `校验完成：${e} 个错误，${w} 个警告` : '校验完成：没有问题', e ? 'err' : w ? '' : 'ok');
+  });
+  $('#btnPreview').addEventListener('click', openPreviewModal);
+  $('#btnTheme').addEventListener('click', toggleTheme);
+  $('#btnHelp').addEventListener('click', openHelpModal);
+  const quickBtn = $('#btnModeQuick');
+  const proBtn = $('#btnModePro');
+  if (quickBtn) quickBtn.addEventListener('click', () => setEditorMode('quick'));
+  if (proBtn) proBtn.addEventListener('click', () => setEditorMode('pro'));
+
+  // menus
+  $('#btnViews').addEventListener('click', (e) => {
+    e.stopPropagation();
+    renderViewsMenu();
+    toggleMenu('viewsMenu', 'btnViews');
+  });
+  for (const menu of $$('.popover-menu')) {
+    menu.addEventListener('click', (e) => {
+      if (e.target.closest('.menu-item')) closeMenus();
+    });
+  }
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.menu-wrap')) closeMenus();
+  });
+
+  // tabs
+  for (const btn of $$('#tabs .tab')) {
+    btn.addEventListener('click', () => {
+      if (state.tabDragGuard) return;
+      switchTab(btn.dataset.tab);
+    });
+  }
+
+  // tree viewport
+  const viewport = $('#treeViewport');
+  viewport.addEventListener('mousedown', (e) => {
+    if (e.target.closest('.node-card') && !state.spaceDown && e.button === 0) return;
+    if (e.button === 0 || e.button === 1 || e.button === 2) {
+      e.stopPropagation();
+      startPan(e);
+    }
+  });
+  viewport.addEventListener('contextmenu', (e) => e.preventDefault());
+  // 滚轮口径与游戏 PlotTree::run() 一致：
+  // · 离散的鼠标滚轮（整数格）以光标为锚点缩放，每格 1.15 倍、单次最多 4 格
+  // · 触控板的细粒度滚动量（不足一格或非整数格）平移画面，不缩放
+  // · 水平滚轮或 Shift + 滚轮横向平移
+  // · 触控板双指捏合（浏览器发 ctrl + 细粒度滚轮）与 Ctrl + 滚轮仍然缩放
+  const WHEEL_PAN_STEP = 40; // 一格（100px）对应的平移距离
+  const wheelNotches = (e, value) => {
+    if (!value) return 0;
+    if (e.deltaMode === 1) return value / 3; // 行模式（Firefox）：一格 3 行
+    if (e.deltaMode === 2) return value;
+    return value / 100;                       // 像素模式（Chrome）：一格 100px
+  };
+  const isWheelNotch = (n) => Math.abs(n) >= 1 && Math.abs(n - Math.round(n)) <= 0.001;
+  const PINCH_ZOOM_SENSITIVITY = 0.01; // 触控板捏合的缩放灵敏度（0.0015 太细）
+  viewport.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const nx = wheelNotches(e, e.deltaX);
+    const ny = wheelNotches(e, e.deltaY);
+    const pinch = e.ctrlKey || e.metaKey;
+    // 横向分量独立处理：Shift + 滚轮（部分浏览器会把纵向滚轮换到 deltaX 上）、
+    // 水平滚轮或触控板横扫；和纵向的平移 / 缩放可以同时生效
+    const dx = e.shiftKey && nx === 0 ? ny : nx;
+    if (dx) state.view.x -= dx * WHEEL_PAN_STEP;
+    if (e.shiftKey) {
+      if (dx) scheduleViewRender();
+      return;
+    }
+    if (pinch) {
+      // 双指捏合 / Ctrl + 滚轮：以光标为锚点缩放；横向分量已在上面同时平移
+      const notchY = isWheelNotch(ny);
+      const factor = notchY
+        ? Math.pow(1.15, -clamp(ny, -4, 4))
+        : Math.exp(-e.deltaY * PINCH_ZOOM_SENSITIVITY);
+      zoomAt(e.clientX, e.clientY, factor);
+      return;
+    }
+    if (!isWheelNotch(ny)) {
+      // 触控板的细粒度纵向滚动量：纵向平移
+      state.view.y -= ny * WHEEL_PAN_STEP;
+      scheduleViewRender();
+      return;
+    }
+    // 离散的鼠标滚轮：纵向以光标为锚点缩放
+    const steps = clamp(ny, -4, 4);
+    zoomAt(e.clientX, e.clientY, Math.pow(1.15, -steps));
+  }, { passive: false });
+  // 单指触摸拖动平移（对应游戏里的 TouchBegan / TouchMoved / TouchEnded）
+  let panTouchId = null;
+  let panTouchX = 0;
+  let panTouchY = 0;
+  viewport.addEventListener('touchstart', (e) => {
+    if (panTouchId !== null) return;
+    const t = e.changedTouches[0];
+    if (!t) return;
+    panTouchId = t.identifier;
+    panTouchX = t.clientX;
+    panTouchY = t.clientY;
+  }, { passive: true });
+  viewport.addEventListener('touchmove', (e) => {
+    if (panTouchId === null) return;
+    for (const t of e.changedTouches) {
+      if (t.identifier !== panTouchId) continue;
+      state.view.x += t.clientX - panTouchX;
+      state.view.y += t.clientY - panTouchY;
+      panTouchX = t.clientX;
+      panTouchY = t.clientY;
+      scheduleViewRender();
+    }
+  }, { passive: true });
+  const endPanTouch = (e) => {
+    for (const t of e.changedTouches) {
+      if (t.identifier === panTouchId) panTouchId = null;
+    }
+  };
+  viewport.addEventListener('touchend', endPanTouch, { passive: true });
+  viewport.addEventListener('touchcancel', endPanTouch, { passive: true });
+  viewport.addEventListener('dblclick', (e) => {
+    if (e.target.closest('.node-card')) return;
+    if (e.target.closest('#findBox')) return;
+    const wp = worldPointFromClient(e.clientX, e.clientY);
+    addNode(wp.x - CARD_W / 2, wp.y - 30);
+  });
+  viewport.addEventListener('mousemove', (e) => {
+    const wp = worldPointFromClient(e.clientX, e.clientY);
+    $('#cursorPos').textContent = `x ${Math.round(wp.x)} · y ${Math.round(wp.y)} · ${Math.round(state.view.k * 100)}%`;
+  });
+
+  // tree tools
+  $('#btnFit').addEventListener('click', fitViewToNodes);
+  $('#btnExpandCollapsed').addEventListener('click', expandAllCollapsedNodes);
+  $('#btnFind').addEventListener('click', () => {
+    closeMenus();
+    switchTab('tree');
+    openFind();
+  });
+  $('#btnLayout').addEventListener('click', () => {
+    const all = computeAutoLayout();
+    state.layout = {};
+    for (const [id, pos] of Object.entries(all)) state.layout[id] = { ...pos };
+    markLayoutChange('自动整理布局');
+    renderTree();
+    fitViewToNodes();
+    toast('已自动整理节点布局', 'ok');
+  });
+  $('#btnClearLayout').addEventListener('click', () => {
+    state.layout = {};
+    ensurePositions(false);
+    markLayoutChange('清除布局');
+    renderTree();
+    fitViewToNodes();
+    toast('已清除节点位置并重新布局', 'ok');
+  });
+  $('#chkAutoLayout').addEventListener('change', () => {
+    localStorage.setItem('plotEditorAutoLayout', $('#chkAutoLayout').checked ? '1' : '0');
+  });
+  $('#btnAddNodeEmpty').addEventListener('click', addNodeAtCenter);
+  $('#btnAddNode').addEventListener('click', addNodeAtCenter);
+  $('#btnZoomIn').addEventListener('click', () => zoomTreeByCenter(1.2));
+  $('#btnZoomOut').addEventListener('click', () => zoomTreeByCenter(1 / 1.2));
+  $('#btnSetStartEmpty').addEventListener('click', () => {
+    if (state.selectedId && getNode(state.selectedId)) {
+      state.data.start_node = state.selectedId;
+      markDirty(); renderTree(); renderInspector(); scheduleValidate();
+      toast(`起点已设为 ${state.selectedId}`, 'ok');
+    } else toast('先选中一个节点', 'err');
+  });
+  const minimap = $('#minimap');
+  const chkMinimap = $('#chkMinimap');
+  const applyMinimapVisibility = (show, persist) => {
+    minimap.classList.toggle('hidden', !show);
+    if (chkMinimap) chkMinimap.checked = show;
+    if (persist) {
+      try { localStorage.setItem('plotEditorMinimap', show ? '1' : '0'); } catch (e) { /* ignore */ }
+    }
+    if (show) renderMinimap(); else miniBounds = null;
+  };
+  chkMinimap.addEventListener('change', () => applyMinimapVisibility(chkMinimap.checked, true));
+  minimap.addEventListener('click', minimapClick);
+
+  // find box
+  const findInput = $('#findInput');
+  findInput.addEventListener('input', () => renderFindResults(findInput.value));
+  findInput.addEventListener('blur', () => {
+    setTimeout(() => {
+      const box = $('#findBox');
+      if (box && !box.contains(document.activeElement)) closeFind();
+    }, 150);
+  });
+  document.addEventListener('pointerdown', (e) => {
+    const box = $('#findBox');
+    if (!box || box.classList.contains('hidden')) return;
+    const target = e.target;
+    if (target && target.closest && (target.closest('#findBox') || target.closest('#btnFind'))) return;
+    closeFind();
+  }, true);
+  findInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const first = $('#findResults .find-item');
+      if (first && !first.classList.contains('muted')) first.click();
+    } else if (e.key === 'Escape') {
+      closeFind();
+    }
+  });
+
+  // variables controls
+  $('#varFilter').addEventListener('input', () => {
+    renderVarsSide();
+  });
+  $('#btnRevalidate').addEventListener('click', () => {
+    validateAll();
+    renderIssues();
+    toast('已重新校验', 'ok');
+  });
+
+  // issue filters / navigation
+  for (const btn of $$('#issueFilter .seg-btn')) {
+    btn.addEventListener('click', () => {
+      state.issueFilter = btn.dataset.filter || 'all';
+      renderIssues();
+    });
+  }
+  $('#btnIssuePrev').addEventListener('click', () => stepIssue(-1));
+  $('#btnIssueNext').addEventListener('click', () => stepIssue(1));
+
+  // modal
+  $('#modalClose').addEventListener('click', closeModal);
+  $('#modalBackdrop').addEventListener('mousedown', (e) => {
+    if (e.target === $('#modalBackdrop')) closeModal();
+  });
+
+  document.addEventListener('focusin', (e) => {
+    const target = e.target;
+    if (target && typeof target.value === 'string' && target.matches && target.matches('input, textarea')) {
+      target.dataset.historyBase = target.value;
+    }
+  });
+
+  // keyboard
+  window.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName || '').toLowerCase();
+    const inField = tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable);
+    if (e.key === 'Escape') {
+      if (vsPopup) { vsClosePopup(); e.preventDefault(); return; }
+      if (state.modalOpen) { closeModal(); e.preventDefault(); return; }
+      if (document.querySelector('.popover-menu:not(.hidden)')) { closeMenus(); e.preventDefault(); return; }
+      if (state.connect) { state.connect = null; $('#tempEdgeLayer').textContent = ''; return; }
+      if (!$('#findBox').classList.contains('hidden')) { closeFind(); return; }
+      if (!inField && state.searchHits.size) { state.searchHits.clear(); setSelectionClasses(); return; }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      saveAll();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !state.modalOpen) {
+      const zkey = e.key;
+      if (zkey === '=' || zkey === '+' || e.code === 'NumpadAdd') {
+        e.preventDefault();
+        adjustPanelZoom(activeZoomPanelId(), PANEL_ZOOM_STEP);
+        return;
+      }
+      if (zkey === '-' || zkey === '_' || e.code === 'NumpadSubtract') {
+        e.preventDefault();
+        adjustPanelZoom(activeZoomPanelId(), -PANEL_ZOOM_STEP);
+        return;
+      }
+      if (zkey === '0' || e.code === 'Numpad0') {
+        e.preventDefault();
+        resetPanelZoom(activeZoomPanelId());
+        return;
+      }
+    }
+    const activeText = e.target && e.target.matches && e.target.matches('input:not([type=checkbox]):not([type=radio]):not([type=range]), textarea');
+    const uncommittedField = activeText && typeof e.target.value === 'string'
+      && e.target.dataset.historyBase !== undefined
+      && e.target.value !== e.target.dataset.historyBase;
+    const inFreeField = inField && e.target.closest && (e.target.closest('.find-box') || e.target.closest('.popover-menu') || e.target.closest('.modal-backdrop') || e.target.closest('[data-native-undo]') || uncommittedField);
+    if ((e.ctrlKey || e.metaKey) && !state.modalOpen && !inFreeField) {
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        undo();
+        return;
+      }
+      if (key === 'y' || (key === 'z' && e.shiftKey)) {
+        e.preventDefault();
+        redo();
+        return;
+      }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      switchTab('tree');
+      openFind();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
+      if (!inField && state.selectedId) {
+        e.preventDefault();
+        duplicateNode(state.selectedId);
+      }
+      return;
+    }
+    if (e.key === 'F1') {
+      e.preventDefault();
+      if (!state.modalOpen) openHelpModal();
+      return;
+    }
+    if (e.key === 'F8') {
+      e.preventDefault();
+      if (state.modalOpen) closeModal();
+      stepIssue(e.shiftKey ? -1 : 1);
+      return;
+    }
+    if (!inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const tabs = Object.keys(DOCK_PANELS).filter(t => DOCK_PANELS[t].tab && panelZone(t) === 'center');
+        if (!tabs.length) return;
+        const idx = tabs.indexOf(state.dock && state.dock.activeCenter);
+        switchTab(tabs[(idx + 1) % tabs.length]);
+        return;
+      }
+      if (e.code === 'Space') {
+        state.spaceDown = true;
+        e.preventDefault();
+        return;
+      }
+      if (e.key === 'Delete' && state.selectedId && !state.modalOpen) {
+        e.preventDefault();
+        deleteNode(state.selectedId);
+        return;
+      }
+      if ((state.activePanel === 'tree' || state.activeTab === 'tree') && !state.modalOpen) {
+        if (!state.selectedId) return;
+        const id = state.selectedId;
+        const pos = state.layout[id];
+        if (!pos) return;
+        let dx = 0, dy = 0;
+        if (e.key === 'ArrowLeft') dx = -20;
+        else if (e.key === 'ArrowRight') dx = 20;
+        else if (e.key === 'ArrowUp') dy = -20;
+        else if (e.key === 'ArrowDown') dy = 20;
+        if (dx || dy) {
+          e.preventDefault();
+          state.layout[id] = { x: pos.x + dx, y: pos.y + dy };
+          const card = state.cardEls.get(id);
+          if (card) {
+            card.style.left = `${pos.x + dx}px`;
+            card.style.top = `${pos.y + dy}px`;
+            card._px = pos.x + dx;
+            card._py = pos.y + dy;
+          }
+          const rect = state.cardRects.get(id);
+          if (rect) { rect.x = pos.x + dx; rect.y = pos.y + dy; }
+          scheduleEdgesRender();
+          recordHistory('移动节点', { mergeKey: `arrow:${id}` });
+          scheduleWorkspaceSave();
+        }
+      }
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'Space') state.spaceDown = false;
+  });
+  window.addEventListener('beforeunload', (e) => {
+    if (state.dirty || state.itemsDirty || state.musicDirty || state.achDirty || hasPendingWholeDrafts()) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+  window.addEventListener('resize', () => {
+    refreshViewportSize();
+    scheduleMinimapRender();
+  });
+  const treeViewport = $('#treeViewport');
+  if (treeViewport && typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => {
+      refreshViewportSize();
+      scheduleMinimapRender();
+    });
+    ro.observe(treeViewport);
+  }
+}
+
+/* --------------------------------------------------------- init */
+
+function applyTheme(theme, persist = true) {
+  const t = theme === 'light' ? 'light' : 'dark';
+  if (t === 'light') document.documentElement.setAttribute('data-vs-theme', 'light');
+  else document.documentElement.removeAttribute('data-vs-theme');
+  clearCssVarCache();
+  if (persist) {
+    try { localStorage.setItem('plotEditorTheme', t); } catch (_) { /* ignore */ }
+  }
+  const btn = $('#btnTheme');
+  if (btn) btn.title = t === 'light' ? '切换为深色主题' : '切换为浅色主题';
+  scheduleEdgesRender();
+  scheduleMinimapRender();
+}
+
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute('data-vs-theme') === 'light' ? 'light' : 'dark';
+  applyTheme(cur === 'light' ? 'dark' : 'light');
+}
+
+function applyModeUI() {
+  const quick = isQuickMode();
+  document.documentElement.classList.toggle('quick-mode', quick);
+  if (document.body) document.body.classList.toggle('quick-mode', quick);
+  const q = $('#btnModeQuick');
+  const p = $('#btnModePro');
+  if (q) {
+    q.classList.toggle('active', quick);
+    q.setAttribute('aria-pressed', quick ? 'true' : 'false');
+  }
+  if (p) {
+    p.classList.toggle('active', !quick);
+    p.setAttribute('aria-pressed', !quick ? 'true' : 'false');
+  }
+}
+
+function setEditorMode(mode, opts = {}) {
+  const next = mode === 'quick' ? 'quick' : 'pro';
+  if (state.editorMode === next) {
+    applyModeUI();
+    return;
+  }
+  state.editorMode = next;
+  try { localStorage.setItem('plotEditorMode', next); } catch (e) { /* ignore */ }
+  applyModeUI();
+  const activeSection = inspectorSectionKeys().includes(state.inspDirActive)
+    ? state.inspDirActive : (next === 'quick' ? 'text' : 'basic');
+  focusInspectorSection(activeSection);
+  if (opts.rerender === false) return;
+  renderInspector();
+  toast(next === 'quick' ? '已切换到快速模式：只显示正文、选项、条件与效果' : '已切换到专业模式：显示完整字段与高级功能', 'ok');
+}
+
+const tooltipState = { timer: 0, pending: null, active: null };
+
+function clearTooltipTimer() {
+  if (tooltipState.timer) {
+    clearTimeout(tooltipState.timer);
+    tooltipState.timer = 0;
+  }
+  tooltipState.pending = null;
+}
+
+function hideTooltipVisual() {
+  const tip = document.getElementById('uiTooltip');
+  if (tip) tip.classList.add('hidden');
+}
+
+function moveTitleToTooltipData(el) {
+  if (!el || el.nodeType !== 1) return;
+  const title = el.getAttribute('title');
+  if (title === null) return;
+  if (title.trim()) el.setAttribute('data-tooltip-title', title);
+  else el.removeAttribute('data-tooltip-title');
+  el.removeAttribute('title');
+}
+
+function migrateTooltipTitles(root) {
+  if (!root || root.nodeType !== 1) return;
+  if (root.hasAttribute('title')) moveTitleToTooltipData(root);
+  if (root.querySelectorAll) root.querySelectorAll('[title]').forEach(moveTitleToTooltipData);
+}
+
+function hideTooltip() {
+  clearTooltipTimer();
+  hideTooltipVisual();
+  tooltipState.active = null;
+}
+
+function showTooltip(el) {
+  const tip = document.getElementById('uiTooltip');
+  if (!tip || !el || !el.isConnected) return;
+  moveTitleToTooltipData(el);
+  const text = el.getAttribute('data-tooltip-title');
+  if (!text || !text.trim()) return;
+  tip.textContent = text.trim();
+  tip.style.visibility = 'hidden';
+  tip.classList.remove('hidden');
+  const rect = el.getBoundingClientRect();
+  const w = tip.offsetWidth;
+  const h = tip.offsetHeight;
+  let left = rect.left + rect.width / 2 - w / 2;
+  let top = rect.bottom + 8;
+  if (top + h > window.innerHeight - 8) top = rect.top - h - 8;
+  if (top < 8) top = Math.min(rect.bottom + 8, window.innerHeight - h - 8);
+  left = Math.max(8, Math.min(left, window.innerWidth - w - 8));
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(Math.max(8, top))}px`;
+  tip.style.visibility = '';
+  tooltipState.active = el;
+}
+
+function scheduleTooltip(el) {
+  if (!el) return;
+  moveTitleToTooltipData(el);
+  const text = el.getAttribute('data-tooltip-title');
+  if (!text || !text.trim()) {
+    if (tooltipState.active || tooltipState.pending) hideTooltip();
+    return;
+  }
+  if (tooltipState.active === el || tooltipState.pending === el) return;
+  clearTooltipTimer();
+  if (tooltipState.active) hideTooltip();
+  tooltipState.pending = el;
+  tooltipState.timer = setTimeout(() => {
+    const target = tooltipState.pending;
+    tooltipState.timer = 0;
+    tooltipState.pending = null;
+    if (target === el) showTooltip(el);
+  }, 260);
+}
+
+let tooltipTitleObserver = null;
+
+function initTooltips() {
+  migrateTooltipTitles(document.body);
+  if (!tooltipTitleObserver && document.body) {
+    tooltipTitleObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === 'attributes' && record.attributeName === 'title') {
+          moveTitleToTooltipData(record.target);
+        } else if (record.type === 'childList') {
+          for (const node of record.addedNodes) {
+            if (node.nodeType === 1) migrateTooltipTitles(node);
+          }
+        }
+      }
+    });
+    tooltipTitleObserver.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['title'] });
+  }
+  document.addEventListener('pointerover', (e) => {
+    const el = e.target && e.target.closest ? e.target.closest('[title], [data-tooltip-title]') : null;
+    if (!el) {
+      if (tooltipState.active || tooltipState.pending) hideTooltip();
+      return;
+    }
+    scheduleTooltip(el);
+  });
+  document.addEventListener('pointerout', (e) => {
+    const to = e.relatedTarget;
+    const active = tooltipState.active;
+    if (active && (e.target === active || active.contains(e.target))) {
+      if (!to || !active.contains(to)) hideTooltip();
+      return;
+    }
+    const pending = tooltipState.pending;
+    if (pending && (e.target === pending || pending.contains(e.target))) {
+      if (!to || !pending.contains(to)) clearTooltipTimer();
+    }
+  });
+  document.addEventListener('pointerdown', () => {
+    if (tooltipState.active) hideTooltipVisual();
+    else hideTooltip();
+  }, true);
+  document.addEventListener('scroll', hideTooltip, true);
+  window.addEventListener('resize', hideTooltip);
+  window.addEventListener('blur', hideTooltip);
+}
+
+async function init() {
+  applyTheme(localStorage.getItem('plotEditorTheme') === 'light' ? 'light' : 'dark', false);
+  state.collapsedNodes = loadCollapsedNodes();
+  state.editorMode = localStorage.getItem('plotEditorMode') === 'quick' ? 'quick' : 'pro';
+  applyModeUI();
+  const savedAuto = localStorage.getItem('plotEditorAutoLayout');
+  if (savedAuto === '0') $('#chkAutoLayout').checked = false;
+  if (localStorage.getItem('plotEditorMinimap') === '0') {
+    $('#chkMinimap').checked = false;
+    $('#minimap').classList.add('hidden');
+  }
+  const savedView = localStorage.getItem('plotEditorTextView');
+  if (savedView === 'paragraph' || savedView === 'sentence') state.textView = savedView;
+  const savedRandomView = localStorage.getItem('plotEditorRandomTextView');
+  if (savedRandomView === 'paragraph' || savedRandomView === 'sentence') state.randomTextView = savedRandomView;
+  const savedSplitMode = localStorage.getItem('plotEditorSplitMode');
+  if (savedSplitMode === 'sentence' || savedSplitMode === 'whole') state.splitMode = savedSplitMode;
+  const savedSplitMax = localStorage.getItem('plotEditorSplitMaxLen');
+  if (savedSplitMax !== null) {
+    const n = Number(savedSplitMax);
+    if (Number.isFinite(n)) state.splitMaxLen = n >= 8 ? clamp(n, 8, 200) : 0;
+  }
+  const svg = $('#treeSvg');
+  svg.style.left = `${-SVG_OFFSET}px`;
+  svg.style.top = `${-SVG_OFFSET}px`;
+  svg.style.width = `${SVG_OFFSET * 2}px`;
+  svg.style.height = `${SVG_OFFSET * 2}px`;
+  initTooltips();
+  initCustomControls();
+  initPanelZoom();
+  bindEvents();
+  initDockLayout();
+  await loadPlot();
+}
+
+document.addEventListener('DOMContentLoaded', init);

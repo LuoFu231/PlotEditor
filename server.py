@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""PlotEditor backend (plot.json visual editor).
+
+仅使用 Python 标准库 + 已安装的 pypinyin / jieba：
+  python server.py
+  python server.py --plot path/to/plot.json --port 8765 --no-open
+  python server.py --data-dir path/to/data
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+TOOL_DIR = Path(__file__).resolve().parent
+ROOT = TOOL_DIR
+STATIC_DIR = TOOL_DIR / "static"
+EXAMPLE_DIR = STATIC_DIR / "example"
+BACKUP_DIR = TOOL_DIR / "backups"
+WORKSPACE_PATH = TOOL_DIR / ".workspace.json"
+DATA_DIR = TOOL_DIR / "data"
+DEFAULT_PLOT = DATA_DIR / "plot.json"
+ITEMS_PATH = DATA_DIR / "items.json"
+MUSIC_PATH = DATA_DIR / "music.json"
+ACHIEVEMENTS_PATH = DATA_DIR / "achievements.json"
+
+PLOT_PATH = DEFAULT_PLOT
+LOCK = threading.Lock()
+
+IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# 分词 / 拼音逻辑放在 static/py/tokenizer.py，本地服务与 Pyodide 静态版共用同一份实现。
+sys.path.insert(0, str(TOOL_DIR / "static" / "py"))
+from tokenizer import (  # noqa: E402
+    _prepare_pinyin,
+    generate_code,
+    generate_tokens,
+    reflow_line,
+)
+
+
+def read_plot(path: Path) -> dict:
+    raw = path.read_bytes()
+    text = raw.decode("utf-8-sig")
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("plot.json 顶层必须是一个对象")
+    if not isinstance(data.get("nodes"), dict):
+        raise ValueError('plot.json 缺少 "nodes" 对象')
+    return data
+
+
+def serialize_plot(data: dict) -> bytes:
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    if text.startswith("\ufeff"):
+        text = text.lstrip("\ufeff")
+    text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    return ("\ufeff" + text).encode("utf-8")
+
+
+def backup_plot(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        target = BACKUP_DIR / f"{path.stem}-{stamp}.json"
+        suffix = 1
+        while target.exists():
+            target = BACKUP_DIR / f"{path.stem}-{stamp}-{suffix}.json"
+            suffix += 1
+        shutil.copy2(path, target)
+        backups = sorted(BACKUP_DIR.glob(f"{path.stem}-*.json"), key=lambda p: p.stat().st_mtime)
+        for old in backups[:-20]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def write_plot(path: Path, data: dict) -> None:
+    if not isinstance(data, dict) or not isinstance(data.get("nodes"), dict):
+        raise ValueError("数据格式不正确：顶层需要 nodes 对象")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    backup_plot(path)
+    encoded = serialize_plot(data)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(encoded)
+    os.replace(tmp, path)
+
+
+def seed_example_data(data_dir: Path, target_plot: Path) -> bool:
+    """数据目录缺少文件时用内置示例补全，保证首次启动即可直接使用。"""
+    if not EXAMPLE_DIR.is_dir():
+        return False
+    data_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("plot.json", "items.json", "music.json", "achievements.json"):
+        src = EXAMPLE_DIR / name
+        dst = data_dir / name
+        if src.is_file() and not dst.exists():
+            shutil.copy2(src, dst)
+    return target_plot.is_file()
+
+
+def read_items() -> dict:
+    data = json.loads(ITEMS_PATH.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise ValueError('items.json 顶层需要包含 "items" 数组')
+    return data
+
+
+def write_items(data: dict) -> None:
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise ValueError('数据格式不正确：顶层需要 items 数组')
+    ids: set[str] = set()
+    for index, item in enumerate(data["items"]):
+        if not isinstance(item, dict):
+            raise ValueError(f"items[{index}] 必须是对象")
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", item_id):
+            raise ValueError(f"items[{index}].id 必须是非空字母、数字、下划线或连字符")
+        if item_id in ids:
+            raise ValueError(f"道具编号重复：{item_id}")
+        ids.add(item_id)
+        for field in ("type", "name", "desc"):
+            if field in item and not isinstance(item[field], str):
+                raise ValueError(f"items[{index}].{field} 必须是字符串")
+        if "box" in item and not isinstance(item["box"], bool):
+            raise ValueError(f"items[{index}].box 必须是布尔值")
+        if "doc" in item and (not isinstance(item["doc"], list) or not all(isinstance(line, str) for line in item["doc"])):
+            raise ValueError(f"items[{index}].doc 必须是字符串数组")
+    ITEMS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    if ITEMS_PATH.is_file():
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        target = BACKUP_DIR / f"items-{stamp}.json"
+        suffix = 1
+        while target.exists():
+            target = BACKUP_DIR / f"items-{stamp}-{suffix}.json"
+            suffix += 1
+        shutil.copy2(ITEMS_PATH, target)
+        backups = sorted(BACKUP_DIR.glob("items-*.json"), key=lambda path: path.stat().st_mtime)
+        for old in backups[:-20]:
+            old.unlink()
+    text = json.dumps(data, ensure_ascii=False, indent=2).replace("\r\n", "\n").replace("\n", "\r\n")
+    tmp = ITEMS_PATH.with_name(ITEMS_PATH.name + ".tmp")
+    tmp.write_bytes(("\ufeff" + text).encode("utf-8"))
+    os.replace(tmp, ITEMS_PATH)
+
+
+def read_music() -> dict:
+    data = json.loads(MUSIC_PATH.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not isinstance(data.get("tracks"), list):
+        raise ValueError('music.json 顶层需要包含 "tracks" 数组')
+    return data
+
+
+def write_music(data: dict) -> None:
+    if not isinstance(data, dict) or not isinstance(data.get("tracks"), list):
+        raise ValueError('数据格式不正确：顶层需要 tracks 数组')
+    ids: set[int] = set()
+    for index, track in enumerate(data["tracks"]):
+        if not isinstance(track, dict):
+            raise ValueError(f"tracks[{index}] 必须是对象")
+        track_id = track.get("id")
+        if isinstance(track_id, bool) or not isinstance(track_id, int) or track_id < 1:
+            raise ValueError(f"tracks[{index}].id 必须是大于 0 的整数（0 保留为停止音乐）")
+        if track_id in ids:
+            raise ValueError(f"曲目编号重复：{track_id}")
+        ids.add(track_id)
+        for field in ("name", "file"):
+            if not isinstance(track.get(field), str) or not track[field].strip():
+                raise ValueError(f"tracks[{index}].{field} 不能为空")
+        file_path = track["file"].replace("\\", "/")
+        if file_path.startswith("/") or re.match(r"^[A-Za-z]:", file_path) or ".." in file_path.split("/"):
+            raise ValueError(f"tracks[{index}].file 必须是仓库内相对路径，不能包含 ..")
+    default_track = data.get("default_track", data["tracks"][0]["id"] if data["tracks"] else 0)
+    if isinstance(default_track, bool) or not isinstance(default_track, int) or (default_track != 0 and default_track not in ids):
+        raise ValueError("default_track 必须是 0 或曲目表中存在的编号")
+    MUSIC_PATH.parent.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    if MUSIC_PATH.is_file():
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        target = BACKUP_DIR / f"music-{stamp}.json"
+        suffix = 1
+        while target.exists():
+            target = BACKUP_DIR / f"music-{stamp}-{suffix}.json"
+            suffix += 1
+        shutil.copy2(MUSIC_PATH, target)
+        backups = sorted(BACKUP_DIR.glob("music-*.json"), key=lambda path: path.stat().st_mtime)
+        for old in backups[:-20]:
+            old.unlink()
+    text = json.dumps(data, ensure_ascii=False, indent=2).replace("\r\n", "\n").replace("\n", "\r\n")
+    tmp = MUSIC_PATH.with_name(MUSIC_PATH.name + ".tmp")
+    tmp.write_bytes(("\ufeff" + text).encode("utf-8"))
+    os.replace(tmp, MUSIC_PATH)
+
+
+def read_achievements() -> dict:
+    data = json.loads(ACHIEVEMENTS_PATH.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not isinstance(data.get("achievements"), list):
+        raise ValueError('achievements.json 顶层需要包含 "achievements" 数组')
+    return data
+
+
+def write_achievements(data: dict) -> None:
+    if not isinstance(data, dict) or not isinstance(data.get("achievements"), list):
+        raise ValueError('数据格式不正确：顶层需要 achievements 数组')
+    ids: set[str] = set()
+    for index, item in enumerate(data["achievements"]):
+        if not isinstance(item, dict):
+            raise ValueError(f"achievements[{index}] 必须是对象")
+        ach_id = item.get("id")
+        if not isinstance(ach_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", ach_id):
+            raise ValueError(f"achievements[{index}].id 必须是非空字母、数字、下划线或连字符")
+        if ach_id in ids:
+            raise ValueError(f"成就编号重复：{ach_id}")
+        ids.add(ach_id)
+        for field in ("name", "desc", "icon", "condition"):
+            if field in item and not isinstance(item[field], str):
+                raise ValueError(f"achievements[{index}].{field} 必须是字符串")
+        if not isinstance(item.get("name"), str) or not item["name"].strip():
+            raise ValueError(f"achievements[{index}].name 不能为空")
+        if "ending" in item and not isinstance(item["ending"], bool):
+            raise ValueError(f"achievements[{index}].ending 必须是布尔值")
+        icon = item.get("icon", "")
+        if isinstance(icon, str) and icon.strip():
+            icon_path = icon.replace("\\", "/")
+            if icon_path.startswith("/") or re.match(r"^[A-Za-z]:", icon_path) or ".." in icon_path.split("/"):
+                raise ValueError(f"achievements[{index}].icon 必须是仓库内相对路径，不能包含 ..")
+    ACHIEVEMENTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    if ACHIEVEMENTS_PATH.is_file():
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        target = BACKUP_DIR / f"achievements-{stamp}.json"
+        suffix = 1
+        while target.exists():
+            target = BACKUP_DIR / f"achievements-{stamp}-{suffix}.json"
+            suffix += 1
+        shutil.copy2(ACHIEVEMENTS_PATH, target)
+        backups = sorted(BACKUP_DIR.glob("achievements-*.json"), key=lambda path: path.stat().st_mtime)
+        for old in backups[:-20]:
+            old.unlink()
+    text = json.dumps(data, ensure_ascii=False, indent=2).replace("\r\n", "\n").replace("\n", "\r\n")
+    tmp = ACHIEVEMENTS_PATH.with_name(ACHIEVEMENTS_PATH.name + ".tmp")
+    tmp.write_bytes(("\ufeff" + text).encode("utf-8"))
+    os.replace(tmp, ACHIEVEMENTS_PATH)
+
+
+def plot_key(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(ROOT).as_posix()
+    except Exception:
+        return path.resolve().as_posix()
+
+
+def read_workspace() -> dict:
+    if not WORKSPACE_PATH.is_file():
+        return {"plots": {}}
+    try:
+        data = json.loads(WORKSPACE_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("plots"), dict):
+            return data
+    except Exception:
+        pass
+    return {"plots": {}}
+
+
+def write_workspace(data: dict) -> None:
+    tmp = WORKSPACE_PATH.with_name(WORKSPACE_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, WORKSPACE_PATH)
+
+
+def workspace_entry() -> dict:
+    ws = read_workspace()
+    entry = ws["plots"].get(plot_key(PLOT_PATH), {})
+    if not isinstance(entry, dict):
+        entry = {}
+    return {
+        "layout": entry.get("layout", {}) if isinstance(entry.get("layout"), dict) else {},
+        "varMeta": entry.get("varMeta", {}) if isinstance(entry.get("varMeta"), dict) else {},
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PlotEditor/0.1"
+
+    def log_message(self, fmt: str, *args) -> None:  # noqa: N802
+        if getattr(self.server, "quiet", False):
+            return
+        sys.stderr.write("[plot-editor] %s - %s\n" % (self.address_string(), fmt % args))
+
+    # ---------- helpers ----------
+    def _send(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, status: int, obj: dict) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._send(status, body, "application/json; charset=utf-8")
+
+    def _error(self, status: int, message: str) -> None:
+        self._json(status, {"ok": False, "error": message})
+
+    def _read_json(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return {}
+        if length > 64 * 1024 * 1024:
+            raise ValueError("请求太大")
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def _serve_static(self, rel: str) -> None:
+        rel = unquote(rel).lstrip("/")
+        if not rel:
+            rel = "index.html"
+        candidate = (STATIC_DIR / rel).resolve()
+        try:
+            candidate.relative_to(STATIC_DIR.resolve())
+        except ValueError:
+            self._error(403, "forbidden")
+            return
+
+        if not candidate.is_file():
+            self._error(404, "not found")
+            return
+        suffix = candidate.suffix.lower()
+        ctype = {
+            ".html": "text/html; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".woff2": "font/woff2",
+        }.get(suffix, "application/octet-stream")
+        self._send(200, candidate.read_bytes(), ctype)
+
+    # ---------- routes ----------
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        route = parsed.path
+        if route == "/api/health":
+            self._json(200, {"ok": True, "name": "plot-editor"})
+            return
+        if route == "/api/plot":
+            with LOCK:
+                try:
+                    data = read_plot(PLOT_PATH)
+                except FileNotFoundError:
+                    self._error(404, f"找不到剧情文件：{PLOT_PATH}")
+                    return
+                except Exception as exc:
+                    self._error(500, f"读取 plot.json 失败：{exc}")
+                    return
+                self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "data": data,
+                        "path": plot_key(PLOT_PATH),
+                        "absPath": str(PLOT_PATH),
+                    },
+                )
+            return
+        if route == "/api/items":
+            with LOCK:
+                try:
+                    data = read_items()
+                except Exception as exc:
+                    self._error(500, f"读取 items.json 失败：{exc}")
+                    return
+            self._json(200, {"ok": True, "data": data, "path": plot_key(ITEMS_PATH)})
+            return
+        if route == "/api/music":
+            with LOCK:
+                try:
+                    data = read_music()
+                except Exception as exc:
+                    self._error(500, f"读取 music.json 失败：{exc}")
+                    return
+            self._json(200, {"ok": True, "data": data, "path": plot_key(MUSIC_PATH)})
+            return
+        if route == "/api/achievements":
+            with LOCK:
+                try:
+                    data = read_achievements()
+                except Exception as exc:
+                    self._error(500, f"读取 achievements.json 失败：{exc}")
+                    return
+            self._json(200, {"ok": True, "data": data, "path": plot_key(ACHIEVEMENTS_PATH)})
+            return
+        if route == "/api/workspace":
+            with LOCK:
+                try:
+                    entry = workspace_entry()
+                except Exception as exc:
+                    self._error(500, f"读取工作区失败：{exc}")
+                    return
+            self._json(200, {"ok": True, **entry, "path": plot_key(PLOT_PATH)})
+            return
+        if route == "/" or route.startswith("/static/"):
+            self._serve_static(route[len("/static/"):] if route.startswith("/static/") else "")
+            return
+        self._error(404, "not found")
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        route = parsed.path
+        try:
+            body = self._read_json()
+        except Exception as exc:
+            self._error(400, f"请求不是合法 JSON：{exc}")
+            return
+
+        if route == "/api/plot":
+            with LOCK:
+                try:
+                    data = body.get("data")
+                    write_plot(PLOT_PATH, data)
+                    saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
+                except Exception as exc:
+                    self._error(500, f"保存失败：{exc}")
+                    return
+            self._json(200, {"ok": True, "path": plot_key(PLOT_PATH), "savedAt": saved_at})
+            return
+
+        if route == "/api/items":
+            with LOCK:
+                try:
+                    write_items(body.get("data"))
+                    saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
+                except Exception as exc:
+                    self._error(400, f"保存 items.json 失败：{exc}")
+                    return
+            self._json(200, {"ok": True, "path": plot_key(ITEMS_PATH), "savedAt": saved_at})
+            return
+
+        if route == "/api/music":
+            with LOCK:
+                try:
+                    write_music(body.get("data"))
+                    saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
+                except Exception as exc:
+                    self._error(400, f"保存 music.json 失败：{exc}")
+                    return
+            self._json(200, {"ok": True, "path": plot_key(MUSIC_PATH), "savedAt": saved_at})
+            return
+
+        if route == "/api/achievements":
+            with LOCK:
+                try:
+                    write_achievements(body.get("data"))
+                    saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
+                except Exception as exc:
+                    self._error(400, f"保存 achievements.json 失败：{exc}")
+                    return
+            self._json(200, {"ok": True, "path": plot_key(ACHIEVEMENTS_PATH), "savedAt": saved_at})
+            return
+
+        if route == "/api/workspace":
+            with LOCK:
+                try:
+                    ws = read_workspace()
+                    key = plot_key(PLOT_PATH)
+                    entry = ws["plots"].get(key, {})
+                    if not isinstance(entry, dict):
+                        entry = {}
+                    if isinstance(body.get("layout"), dict):
+                        entry["layout"] = body["layout"]
+                    if isinstance(body.get("varMeta"), dict):
+                        entry["varMeta"] = body["varMeta"]
+                    ws["plots"][key] = entry
+                    write_workspace(ws)
+                except Exception as exc:
+                    self._error(500, f"保存工作区失败：{exc}")
+                    return
+            self._json(200, {"ok": True})
+            return
+
+        if route == "/api/pinyin":
+            mode = body.get("mode", "reflow")
+            try:
+                _prepare_pinyin()
+                if mode == "reflow":
+                    raw = body.get("raw", "")
+                    if not isinstance(raw, str):
+                        raise ValueError("raw 必须是字符串")
+                    result = reflow_line(raw)
+                    self._json(200, {"ok": True, **result})
+                    return
+                if mode == "code":
+                    raw = body.get("raw", "")
+                    if not isinstance(raw, str):
+                        raise ValueError("raw 必须是字符串")
+                    result = generate_code(raw)
+                    self._json(200, {"ok": True, **result})
+                    return
+                if mode == "tokens":
+                    tokens = body.get("tokens", [])
+                    if not isinstance(tokens, list):
+                        raise ValueError("tokens 必须是数组")
+                    self._json(200, {"ok": True, "pinyins": generate_tokens(tokens)})
+                    return
+                if mode == "reflow_many":
+                    raws = body.get("raws", [])
+                    if not isinstance(raws, list):
+                        raise ValueError("raws 必须是数组")
+                    results = [reflow_line(str(r if r is not None else "")) for r in raws]
+                    self._json(200, {"ok": True, "results": results})
+                    return
+                raise ValueError(f"未知 mode：{mode}")
+            except Exception as exc:
+                self._error(400, f"生成拼音失败：{exc}")
+            return
+
+        self._error(404, "not found")
+
+
+def find_free_port(start: int) -> int:
+    import socket
+
+    for port in range(start, start + 30):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError("找不到可用端口")
+
+
+def main() -> int:
+    global PLOT_PATH, DATA_DIR, DEFAULT_PLOT, ITEMS_PATH, MUSIC_PATH, ACHIEVEMENTS_PATH
+    parser = argparse.ArgumentParser(description="PlotEditor · plot.json 可视化剧情编辑器")
+    parser.add_argument("--plot", default=None, help="要编辑的 plot.json 路径（默认 data/plot.json）")
+    parser.add_argument("--data-dir", default=None, help="items.json / music.json / achievements.json 所在目录（默认与 plot.json 同目录）")
+    parser.add_argument("--port", type=int, default=8765, help="本地服务端口（默认 8765，占用时自动顺延）")
+    parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅本机）")
+    parser.add_argument("--no-open", action="store_true", help="不要自动打开浏览器")
+    parser.add_argument("--quiet", action="store_true", help="不打印请求日志")
+    args = parser.parse_args()
+
+    PLOT_PATH = Path(args.plot).resolve() if args.plot else DEFAULT_PLOT
+    DATA_DIR = Path(args.data_dir).resolve() if args.data_dir else PLOT_PATH.parent
+    DEFAULT_PLOT = DATA_DIR / "plot.json"
+    ITEMS_PATH = DATA_DIR / "items.json"
+    MUSIC_PATH = DATA_DIR / "music.json"
+    ACHIEVEMENTS_PATH = DATA_DIR / "achievements.json"
+
+    if not PLOT_PATH.is_file() and seed_example_data(DATA_DIR, PLOT_PATH):
+        print(f"[提示] 已用内置示例初始化数据目录：{DATA_DIR}")
+    if not PLOT_PATH.is_file():
+        print(f"[错误] 找不到剧情文件：{PLOT_PATH}", file=sys.stderr)
+        return 1
+
+    try:
+        read_plot(PLOT_PATH)
+    except Exception as exc:
+        print(f"[错误] 读取 {PLOT_PATH} 失败：{exc}", file=sys.stderr)
+        return 1
+
+    port = args.port
+    try:
+        server = ThreadingHTTPServer((args.host, port), Handler)
+    except OSError:
+        port = find_free_port(port + 1)
+        server = ThreadingHTTPServer((args.host, port), Handler)
+    server.quiet = args.quiet
+    url = f"http://{args.host}:{port}/"
+    print(f"PlotEditor · 剧情编辑器已启动：{url}")
+    print(f"目标文件：{PLOT_PATH}")
+    print("按 Ctrl+C 停止。")
+    if not args.no_open:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止。")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

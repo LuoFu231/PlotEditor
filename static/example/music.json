@@ -1,0 +1,15 @@
+﻿{
+  "default_track": 1,
+  "tracks": [
+    {
+      "id": 1,
+      "name": "主题曲（示例）",
+      "file": "assets/sounds/theme.ogg"
+    },
+    {
+      "id": 2,
+      "name": "站台（示例）",
+      "file": "assets/sounds/theme.ogg"
+    }
+  ]
+}

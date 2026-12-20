@@ -1,0 +1,12 @@
+﻿{
+  "achievements": [
+    {
+      "id": "first_ending",
+      "name": "初次谢幕",
+      "desc": "达成任意一个结局",
+      "icon": "",
+      "condition": "",
+      "ending": true
+    }
+  ]
+}

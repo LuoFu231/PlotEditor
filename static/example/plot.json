@@ -1,0 +1,191 @@
+﻿{
+  "start_node": "start",
+  "nodes": {
+    "start": {
+      "text": [
+        "#(fcl,247,247,247) #(bcl,8,8,8) #(cls) '",
+        "",
+        "你'站'在'车站'的'入口'，'手里'攥'着'一张'去往'未知'的'车票'。",
+        "ni'zhan'zai'chezhan'de'rukou'，'shouli'zuan'zhe'yizhang'quwang'weizhi'de'chepiao'。",
+        "“'要'去'哪里'呢'？'”'你'自言自语'。",
+        "“'yao'qu'nali'ne'？'”'ni'ziyanziyu'。",
+        "#(sts,0) '",
+        "",
+        "风从'站台'尽头'吹'来'，'远处'的'钟声'若隐若现'。",
+        "fengcong'zhantai'jintou'chui'lai'，'yuanchu'de'zhongsheng'ruoyinruoxian'。",
+        "#(stl,m) “'请'保管'好'随身'物品'。'”",
+        "“'qing'baoguan'hao'suishen'wupin'。'”",
+        "#(fcl,8,8,8) #(bcl,247,247,247) #(sts,0) '",
+        ""
+      ],
+      "choices": [
+        {
+          "text": "沿着钟声走去。",
+          "to_id": "bell"
+        },
+        {
+          "text": "去车站旁的小店。",
+          "to_id": "shop"
+        },
+        {
+          "text": "直接走向月台。",
+          "to_id": "platform",
+          "condition": "ticket != 0 && coins >= 1"
+        }
+      ],
+      "effects": [
+        {
+          "op": "set",
+          "key": "ticket",
+          "value": 1
+        },
+        {
+          "op": "set",
+          "key": "coins",
+          "value": 2
+        },
+        {
+          "op": "set",
+          "key": "times",
+          "value": 0
+        },
+        {
+          "op": "set",
+          "key": "bell_ring",
+          "value": false
+        },
+        {
+          "op": "set",
+          "key": "shop_name",
+          "value": "旧书摊"
+        },
+        {
+          "op": "set",
+          "key": "destination",
+          "value": "远方的站台"
+        }
+      ]
+    },
+    "shop": {
+      "parameter": "shop_name",
+      "text": [
+        "#(msc,1) '",
+        "",
+        "你'推开'了'parameter'的'门'，'旧'纸张'的'气味'扑面而来'。",
+        "ni'tuikai'le''de'men'，'jiu'zhizhang'de'qiwei'pumianerlai'。",
+        "“'随便'看看'吧'。'”'老板'头'也'不'抬'。",
+        "“'suibian'kankan'ba'。'”'laoban'tou'ye'bu'tai'。",
+        "“'这里'什么'都'卖'，'也'什么'都'不'卖'。'”",
+        "“'zheli'shenme'dou'mai'，'ye'shenme'dou'bu'mai'。'”"
+      ],
+      "choices": [
+        {
+          "text": "买下一张旧地图。",
+          "to_id": "bell"
+        },
+        {
+          "text": "离开小店。",
+          "to_id": "start"
+        }
+      ],
+      "effects": [
+        {
+          "op": "add",
+          "key": "coins",
+          "value": 1
+        }
+      ]
+    },
+    "bell": {
+      "text": [
+        "#(stl,l) 远处'的'钟楼'亮'起'一盏灯'。",
+        "yuanchu'de'zhonglou'liang'qi'yizhandeng'。"
+      ],
+      "random_texts": [
+        {
+          "condition": "bell_ring == false",
+          "text": [
+            "钟声'在'空荡'的'街道'上'回荡'，'一下'，'又'一下'。",
+            "zhongsheng'zai'kongdang'de'jiedao'shang'huidang'，'yixia'，'you'yixia'。",
+            "你'循'着'声音'抬起'头'。",
+            "ni'xun'zhe'shengyin'taiqi'tou'。"
+          ]
+        },
+        {
+          "condition": "bell_ring == true",
+          "text": [
+            "钟声'仍'未'停歇'，'这'一次'你'听'清'了'它'的'方向'。",
+            "zhongsheng'reng'wei'tingxie'，'zhe'yici'ni'ting'qing'le'ta'de'fangxiang'。"
+          ]
+        }
+      ],
+      "choices": [
+        {
+          "text": "继续向前。",
+          "to_id": "platform"
+        },
+        {
+          "text": "回头看一眼。",
+          "to_id": "start"
+        }
+      ],
+      "effects": [
+        {
+          "op": "set",
+          "key": "bell_ring",
+          "value": true
+        },
+        {
+          "op": "add",
+          "key": "times",
+          "value": 1
+        }
+      ]
+    },
+    "platform": {
+      "parameter": "destination",
+      "text": [
+        "#(clk,1) #(stl,m) '",
+        "",
+        "列车'缓缓'进站'，'广播'里念出'了'parameter'。",
+        "lieche'huanhuan'jinzhan'，'guangbo'linianchu'le''。",
+        "“'请'带'好'随身'物品'。'”",
+        "“'qing'dai'hao'suishen'wupin'。'”"
+      ],
+      "choices": [
+        {
+          "text": "登上列车。",
+          "to_id": "ending"
+        },
+        {
+          "text": "再等一等。",
+          "to_id": "bell"
+        }
+      ],
+      "effects": [
+        {
+          "op": "sub",
+          "key": "coins",
+          "value": 1
+        }
+      ]
+    },
+    "ending": {
+      "text": [
+        "#(ach,first_ending) #(msc,2) '",
+        "",
+        "晨光'穿过'薄雾'，'你'终于'看清'了'目的地'。",
+        "chenguang'chuanguo'bowu'，'ni'zhongyu'kanqing'le'mudidi'。",
+        "#(clk,c) '",
+        ""
+      ],
+      "effects": [
+        {
+          "op": "set",
+          "key": "reached_end",
+          "value": true
+        }
+      ]
+    }
+  }
+}

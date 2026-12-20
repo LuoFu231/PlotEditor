@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.DS_Store
+
+# 本地编辑数据与界面状态
+/data/
+/backups/
+/.workspace.json
+
+# 本地设计参考文件
+/css参考.css
+/Microsoft Visual Studio 2026风格模仿.html
