@@ -795,6 +795,22 @@ function agentBuildWelcome(configured) {
   } else {
     wrap.append(el('div', { class: 'agent-welcome-model' }, `当前模型：${agentLoadConfig().model}`));
   }
+  const features = [
+    ['全权管理编辑器', '17 个工具覆盖节点、正文、选项、变量、道具、音乐与成就，修改实时反映在剧情树与检查器'],
+    ['遵循你的限制', '在设置里填写「用户限制 / 自定义规则」，作为最高优先级约束 Agent 的所有操作'],
+    ['思考过程可见', '实时展示思考、工具调用与校验；思考结束自动折叠，手动展开后标题吸顶，折叠后仍停在折叠键处'],
+    ['上下文看得见', '圆环 + 百分比显示占用，上限可调（2k–256k），超出后自动裁剪最早的消息'],
+    ['对话不会丢失', '按脚本分别保存，切换标签或刷新页面后自动恢复；所有修改都可用 Ctrl+Z 撤回'],
+    ['输入框自适应', '随内容自动增高，多协议与常用服务预设开箱即用'],
+  ];
+  const grid = el('div', { class: 'agent-features' });
+  for (const [title, desc] of features) {
+    grid.append(el('div', { class: 'agent-feature' },
+      el('strong', null, title),
+      el('span', null, desc),
+    ));
+  }
+  wrap.append(grid);
   const prompts = [
     '写一个从雨夜车站开始的短篇故事，两个选项、两个结局',
     '创建一个有道具和条件选项的悬疑小故事',
