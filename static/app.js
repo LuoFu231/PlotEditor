@@ -111,6 +111,7 @@ const state = {
   segmentEdit: null,
   varsSelected: null,
   preview: { timer: null },
+  play: null,
   modalOnClose: null,
   modalOpen: false,
   workspaceTimer: null,
@@ -630,6 +631,8 @@ function updateChrome() {
   $('#btnAchSave')?.classList.toggle('primary', state.achDirty);
   updateHistoryButtons();
   updateScriptTabDirtyUI();
+  const btnPlay = $('#btnPlay');
+  if (btnPlay) btnPlay.disabled = !state.loaded || !Object.keys(state.data?.nodes || {}).length;
 }
 
 function updateSelInfo() {
@@ -7063,11 +7066,19 @@ function openHelpModal() {
       ['检查器目录', '选中分区会自动展开该分区并收起其他分区；滚动时目录自动高亮'],
       ['折叠标志', '目录 / 分区 / 随机正文统一使用直角 > 形折叠标志，展开时旋转 90°'],
       ['标签拖拽', '拖动标签页可单独拖出成浮动窗口或停靠到左 / 右 / 底部；拖出后不在当前标签栏显示，可从「视图」菜单随时切换回来'],
+      ['区域标签页', '同一侧（左 / 右 / 底部）停靠两个以上面板时自动合并为标签页，可点击标签切换、拖动标签重排或拖到其他区域 / 浮动；只有单个面板时保留标题栏'],
       ['标题栏拖拽', '拖动面板标题栏可停靠到左 / 右 / 底 / 中间区域或浮动；靠近边缘出现吸附区，双击恢复默认'],
       ['视图菜单', '标签栏右侧「视图」菜单列出全部面板及所在位置，可切换面板或用 ⇤ 一键放回标签栏'],
       ['浮动窗口', '拖出为浮动窗口后可拖动标题栏移动，拖拽四周 / 四角（含右下角）调整大小，点击自动置前'],
       ['分屏器', '拖动面板之间的分屏条调整宽度 / 高度，双击恢复默认'],
       ['面板按钮', '标题栏右侧按钮可一键浮动 / 放回标签栏 / 停靠回默认'],
+    ]),
+    card('游玩与游玩数据', [
+      ['顶栏 ▶ 按钮', '直接游玩当前脚本：从起点节点开始，按条件 / 效果 / 随机正文 / 选项运行，右侧实时显示变量、道具、成就、音乐与路径'],
+      ['继续 / 选择', '点击选项或按数字键 1–9 选择；空格 / 回车继续自动跳转；Esc 退出游玩'],
+      ['道具与文档', '右侧「道具」可查看文档、使用消耗品；使用消耗品会执行其 effects 并扣减数量'],
+      ['结局与导出', '走到结局或中断后会显示结局卡片，可点「导出游玩数据」下载 JSON；顶栏「导出游玩数据」随时可导出当前记录'],
+      ['网页游玩说明', '小游戏 / 回溯 / 文档显示等指令会记录在游玩数据中并给出提示，不实际打开游戏层；音乐指令只记录当前曲目，不播放音频'],
     ]),
   );
   openModal({
@@ -7371,19 +7382,45 @@ const DOCK_PANELS = {
   inspector: { title: '检查器', def: 'right', tab: true },
 };
 const DOCK_ZONES = ['center', 'left', 'right', 'bottom', 'float'];
+const SIDE_ZONES = ['left', 'right', 'bottom'];
 const DOCK_ZONE_LABELS = { center: '标签页', left: '左侧', right: '右侧', bottom: '底部', float: '浮动' };
 const DOCK_DEFAULT_WIDTHS = { left: 300, right: 640, bottom: 220 };
 const DOCK_FLOAT_MIN_W = 260;
 const DOCK_FLOAT_MIN_H = 180;
 
+function defaultZoneOrder(panels) {
+  const order = { left: [], right: [], bottom: [] };
+  for (const zone of SIDE_ZONES) {
+    for (const id of Object.keys(DOCK_PANELS)) {
+      if (panels[id] === zone && DOCK_PANELS[id].def === zone) order[zone].push(id);
+    }
+    for (const id of Object.keys(DOCK_PANELS)) {
+      if (panels[id] === zone && !order[zone].includes(id)) order[zone].push(id);
+    }
+  }
+  return order;
+}
+
+function defaultActiveByZone(panels, zoneOrder) {
+  const active = { left: null, right: null, bottom: null };
+  for (const zone of SIDE_ZONES) {
+    const list = zoneOrder && Array.isArray(zoneOrder[zone]) ? zoneOrder[zone] : [];
+    active[zone] = list.find(id => panels[id] === zone) || null;
+  }
+  return active;
+}
+
 function defaultDockState() {
   const panels = {};
   for (const [id, def] of Object.entries(DOCK_PANELS)) panels[id] = def.def;
+  const zoneOrder = defaultZoneOrder(panels);
   return {
     panels,
     activeCenter: 'tree',
     activePanel: 'tree',
+    activeByZone: defaultActiveByZone(panels, zoneOrder),
     tabOrder: Object.keys(DOCK_PANELS).filter(id => DOCK_PANELS[id].tab),
+    zoneOrder,
     widths: { ...DOCK_DEFAULT_WIDTHS },
     floats: {},
   };
@@ -7420,6 +7457,28 @@ function loadDockState() {
       for (const id of base.tabOrder) if (!order.includes(id)) order.push(id);
       base.tabOrder = order;
     }
+    base.zoneOrder = defaultZoneOrder(base.panels);
+    if (obj.zoneOrder && typeof obj.zoneOrder === 'object') {
+      for (const zone of SIDE_ZONES) {
+        const order = [];
+        const rawOrder = Array.isArray(obj.zoneOrder[zone]) ? obj.zoneOrder[zone] : [];
+        for (const id of rawOrder) {
+          if (DOCK_PANELS[id] && base.panels[id] === zone && !order.includes(id)) order.push(id);
+        }
+        for (const id of base.zoneOrder[zone]) if (!order.includes(id)) order.push(id);
+        base.zoneOrder[zone] = order;
+      }
+    }
+    base.activeByZone = defaultActiveByZone(base.panels, base.zoneOrder);
+    if (obj.activeByZone && typeof obj.activeByZone === 'object') {
+      for (const zone of SIDE_ZONES) {
+        const id = obj.activeByZone[zone];
+        if (DOCK_PANELS[id] && base.panels[id] === zone) base.activeByZone[zone] = id;
+      }
+    }
+    if (base.activePanel && DOCK_PANELS[base.activePanel] && SIDE_ZONES.includes(base.panels[base.activePanel])) {
+      base.activeByZone[base.panels[base.activePanel]] = base.activePanel;
+    }
     base.widths.left = clamp(base.widths.left, 200, 520);
     base.widths.right = clamp(base.widths.right, 320, 900);
     base.widths.bottom = clamp(base.widths.bottom, 120, 480);
@@ -7441,10 +7500,44 @@ function panelZone(id) {
   return DOCK_ZONES.includes(z) ? z : DOCK_PANELS[id].def;
 }
 
+function zonePanels(zone) {
+  const panels = Object.keys(DOCK_PANELS).filter(id => panelZone(id) === zone);
+  if (!state.dock || zone === 'float') return panels;
+  const order = zone === 'center'
+    ? (Array.isArray(state.dock.tabOrder) ? state.dock.tabOrder : [])
+    : (state.dock.zoneOrder && Array.isArray(state.dock.zoneOrder[zone]) ? state.dock.zoneOrder[zone] : []);
+  const out = [];
+  for (const id of order) {
+    if (panels.includes(id) && !out.includes(id)) out.push(id);
+  }
+  for (const id of panels) {
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+function zoneTabBar(zone) {
+  if (zone === 'center') return $('#tabs');
+  return document.querySelector(`.dock-zone-tabs[data-zone-tabs="${zone}"]`);
+}
+
+function activeZonePanel(zone) {
+  const panels = zonePanels(zone);
+  if (!panels.length) return null;
+  if (!state.dock) return panels[0];
+  if (zone === 'center') {
+    return panels.includes(state.dock.activeCenter) ? state.dock.activeCenter : panels[0];
+  }
+  const cur = state.dock.activeByZone ? state.dock.activeByZone[zone] : null;
+  return panels.includes(cur) ? cur : panels[0];
+}
+
 function panelShown(id) {
   if (!DOCK_PANELS[id]) return false;
   if (!state.dock) return true;
-  return panelZone(id) !== 'center' || state.dock.activeCenter === id;
+  const zone = panelZone(id);
+  if (zone === 'float') return true;
+  return activeZonePanel(zone) === id;
 }
 
 /* --------------------------------------------------------- per-panel zoom */
@@ -7625,7 +7718,9 @@ function renderViewsMenu() {
   const frag = document.createDocumentFragment();
   for (const [id, def] of Object.entries(DOCK_PANELS)) {
     const zone = panelZone(id);
-    const active = state.activePanel === id && (zone !== 'center' || state.dock.activeCenter === id);
+    const active = zone === 'center'
+      ? state.dock.activeCenter === id
+      : (SIDE_ZONES.includes(zone) ? activeZonePanel(zone) === id : state.activePanel === id);
     const row = el('div', { class: `menu-item view-item${active ? ' is-active' : ''}`, role: 'menuitem', dataset: { panel: id } },
       el('span', { class: 'mi-icon' }, active ? '●' : '○'),
       el('span', { class: 'view-item-name' }, def.title),
@@ -7664,6 +7759,106 @@ function applyTabOrder() {
     const btn = tabsBar.querySelector(`.tab[data-tab="${id}"]`);
     if (btn) tabsBar.insertBefore(btn, viewWrap || null);
   }
+}
+
+function zoneAreaEl(zone) {
+  if (zone === 'left') return $('#dockLeft');
+  if (zone === 'right') return $('#dockRight');
+  if (zone === 'bottom') return $('#dockBottom');
+  return null;
+}
+
+function renderZoneTabs(zone) {
+  const bar = zoneTabBar(zone);
+  const list = bar ? bar.querySelector('.dock-zone-tabs-list') : null;
+  const actions = bar ? bar.querySelector('.dock-zone-tabs-actions') : null;
+  const area = zoneAreaEl(zone);
+  if (!bar || !list || !actions) return;
+  const panels = zonePanels(zone);
+  const activeId = activeZonePanel(zone);
+  if (state.dock) {
+    if (!state.dock.activeByZone) state.dock.activeByZone = { left: null, right: null, bottom: null };
+    state.dock.activeByZone[zone] = activeId;
+  }
+  const tabbed = panels.length >= 2;
+  if (area) area.classList.toggle('is-tabbed', tabbed);
+  bar.classList.toggle('hidden', !tabbed);
+  list.replaceChildren();
+  actions.replaceChildren();
+  if (!tabbed) return;
+  const frag = document.createDocumentFragment();
+  for (const id of panels) {
+    const active = id === activeId;
+    const btn = el('button', {
+      class: `tab dock-zone-tab${active ? ' active' : ''}`,
+      type: 'button',
+      role: 'tab',
+      'aria-selected': active ? 'true' : 'false',
+      title: DOCK_PANELS[id].title,
+      dataset: { tab: id, zone },
+    }, el('span', { class: 'dock-zone-tab-name' }, DOCK_PANELS[id].title));
+    btn.addEventListener('click', () => {
+      if (state.tabDragGuard) return;
+      activateZonePanel(zone, id);
+    });
+    btn.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      if (panelZone(id) !== zone) return;
+      startPanelDrag(id, e, {
+        fromTab: true,
+        sourceEl: btn,
+        tabZone: zone,
+        tabBarEl: bar,
+        tabIndicatorEl: bar.querySelector('.tab-drop-indicator'),
+      });
+    });
+    frag.append(btn);
+  }
+  list.append(frag);
+  if (activeId) {
+    const floatBtn = el('button', {
+      class: 'panel-icon-btn',
+      type: 'button',
+      title: '浮动窗口',
+      dataset: { panelAction: 'float' },
+    }, el('span', { class: 'css-icon icon-float' }));
+    floatBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setPanelDock(activeId, 'float');
+    });
+    const tabBtn = el('button', {
+      class: 'panel-icon-btn',
+      type: 'button',
+      title: '放回标签栏',
+      dataset: { panelAction: 'tab' },
+    }, el('span', { class: 'css-icon icon-tab' }));
+    tabBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setPanelDock(activeId, 'center');
+    });
+    actions.append(floatBtn, tabBtn);
+  }
+}
+
+function activateZonePanel(zone, id, opts = {}) {
+  if (!DOCK_PANELS[id] || panelZone(id) !== zone) return;
+  if (!state.dock) state.dock = defaultDockState();
+  if (zone === 'center') {
+    switchTab(id);
+    return;
+  }
+  if (zone === 'float') {
+    focusPanel(id);
+    return;
+  }
+  if (!state.dock.activeByZone) state.dock.activeByZone = { left: null, right: null, bottom: null };
+  state.dock.activeByZone[zone] = id;
+  state.activePanel = id;
+  applyDockLayout();
+  saveDockState();
+  if (!opts.silent) refreshTabContent(id);
+  const panel = dockPanelEl(id);
+  if (panel) flashPanel(panel);
 }
 
 function applyDockLayout() {
@@ -7725,14 +7920,23 @@ function applyDockLayout() {
   root.style.setProperty('--dock-bottom-h', `${Math.round(state.dock.widths.bottom)}px`);
   let active = state.dock.activeCenter;
   if (!active || !DOCK_PANELS[active] || !DOCK_PANELS[active].tab || panelZone(active) !== 'center') {
-    active = Object.keys(DOCK_PANELS).find(id => DOCK_PANELS[id].tab && panelZone(id) === 'center') || null;
+    active = zonePanels('center').find(id => DOCK_PANELS[id].tab) || null;
     state.dock.activeCenter = active;
   }
   state.activeTab = active || null;
   if (!state.activePanel || !DOCK_PANELS[state.activePanel]
       || (panelZone(state.activePanel) === 'center' && state.activePanel !== active)) {
-    state.activePanel = active || Object.keys(DOCK_PANELS).find(id => panelZone(id) !== 'center') || null;
+    state.activePanel = active || activeZonePanel('left') || activeZonePanel('right') || activeZonePanel('bottom')
+      || Object.keys(DOCK_PANELS).find(id => panelZone(id) !== 'center') || null;
   }
+  if (state.activePanel && DOCK_PANELS[state.activePanel]) {
+    const apZone = panelZone(state.activePanel);
+    if (SIDE_ZONES.includes(apZone)) {
+      const activeSide = activeZonePanel(apZone);
+      if (activeSide && activeSide !== state.activePanel) state.activePanel = activeSide;
+    }
+  }
+  for (const zone of SIDE_ZONES) renderZoneTabs(zone);
   for (const btn of $$('#tabs .tab')) {
     const tab = btn.dataset.tab;
     const inCenter = DOCK_PANELS[tab] && panelZone(tab) === 'center';
@@ -7743,8 +7947,14 @@ function applyDockLayout() {
   for (const id of Object.keys(DOCK_PANELS)) {
     const view = dockPanelEl(id);
     if (!view) continue;
-    if (panelZone(id) === 'center') view.classList.toggle('active', id === active);
+    const zone = panelZone(id);
+    if (zone === 'center') view.classList.toggle('active', id === active);
     else view.classList.remove('active');
+    if (SIDE_ZONES.includes(zone)) {
+      view.classList.toggle('is-zone-active', id === activeZonePanel(zone));
+    } else {
+      view.classList.remove('is-zone-active');
+    }
     view.classList.toggle('is-active-panel', state.activePanel === id);
   }
   if (centerEmpty) centerEmpty.classList.toggle('hidden', !!active);
@@ -7812,7 +8022,21 @@ function setPanelDock(id, zone, opts = {}) {
     }
     state.dock.floats[id] = { left, top, width: w, height: h };
   }
+  if (prevZone !== zone && SIDE_ZONES.includes(prevZone)) {
+    const prevOrder = state.dock.zoneOrder && state.dock.zoneOrder[prevZone];
+    if (Array.isArray(prevOrder)) {
+      const idx = prevOrder.indexOf(id);
+      if (idx >= 0) prevOrder.splice(idx, 1);
+    }
+  }
   state.dock.panels[id] = zone;
+  if (SIDE_ZONES.includes(zone)) {
+    if (!state.dock.zoneOrder) state.dock.zoneOrder = { left: [], right: [], bottom: [] };
+    if (!Array.isArray(state.dock.zoneOrder[zone])) state.dock.zoneOrder[zone] = [];
+    if (!state.dock.zoneOrder[zone].includes(id)) state.dock.zoneOrder[zone].push(id);
+    if (!state.dock.activeByZone) state.dock.activeByZone = { left: null, right: null, bottom: null };
+    if (opts.activate !== false) state.dock.activeByZone[zone] = id;
+  }
   if (zone === 'center' && DOCK_PANELS[id].tab) {
     state.dock.activeCenter = id;
     state.activeTab = id;
@@ -7858,18 +8082,23 @@ function switchTab(tab) {
 function focusPanel(id) {
   if (!DOCK_PANELS[id]) return;
   if (!state.dock) state.dock = loadDockState();
-  if (panelZone(id) === 'center') {
+  const zone = panelZone(id);
+  if (zone === 'center') {
     switchTab(id);
     return;
   }
   state.activePanel = id;
+  if (SIDE_ZONES.includes(zone)) {
+    if (!state.dock.activeByZone) state.dock.activeByZone = { left: null, right: null, bottom: null };
+    state.dock.activeByZone[zone] = id;
+  }
   const panel = dockPanelEl(id);
-  if (panel && panelZone(id) === 'float') raiseFloating(panel);
+  if (panel && zone === 'float') raiseFloating(panel);
   applyDockLayout();
   saveDockState();
   refreshTabContent(id);
   if (panel) {
-    if (panelZone(id) !== 'float') panel.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    if (zone !== 'float') panel.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     flashPanel(panel);
   }
 }
@@ -7879,11 +8108,14 @@ function startPanelDrag(panelId, startEvent, opts = {}) {
   const panel = dockPanelEl(panelId);
   if (!panel) return;
   const fromTab = !!opts.fromTab;
+  const sourceTabZone = fromTab ? (opts.tabZone || 'center') : 'center';
   const floating = panelZone(panelId) === 'float';
   const overlay = $('#dockOverlay');
   const main = $('#main');
-  const tabsBar = $('#tabs');
-  const tabIndicator = $('#tabDropIndicator');
+  const tabsBar = fromTab ? (opts.tabBarEl || $('#tabs')) : $('#tabs');
+  const tabIndicator = fromTab
+    ? (opts.tabIndicatorEl || (sourceTabZone === 'center' ? $('#tabDropIndicator') : null))
+    : $('#tabDropIndicator');
   const preview = $('#dockPreview');
   const guide = $('#dockGuide');
   const hint = $('#dockDropHint');
@@ -7966,7 +8198,10 @@ function startPanelDrag(panelId, startEvent, opts = {}) {
     const r = tabsBar.getBoundingClientRect();
     return x >= r.left && x <= r.right && y >= r.top - 4 && y <= r.bottom + 10;
   };
-  const visibleCenterTabs = () => $$('#tabs .tab').filter(btn => !btn.classList.contains('hidden'));
+  const visibleBarTabs = () => {
+    if (!tabsBar) return [];
+    return $$('.tab', tabsBar).filter(btn => !btn.classList.contains('hidden') && btn.dataset.tab !== undefined);
+  };
   const hideTabIndicator = () => {
     if (tabIndicator) tabIndicator.classList.add('hidden');
   };
@@ -7976,7 +8211,7 @@ function startPanelDrag(panelId, startEvent, opts = {}) {
       return null;
     }
     const br = tabsBar.getBoundingClientRect();
-    const others = visibleCenterTabs().filter(btn => btn.dataset.tab !== panelId);
+    const others = visibleBarTabs().filter(btn => btn.dataset.tab !== panelId);
     let beforeId = null, afterId = null, gapX = br.left + 4;
     if (others.length) {
       const idx = others.findIndex(btn => {
@@ -7999,9 +8234,18 @@ function startPanelDrag(panelId, startEvent, opts = {}) {
     }
     return { beforeId, afterId };
   };
-  const reorderCenterTab = (id, drop) => {
+  const reorderZoneTab = (zone, id, drop) => {
     if (!state.dock) return;
-    const order = Array.isArray(state.dock.tabOrder) ? state.dock.tabOrder.slice() : Object.keys(DOCK_PANELS).filter(k => DOCK_PANELS[k].tab);
+    let order;
+    if (zone === 'center') {
+      order = Array.isArray(state.dock.tabOrder) ? state.dock.tabOrder.slice() : Object.keys(DOCK_PANELS).filter(k => DOCK_PANELS[k].tab);
+    } else {
+      if (!state.dock.zoneOrder) state.dock.zoneOrder = { left: [], right: [], bottom: [] };
+      order = Array.isArray(state.dock.zoneOrder[zone]) ? state.dock.zoneOrder[zone].slice() : [];
+      for (const pid of Object.keys(DOCK_PANELS)) {
+        if (panelZone(pid) === zone && !order.includes(pid)) order.push(pid);
+      }
+    }
     const cur = order.indexOf(id);
     if (cur >= 0) order.splice(cur, 1);
     let insertAt = order.length;
@@ -8013,7 +8257,18 @@ function startPanelDrag(panelId, startEvent, opts = {}) {
       if (i >= 0) insertAt = i + 1;
     }
     order.splice(insertAt, 0, id);
-    state.dock.tabOrder = order;
+    if (zone === 'center') state.dock.tabOrder = order;
+    else state.dock.zoneOrder[zone] = order;
+  };
+  const zoneTabBarAt = (x, y) => {
+    for (const zone of ['center', ...SIDE_ZONES]) {
+      const bar = zoneTabBar(zone);
+      if (!bar || bar.classList.contains('hidden')) continue;
+      const r = bar.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (x >= r.left && x <= r.right && y >= r.top - 4 && y <= r.bottom + 10) return zone;
+    }
+    return null;
   };
   const onMove = (ev) => {
     const dx = ev.clientX - startX, dy = ev.clientY - startY;
@@ -8046,8 +8301,11 @@ function startPanelDrag(panelId, startEvent, opts = {}) {
     if (insideMain(ev.clientX, ev.clientY)) showOverlay(true);
     else showOverlay(false);
     let z = zoneAt(ev.clientX, ev.clientY);
-    if (!z && !fromTab && tabBarHit(ev.clientX, ev.clientY)) {
-      z = overlay ? overlay.querySelector('.dock-zone[data-zone="center"]') : null;
+    if (!z) {
+      const barZone = zoneTabBarAt(ev.clientX, ev.clientY);
+      if (barZone && !(fromTab && barZone === sourceTabZone)) {
+        z = overlay ? overlay.querySelector(`.dock-zone[data-zone="${barZone}"]`) : null;
+      }
     }
     if (overlay && !overlay.classList.contains('hidden')) {
       overlay.querySelectorAll('.dock-zone').forEach(node => node.classList.toggle('is-hover', node === z));
@@ -8073,15 +8331,21 @@ function startPanelDrag(panelId, startEvent, opts = {}) {
     const anchor = { x: ev.clientX, y: ev.clientY };
     if (fromTab) {
       if (tabDrop) {
-        reorderCenterTab(panelId, tabDrop);
-        if (state.dock.activeCenter !== panelId) {
-          state.dock.activeCenter = panelId;
-          state.activeTab = panelId;
+        reorderZoneTab(sourceTabZone, panelId, tabDrop);
+        if (sourceTabZone === 'center') {
+          if (state.dock.activeCenter !== panelId) {
+            state.dock.activeCenter = panelId;
+            state.activeTab = panelId;
+            state.activePanel = panelId;
+          }
+        } else {
+          if (!state.dock.activeByZone) state.dock.activeByZone = { left: null, right: null, bottom: null };
+          state.dock.activeByZone[sourceTabZone] = panelId;
           state.activePanel = panelId;
         }
         applyDockLayout();
         saveDockState();
-        persistCurrentScriptPage();
+        if (sourceTabZone === 'center') persistCurrentScriptPage();
         refreshTabContent(panelId);
         return;
       }

@@ -8,7 +8,7 @@
   <meta http-equiv="Expires" content="0">
   <title>PlotEditor · 剧情编辑器</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="static/style.css?v=20261220-1550">
+  <link rel="stylesheet" href="static/style.css?v=20261221-1201">
 </head>
 <body>
   <header id="topbar">
@@ -30,6 +30,7 @@
         <button id="btnSave" class="btn primary icon-btn" title="保存剧情、道具与音乐 (Ctrl+S)" aria-label="保存"><span class="css-icon icon-save"></span></button>
         <span class="vs-toolbar__sep" aria-hidden="true"></span>
         <button id="btnPreview" class="btn ghost icon-btn" title="预览节点（模拟游戏内播放）" aria-label="预览节点"><span class="css-icon icon-preview"></span></button>
+        <button id="btnPlay" class="btn ghost icon-btn" title="游玩当前脚本" aria-label="游玩" disabled><span class="css-icon icon-play"></span></button>
         <button id="btnImport" class="btn ghost icon-btn" title="导入脚本（选择脚本文件夹）" aria-label="导入脚本"><span class="css-icon icon-import"></span></button>
         <button id="btnExport" class="btn ghost icon-btn" title="导出脚本（写入脚本文件夹）" aria-label="导出脚本"><span class="css-icon icon-export"></span></button>
         <span class="vs-toolbar__sep" aria-hidden="true"></span>
@@ -53,7 +54,13 @@
   <main id="main">
     <div id="dockRoot" class="dock-root">
       <div id="dockTopRow" class="dock-toprow">
-        <div id="dockLeft" class="dock-area dock-left hidden"></div>
+        <div id="dockLeft" class="dock-area dock-left hidden">
+          <div class="dock-zone-tabs hidden" data-zone-tabs="left">
+            <div class="dock-zone-tabs-list" role="tablist" aria-label="左侧面板"></div>
+            <div class="dock-zone-tabs-actions"></div>
+            <div class="tab-drop-indicator hidden" aria-hidden="true"></div>
+          </div>
+        </div>
         <div id="dockLeftSplit" class="dock-splitter vertical hidden" title="拖动调整左侧宽度（双击恢复默认）"></div>
         <div id="dockCenter" class="dock-center">
           <div id="scriptTabBar" class="script-tabs-bar hidden">
@@ -293,6 +300,11 @@
         </div>
         <div id="dockRightSplit" class="dock-splitter vertical" title="拖动调整右侧宽度（双击恢复默认）"></div>
         <div id="dockRight" class="dock-area dock-right">
+          <div class="dock-zone-tabs hidden" data-zone-tabs="right">
+            <div class="dock-zone-tabs-list" role="tablist" aria-label="右侧面板"></div>
+            <div class="dock-zone-tabs-actions"></div>
+            <div class="tab-drop-indicator hidden" aria-hidden="true"></div>
+          </div>
           <aside id="inspector" class="inspector dock-panel" data-panel="inspector">
             <div class="panel-titlebar" data-drag-panel="inspector">
               <span class="panel-grip" aria-hidden="true"></span>
@@ -323,7 +335,13 @@
         </div>
       </div>
       <div id="dockBottomSplit" class="dock-splitter horizontal hidden" title="拖动调整底部高度（双击恢复默认）"></div>
-      <div id="dockBottom" class="dock-area dock-bottom hidden"></div>
+      <div id="dockBottom" class="dock-area dock-bottom hidden">
+        <div class="dock-zone-tabs hidden" data-zone-tabs="bottom">
+          <div class="dock-zone-tabs-list" role="tablist" aria-label="底部面板"></div>
+          <div class="dock-zone-tabs-actions"></div>
+          <div class="tab-drop-indicator hidden" aria-hidden="true"></div>
+        </div>
+      </div>
     </div>
     <div id="dockOverlay" class="dock-overlay hidden" aria-hidden="true">
       <div id="dockPreview" class="dock-preview hidden"></div>
@@ -364,6 +382,36 @@
 
   <div id="uiTooltip" class="ui-tooltip hidden" role="tooltip"></div>
 
+  <!-- 游玩模式 -->
+  <div id="playOverlay" class="play-overlay hidden" role="dialog" aria-modal="true" aria-label="游玩脚本">
+    <div class="play-shell">
+      <header class="play-topbar">
+        <div class="play-title">
+          <span class="play-mark" aria-hidden="true">▶</span>
+          <div class="play-title-text">
+            <strong id="playScriptName">脚本</strong>
+            <span id="playMeta" class="play-meta">第 0 步</span>
+          </div>
+        </div>
+        <div class="play-actions">
+          <button id="btnPlayExport" class="btn small" type="button" title="导出本次游玩记录（JSON）">导出游玩数据</button>
+          <button id="btnPlayRestart" class="btn small ghost" type="button">重新开始</button>
+          <button id="btnPlayExit" class="btn small ghost" type="button">退出游玩</button>
+        </div>
+      </header>
+      <div class="play-body">
+        <main id="playStage" class="play-stage" tabindex="-1">
+          <div class="play-stage-inner">
+            <div id="playStory" class="play-story"></div>
+            <div id="playChoices" class="play-choices"></div>
+          </div>
+        </main>
+        <aside id="playSide" class="play-side" aria-label="游玩状态"></aside>
+      </div>
+    </div>
+    <div id="playToasts" class="play-toasts" aria-live="polite"></div>
+  </div>
+
   <!-- 模态框 -->
   <div id="modalBackdrop" class="modal-backdrop hidden">
     <div class="modal" id="modal">
@@ -376,6 +424,7 @@
     </div>
   </div>
 
-  <script src="static/app.js?v=20261220-1550"></script>
+  <script src="static/app.js?v=20261221-1201"></script>
+  <script src="static/play.js?v=20261221-1200"></script>
 </body>
 </html>
