@@ -2421,28 +2421,26 @@ function ensurePositions(force = false) {
   return changed;
 }
 
-const CSS_ZOOM_SUPPORTED = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('zoom', '1');
-
 let appliedView = null;
+let viewTarget = null;
+
+function updateZoomReadout() {
+  const label = $('#zoomLabel');
+  if (label) label.textContent = `${Math.round(currentViewTarget().k * 100)}%`;
+  updatePanelZoomUI();
+}
+
 function applyTransform(force = false) {
   const world = $('#treeWorld');
   const { x, y, k } = state.view;
   if (!force && appliedView && appliedView.x === x && appliedView.y === y && appliedView.k === k) return;
   appliedView = { x, y, k };
-  if (CSS_ZOOM_SUPPORTED) {
-    // CSS zoom 是布局级缩放，放大后文字与连线保持清晰（transform scale 会栅格化后发虚）
-    world.style.transform = '';
-    world.style.zoom = String(k);
-    world.style.left = `${x / k}px`;
-    world.style.top = `${y / k}px`;
-  } else {
-    world.style.zoom = '';
-    world.style.left = '0px';
-    world.style.top = '0px';
-    world.style.transform = `translate(${x}px, ${y}px) scale(${k})`;
-  }
-  $('#zoomLabel').textContent = `${Math.round(k * 100)}%`;
-  updatePanelZoomUI();
+  // 统一用变换矩阵做树缩放，避免 CSS zoom 触发的整棵树重排；静止后浏览器会按当前比例重新栅格化
+  world.style.zoom = '';
+  world.style.left = '0px';
+  world.style.top = '0px';
+  world.style.transform = `translate(${x}px, ${y}px) scale(${k})`;
+  updateZoomReadout();
 }
 
 let viewportSize = null;
@@ -2466,6 +2464,72 @@ function scheduleViewRender() {
     applyTransform();
     renderMinimap();
   });
+}
+
+/* --------------------------------------------------------- zoom animation */
+
+const VIEW_ZOOM_MIN = 0.12;
+const VIEW_ZOOM_MAX = 2.6;
+const VIEW_ZOOM_TAU_MS = 45;
+
+let viewZoomRaf = 0;
+let viewZoomLastTs = 0;
+
+function currentViewTarget() {
+  return viewTarget || state.view;
+}
+
+function getViewTarget() {
+  if (!viewTarget) viewTarget = { x: state.view.x, y: state.view.y, k: state.view.k };
+  return viewTarget;
+}
+
+function cancelViewAnimation() {
+  const hadTarget = Boolean(viewTarget);
+  if (viewZoomRaf) { cancelAnimationFrame(viewZoomRaf); viewZoomRaf = 0; }
+  viewZoomLastTs = 0;
+  viewTarget = null;
+  if (hadTarget) applyTransform(true);
+}
+
+function stepViewZoomAnimation(ts) {
+  viewZoomRaf = 0;
+  if (!viewTarget) { viewZoomLastTs = 0; return; }
+  const dt = viewZoomLastTs ? Math.min(64, Math.max(1, ts - viewZoomLastTs)) : 16.7;
+  viewZoomLastTs = ts;
+  const t = 1 - Math.exp(-dt / VIEW_ZOOM_TAU_MS);
+  const dx = viewTarget.x - state.view.x;
+  const dy = viewTarget.y - state.view.y;
+  const dk = viewTarget.k - state.view.k;
+  const done = Math.abs(dk) < 0.001 && Math.abs(dx) < 0.1 && Math.abs(dy) < 0.1;
+  if (done) {
+    state.view.x = viewTarget.x;
+    state.view.y = viewTarget.y;
+    state.view.k = viewTarget.k;
+    viewTarget = null;
+    viewZoomLastTs = 0;
+  } else {
+    state.view.x += dx * t;
+    state.view.y += dy * t;
+    state.view.k += dk * t;
+  }
+  applyTransform();
+  renderMinimap();
+  if (!done) viewZoomRaf = requestAnimationFrame(stepViewZoomAnimation);
+}
+
+function ensureViewZoomAnimation() {
+  if (viewZoomRaf) return;
+  viewZoomLastTs = 0;
+  viewZoomRaf = requestAnimationFrame(stepViewZoomAnimation);
+}
+
+function panViewBy(dx, dy) {
+  if (!dx && !dy) return;
+  state.view.x += dx;
+  state.view.y += dy;
+  if (viewTarget) { viewTarget.x += dx; viewTarget.y += dy; }
+  scheduleViewRender();
 }
 
 let minimapRaf = 0;
@@ -2659,13 +2723,17 @@ function centerOnNode(id) {
   if (!rect) return;
   const host = $('#treeViewport');
   const w = host.clientWidth, h = host.clientHeight;
-  state.view.x = w / 2 - (rect.x + rect.w / 2) * state.view.k;
-  state.view.y = h / 2 - (rect.y + rect.h / 2) * state.view.k;
+  const k = currentViewTarget().k;
+  cancelViewAnimation();
+  state.view.k = k;
+  state.view.x = w / 2 - (rect.x + rect.w / 2) * k;
+  state.view.y = h / 2 - (rect.y + rect.h / 2) * k;
   applyTransform();
   renderMinimap();
 }
 
 function fitViewToNodes() {
+  cancelViewAnimation();
   const host = $('#treeViewport');
   const rects = [...state.cardRects.values()];
   if (!rects.length) {
@@ -3161,6 +3229,7 @@ function drawTempEdge() {
 /* --------------------------------------------------------- node dragging */
 
 function startNodeDrag(e, id) {
+  cancelViewAnimation();
   const startX = e.clientX, startY = e.clientY;
   const orig = { ...(state.layout[id] || { x: 0, y: 0 }) };
   let moved = false;
@@ -3198,6 +3267,7 @@ function startNodeDrag(e, id) {
 /* --------------------------------------------------------- connect edges */
 
 function startConnect(e, fromId, choiceIdx) {
+  cancelViewAnimation();
   const start = portWorldPoint(fromId, choiceIdx);
   const conn = {
     fromId,
@@ -3286,6 +3356,7 @@ function startConnect(e, fromId, choiceIdx) {
 /* --------------------------------------------------------- pan / zoom */
 
 function startPan(e) {
+  cancelViewAnimation();
   const startX = e.clientX, startY = e.clientY;
   const origin = { x: state.view.x, y: state.view.y };
   const viewport = $('#treeViewport');
@@ -3315,13 +3386,18 @@ function startPan(e) {
 }
 
 function zoomAt(clientX, clientY, factor) {
+  if (!Number.isFinite(factor) || factor <= 0) return;
+  const curTarget = viewTarget || state.view;
   const sp = screenPointFromClient(clientX, clientY);
   const wp = worldPointFromClient(clientX, clientY);
-  const k = clamp(state.view.k * factor, 0.12, 2.6);
-  state.view.k = k;
-  state.view.x = sp.x - wp.x * k;
-  state.view.y = sp.y - wp.y * k;
-  scheduleViewRender();
+  const k = clamp(curTarget.k * factor, VIEW_ZOOM_MIN, VIEW_ZOOM_MAX);
+  if (Math.abs(k - curTarget.k) < 0.000001) return;
+  const target = getViewTarget();
+  target.k = k;
+  target.x = sp.x - wp.x * k;
+  target.y = sp.y - wp.y * k;
+  updateZoomReadout();
+  ensureViewZoomAnimation();
 }
 
 function zoomTreeByCenter(factor) {
@@ -3332,9 +3408,11 @@ function zoomTreeByCenter(factor) {
 }
 
 function zoomTreeTo(k) {
-  const cur = state.view.k || 1;
-  const target = clamp(k, 0.12, 2.6);
-  zoomTreeByCenter(target / cur);
+  const target = clamp(Number(k) || 1, VIEW_ZOOM_MIN, VIEW_ZOOM_MAX);
+  const cur = currentViewTarget().k || 1;
+  const factor = target / cur;
+  if (Math.abs(factor - 1) < 0.000001) return;
+  zoomTreeByCenter(factor);
 }
 
 /* --------------------------------------------------------- minimap */
@@ -3425,8 +3503,11 @@ function minimapClick(ev) {
   const wx = (mx - miniBounds.ox) / miniBounds.k;
   const wy = (my - miniBounds.oy) / miniBounds.k;
   const vs = getViewportSize();
-  state.view.x = vs.w / 2 - wx * state.view.k;
-  state.view.y = vs.h / 2 - wy * state.view.k;
+  const k = currentViewTarget().k;
+  cancelViewAnimation();
+  state.view.k = k;
+  state.view.x = vs.w / 2 - wx * k;
+  state.view.y = vs.h / 2 - wy * k;
   applyTransform();
   renderMinimap();
 }
@@ -7491,7 +7572,7 @@ function savePanelZoom() {
 }
 
 function getPanelZoom(id) {
-  if (id === 'tree') return clamp(Number(state.view.k) || 1, 0.12, 2.6);
+  if (id === 'tree') return clamp(Number(currentViewTarget().k) || 1, VIEW_ZOOM_MIN, VIEW_ZOOM_MAX);
   const z = Number(state.panelZoom && state.panelZoom[id]);
   return clamp(Number.isFinite(z) && z > 0 ? z : 1, PANEL_ZOOM_MIN, PANEL_ZOOM_MAX);
 }
@@ -7511,14 +7592,54 @@ function updatePanelZoomUI() {
   if (host) host.title = `${DOCK_PANELS[id] ? DOCK_PANELS[id].title : ''}缩放（Ctrl+滚轮 / Ctrl+加减号，Ctrl+0 重置）`;
 }
 
-function applyPanelZoom(id) {
-  if (id === 'tree') { updatePanelZoomUI(); return; }
+const PANEL_ZOOM_TAU_MS = 65;
+const panelZoomShown = {};
+let panelZoomRaf = 0;
+let panelZoomLastTs = 0;
+
+function setPanelZoomStyle(id, z) {
   const panel = dockPanelEl(id);
   const wrap = panel ? panel.querySelector(':scope > .panel-zoom-content') : null;
-  if (wrap) {
-    const z = getPanelZoom(id);
-    wrap.style.zoom = Math.abs(z - 1) < 0.001 ? '' : String(z);
+  if (wrap) wrap.style.zoom = Math.abs(z - 1) < 0.001 ? '' : String(z);
+}
+
+function stepPanelZoomAnimation(ts) {
+  panelZoomRaf = 0;
+  const dt = panelZoomLastTs ? Math.min(64, Math.max(1, ts - panelZoomLastTs)) : 16.7;
+  panelZoomLastTs = ts;
+  const t = 1 - Math.exp(-dt / PANEL_ZOOM_TAU_MS);
+  let active = false;
+  for (const id of Object.keys(DOCK_PANELS)) {
+    if (id === 'tree') continue;
+    const target = getPanelZoom(id);
+    const cur = panelZoomShown[id] !== undefined ? panelZoomShown[id] : target;
+    const next = cur + (target - cur) * t;
+    if (Math.abs(target - next) < 0.001) {
+      if (panelZoomShown[id] !== target) {
+        panelZoomShown[id] = target;
+        setPanelZoomStyle(id, target);
+      }
+    } else {
+      panelZoomShown[id] = next;
+      setPanelZoomStyle(id, next);
+      active = true;
+    }
   }
+  if (active) panelZoomRaf = requestAnimationFrame(stepPanelZoomAnimation);
+  else panelZoomLastTs = 0;
+}
+
+function ensurePanelZoomAnimation() {
+  if (panelZoomRaf) return;
+  panelZoomLastTs = 0;
+  panelZoomRaf = requestAnimationFrame(stepPanelZoomAnimation);
+}
+
+function applyPanelZoom(id) {
+  if (id === 'tree') { updatePanelZoomUI(); return; }
+  const z = getPanelZoom(id);
+  panelZoomShown[id] = z;
+  setPanelZoomStyle(id, z);
   updatePanelZoomUI();
 }
 
@@ -7530,16 +7651,18 @@ function setPanelZoom(id, value, opts = {}) {
     return;
   }
   const z = clamp(Math.round(value * 100) / 100, PANEL_ZOOM_MIN, PANEL_ZOOM_MAX);
+  if (panelZoomShown[id] === undefined) panelZoomShown[id] = getPanelZoom(id);
   state.panelZoom[id] = z;
-  applyPanelZoom(id);
   savePanelZoom();
+  ensurePanelZoomAnimation();
+  updatePanelZoomUI();
   if (!opts.silent) setStatus(`${DOCK_PANELS[id].title} 缩放 ${Math.round(z * 100)}%`);
 }
 
 function adjustPanelZoom(id, delta) {
   if (!DOCK_PANELS[id]) return;
   if (id === 'tree') {
-    const cur = state.view.k || 1;
+    const cur = currentViewTarget().k || 1;
     zoomTreeTo(Math.round((cur + delta) * 100) / 100);
     updatePanelZoomUI();
     return;
@@ -10168,7 +10291,7 @@ function captureScriptSnapshot() {
     selectedAchIndex: state.selectedAchIndex,
     varsSelected: state.varsSelected,
     activeCenter: state.dock ? state.dock.activeCenter : null,
-    view: { ...state.view },
+    view: { ...currentViewTarget() },
     collapsedNodes: [...state.collapsedNodes],
     history: deepClone(state.history),
     historyIndex: state.historyIndex,
@@ -10221,6 +10344,7 @@ function restoreScriptSnapshot(snap) {
     ? clamp(Number.isFinite(snap.selectedAchIndex) ? snap.selectedAchIndex : 0, 0, achCount - 1)
     : -1;
   state.varsSelected = snap.varsSelected || null;
+  cancelViewAnimation();
   if (snap.view && typeof snap.view === 'object') {
     state.view = {
       x: Number.isFinite(Number(snap.view.x)) ? Number(snap.view.x) : state.view.x,
@@ -10786,11 +10910,8 @@ function bindEvents() {
     // 横向分量独立处理：Shift + 滚轮（部分浏览器会把纵向滚轮换到 deltaX 上）、
     // 水平滚轮或触控板横扫；和纵向的平移 / 缩放可以同时生效
     const dx = e.shiftKey && nx === 0 ? ny : nx;
-    if (dx) state.view.x -= dx * WHEEL_PAN_STEP;
-    if (e.shiftKey) {
-      if (dx) scheduleViewRender();
-      return;
-    }
+    if (dx) panViewBy(-dx * WHEEL_PAN_STEP, 0);
+    if (e.shiftKey) return;
     if (pinch) {
       // 双指捏合 / Ctrl + 滚轮：以光标为锚点缩放；横向分量已在上面同时平移
       const notchY = isWheelNotch(ny);
@@ -10802,8 +10923,7 @@ function bindEvents() {
     }
     if (!isWheelNotch(ny)) {
       // 触控板的细粒度纵向滚动量：纵向平移
-      state.view.y -= ny * WHEEL_PAN_STEP;
-      scheduleViewRender();
+      panViewBy(0, -ny * WHEEL_PAN_STEP);
       return;
     }
     // 离散的鼠标滚轮：纵向以光标为锚点缩放
@@ -10826,11 +10946,9 @@ function bindEvents() {
     if (panTouchId === null) return;
     for (const t of e.changedTouches) {
       if (t.identifier !== panTouchId) continue;
-      state.view.x += t.clientX - panTouchX;
-      state.view.y += t.clientY - panTouchY;
+      panViewBy(t.clientX - panTouchX, t.clientY - panTouchY);
       panTouchX = t.clientX;
       panTouchY = t.clientY;
-      scheduleViewRender();
     }
   }, { passive: true });
   const endPanTouch = (e) => {
@@ -10848,7 +10966,7 @@ function bindEvents() {
   });
   viewport.addEventListener('mousemove', (e) => {
     const wp = worldPointFromClient(e.clientX, e.clientY);
-    $('#cursorPos').textContent = `x ${Math.round(wp.x)} · y ${Math.round(wp.y)} · ${Math.round(state.view.k * 100)}%`;
+    $('#cursorPos').textContent = `x ${Math.round(wp.x)} · y ${Math.round(wp.y)} · ${Math.round(currentViewTarget().k * 100)}%`;
   });
 
   // tree tools
