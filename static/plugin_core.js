@@ -80,8 +80,25 @@
   }
 
   function emptyStats() {
-    return { services: [], tools: [], commands: [], prompts: [], panels: [] };
+    return { services: [], tools: [], commands: [], prompts: [], panels: [], tabs: [], styles: [], ui: [] };
   }
+
+  const UI_REGISTRY_METHODS = {
+    registerPanel: { kind: 'panels', idKey: 'id' },
+    registerTab: { kind: 'tabs', idKey: 'id' },
+    addTab: { kind: 'tabs', idKey: 'id' },
+    registerToolbarButton: { kind: 'ui', idKey: 'id' },
+    addButton: { kind: 'ui', idKey: 'id' },
+    addStyle: { kind: 'styles', idKey: 'id', sourceMode: 'addStyle' },
+    registerStyle: { kind: 'styles', idKey: 'id', sourceMode: 'addStyle' },
+    mount: { kind: 'ui', idKey: 'id', sourceArg: 2, createOptions: true },
+    addClass: { kind: 'ui', idKey: 'id' },
+    removeClass: { kind: 'ui', idKey: 'id' },
+    setAttribute: { kind: 'ui', idKey: 'id' },
+    removeAttribute: { kind: 'ui', idKey: 'id' },
+    setStyle: { kind: 'ui', idKey: 'id' },
+    setCSSVar: { kind: 'ui', idKey: 'id' },
+  };
 
   function formatLogArgs(args) {
     return (Array.isArray(args) ? args : [args]).map((arg) => {
@@ -338,6 +355,9 @@
           commands: rec.stats.commands.slice(),
           prompts: rec.stats.prompts.slice(),
           panels: rec.stats.panels.slice(),
+          tabs: rec.stats.tabs.slice(),
+          styles: rec.stats.styles.slice(),
+          ui: rec.stats.ui.slice(),
         },
         codeLength: rec.builtin ? 0 : rec.code.length,
         updatedAt: rec.updatedAt || '',
@@ -405,18 +425,49 @@
         return dispose;
       };
 
-      const trackedRegistry = (name, kind, method, idKey) => {
+      let trackSeq = 0;
+      const trackedRegistry = (name, spec) => {
         if (!kernel.hasService(name)) return undefined;
         if (scoped.has(name)) return scoped.get(name);
         const raw = kernel.getService(name);
         const proxy = new Proxy(raw, {
           get(target, prop) {
-            if (prop === method) {
-              return (def) => {
-                const input = def && typeof def === 'object' && !def.source ? { ...def, source: pluginId } : def;
-                const key = String(input && input[idKey] || '').trim();
-                const off = target[method](input);
-                return track(kind, key, off);
+            const cfg = spec && Object.prototype.hasOwnProperty.call(spec, prop) ? spec[prop] : null;
+            if (cfg) {
+              const injectSource = (args) => {
+                if (cfg.injectSource === false) return;
+                const injectInto = (index, create) => {
+                  const cur = args[index];
+                  if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
+                    if (!cur.source) args[index] = { ...cur, source: pluginId };
+                  } else if (create && cur == null) {
+                    args[index] = { source: pluginId };
+                  }
+                };
+                if (cfg.sourceMode === 'addStyle') {
+                  const first = args[0];
+                  if (first && typeof first === 'object' && !Array.isArray(first)) injectInto(0, false);
+                  else injectInto(1, true);
+                  return;
+                }
+                injectInto(Number.isInteger(cfg.sourceArg) ? cfg.sourceArg : 0, Boolean(cfg.createOptions));
+              };
+              return (...args) => {
+                injectSource(args);
+                const idKey = cfg.idKey || 'id';
+                let key = '';
+                const first = args[0];
+                if (first && typeof first === 'object' && !Array.isArray(first)) {
+                  key = String(first[idKey] || '').trim();
+                } else if (cfg.sourceMode === 'addStyle' && args[1] && typeof args[1] === 'object' && !Array.isArray(args[1])) {
+                  key = String(args[1][idKey] || '').trim();
+                } else if (Number.isInteger(cfg.sourceArg)) {
+                  const opts = args[cfg.sourceArg];
+                  if (opts && typeof opts === 'object' && !Array.isArray(opts)) key = String(opts[idKey] || '').trim();
+                }
+                if (!key) key = `${cfg.keyPrefix || prop}:${++trackSeq}`;
+                const off = target[prop](...args);
+                return typeof off === 'function' ? track(cfg.kind || 'ui', key, off) : off;
               };
             }
             const value = target[prop];
@@ -495,23 +546,27 @@
           if (!ctx.ui) throw new Error('缺少服务「ui」');
           return ctx.ui.registerPanel(def);
         },
+        registerTab(def) {
+          if (!ctx.ui) throw new Error('缺少服务「ui」');
+          return ctx.ui.registerTab(def);
+        },
       };
 
       Object.defineProperty(ctx, 'tools', {
         enumerable: true,
-        get() { return trackedRegistry('tools', 'tools', 'register', 'name'); },
+        get() { return trackedRegistry('tools', { register: { kind: 'tools', idKey: 'name' } }); },
       });
       Object.defineProperty(ctx, 'prompts', {
         enumerable: true,
-        get() { return trackedRegistry('prompts', 'prompts', 'register', 'id'); },
+        get() { return trackedRegistry('prompts', { register: { kind: 'prompts', idKey: 'id' } }); },
       });
       Object.defineProperty(ctx, 'commands', {
         enumerable: true,
-        get() { return trackedRegistry('commands', 'commands', 'register', 'id'); },
+        get() { return trackedRegistry('commands', { register: { kind: 'commands', idKey: 'id' } }); },
       });
       Object.defineProperty(ctx, 'ui', {
         enumerable: true,
-        get() { return trackedRegistry('ui', 'panels', 'registerPanel', 'id'); },
+        get() { return trackedRegistry('ui', UI_REGISTRY_METHODS); },
       });
       for (const name of ['editor', 'mcp', 'agent', 'plugins', 'play', 'minigames', 'items', 'music', 'achievements']) {
         Object.defineProperty(ctx, name, {

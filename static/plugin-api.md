@@ -114,10 +114,11 @@ function apply(ctx, config) {
 | `ctx.registerPrompt(def)` | 注册系统提示词段（等价 `ctx.prompts.register`） |
 | `ctx.registerCommand(def)` | 注册命令（等价 `ctx.commands.register`） |
 | `ctx.registerPanel(def)` | 注册面板（等价 `ctx.ui.registerPanel`） |
+| `ctx.registerTab(def)` | 在编辑器停靠栏新增标签页（等价 `ctx.ui.registerTab`） |
 | `ctx.tools` | 工具注册表服务（自动记录本插件注册的工具） |
 | `ctx.prompts` | 提示词注册表服务 |
 | `ctx.commands` | 命令注册表服务 |
-| `ctx.ui` | 界面服务（`registerPanel` 自动记录） |
+| `ctx.ui` | 界面服务（`registerTab` / `registerToolbarButton` / `addStyle` / `mount` / `addClass` / `setStyle` 等自动记录并回滚） |
 | `ctx.editor` | 编辑器服务（需要 `core:editor` 依赖） |
 | `ctx.mcp` | MCP 客户端服务 |
 | `ctx.agent` | 内置 Agent 服务 |
@@ -129,7 +130,7 @@ function apply(ctx, config) {
 | `ctx.achievements` | 成就服务（需要 `builtin:achievements` 依赖） |
 | `ctx.storage` | 已绑定当前插件 id 的存储作用域 |
 
-> 通过 `ctx.registerTool` / `ctx.registerPrompt` / `ctx.registerCommand` / `ctx.registerPanel` 注册时，内核会自动把 `source` 设为插件 id，并记入插件统计（服务 / 工具 / 命令 / 提示词 / 面板）。
+> 通过 `ctx.registerTool` / `ctx.registerPrompt` / `ctx.registerCommand` / `ctx.registerPanel` / `ctx.registerTab` 以及 `ctx.ui` 的界面扩展方法注册时，内核会自动把 `source` 设为插件 id，并记入插件统计（服务 / 工具 / 命令 / 提示词 / 面板 / 标签页 / 样式 / 界面扩展）；插件卸载、重载或禁用时自动逆序回滚。
 
 ---
 
@@ -149,6 +150,8 @@ ctx.storage.clear();
 
 ### 4.2 `ui`（`core:ui`）
 
+`core:ui` 让插件（包括用户插件）拥有与内置插件相同的界面扩展能力：可以新增停靠标签页、工具栏按钮、注入样式、挂载 DOM，或修改现有编辑器界面。所有方法都返回清理函数；通过 `ctx.ui.*` 调用时，插件卸载 / 重载 / 禁用会自动清理这些改动。
+
 | 方法 | 说明 |
 | --- | --- |
 | `toast(message, kind)` | 右下角通知，`kind` 可为 `ok` / `err` / 空 |
@@ -157,6 +160,45 @@ ctx.storage.clear();
 | `confirm(title, message, okLabel, danger)` | 确认框，返回 `Promise<boolean>` |
 | `registerPanel({ id, title, description, render })` | 注册插件面板，`render` 可返回 DOM 节点；返回取消函数 |
 | `listPanels()` | 列出全部面板 |
+| `registerTab(def)` / `addTab(def)` | 在编辑器停靠栏新增标签页，见下方「标签页定义」；返回取消函数 |
+| `listTabs()` | 列出当前由插件注册的标签页（`id / title / description / zone / source`） |
+| `focusTab(id)` / `refreshTab(id)` / `setTabTitle(id, title)` | 切换到指定标签页 / 触发其 `refresh` / 修改标题 |
+| `registerToolbarButton({ id, label, title, className, target, position, before, onClick })` | 在工具栏添加按钮（默认 `.top-quick`，可指定 `target` / `position: 'start' | 'end' | 'before'`）；返回取消函数 |
+| `addStyle(css)` / `addStyle({ id, css, target })` | 注入 `<style>`；返回取消函数 |
+| `mount(target, render, options)` | 向目标容器挂载自定义 DOM。`target` 可为 CSS 选择器、元素，或槽位名：`toolbar` / `top-actions` / `statusbar` / `statusbar-right` / `header` / `main` / `body` / `dock-center` / `dock-left` / `dock-right` / `dock-bottom` / `tabs`。`render(container, api)` 返回 DOM 节点、字符串或清理函数；`options` 支持 `{ id, className, position: 'append' | 'prepend' | 'before' | 'after', before, after }`；返回取消函数 |
+| `addClass(selector, className)` / `removeClass(selector, className)` | 给匹配元素增删类名；返回恢复函数 |
+| `setAttribute(selector, name, value)` / `removeAttribute(selector, name)` | 修改 / 移除匹配元素属性；返回恢复函数 |
+| `setStyle(selector, styles)` | 修改匹配元素内联样式，`styles` 可为 CSS 文本或 `{ color, fontSize, '--var': value }` 对象；返回恢复函数 |
+| `setCSSVar(name, value, { target? })` | 设置 CSS 变量（默认 `document.documentElement`）；返回恢复函数 |
+| `getSlots()` | 返回可用槽位名列表 |
+
+**标签页定义（`registerTab`）**
+
+```js
+ctx.registerTab({
+  id: 'myplugin.notes',          // 全局唯一；字母 / 数字 / . _ : -，1–64 位；不能与内置标签页（tree/items/music/...）重名
+  title: '我的面板',              // 显示在标签栏 / 侧栏 / 视图菜单 / 浮动标题栏
+  description: '可选的说明文字',
+  zone: 'center',                 // 'center'（默认）| 'left' | 'right' | 'bottom' | 'float'
+  tab: true,                      // center 标签页恒为 true；侧栏面板可设 false
+  render(container, api) {        // 首次显示时调用；可返回 DOM 节点、字符串、Promise 或清理函数
+    const info = document.createElement('div');
+    info.textContent = '插件标签页内容';
+    container.append(info);
+    const onResize = () => { /* ... */ };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  },
+  refresh(container, api) { /* 再次切换到该标签页时调用 */ },
+  onShow(api) { /* 面板变为可见时调用 */ },
+  onHide(api) { /* 面板变为隐藏时调用 */ },
+  onDispose(api) { /* 插件卸载 / 标签页注销时调用 */ },
+});
+```
+
+`api` 提供：`id`、`pluginId`、`container`、`panel`、`title`、`setTitle(title)`、`onCleanup(fn)` / `onDispose(fn)`、`refresh()`、`rerender()`、`show()`、`toast(message, kind)`、`status(text)`。`container` 位于 `.panel-zoom-content` 内，已带 `.plugin-tab-content`（可滚动、默认内边距）。`refresh` 首次显示时不会调用（由 `render` 负责初始化），之后每次 `refreshTabContent` 调用时触发；也可以在 `render` 里把清理函数交给 `api.onCleanup(fn)`，或直接 `return () => { ... }`。
+
+> 用户插件与内置插件走的是同一套 `ctx.ui` 服务与同一套停靠系统；插件新增的标签页同样支持拖拽停靠、浮动、左右 / 底部停靠、视图菜单与布局记忆。标签页 / 工具栏 / 样式 / DOM 修改在插件卸载、禁用或重载时会自动移除并恢复原状。
 
 ### 4.3 `tools`（`core:tools`）
 
@@ -338,7 +380,8 @@ MCP 工具会被 `core:mcp` 自动注册到统一 `tools` 注册表（`source` �
 | `tools/post-execute` | 工具执行后 | `{ name, tool, args, ok, result?, error? }` |
 | `prompts/changed` | 提示词段增删 | `{}` |
 | `commands/changed` | 命令增删 | `{}` |
-| `ui/panels-changed` | 面板增删 | `{}` |
+| `ui/panels-changed` | 面板 / 标签页 / 界面扩展增删 | `{}` |
+| `ui/tabs-changed` | 插件停靠标签页注册 / 注销 / 标题变化 | `{}` |
 | `mcp/updated` | MCP 工具列表变化 | `{}` |
 | `editor/collect-issues` | 编辑器校验中，插件可追加或抑制自定义问题 | `{ issues, push(severity, nodeId, section, message, extra?), suppress(predicate), remove(predicate) }` |
 | `editor/validated` | 编辑器校验完成 | `{ issues }` |
@@ -381,7 +424,7 @@ ctx.on('editor/collect-issues', ({ push, suppress }) => {
 | id | 名称 | 作用 |
 | --- | --- | --- |
 | `core:storage` | 插件存储 | 按插件 id 隔离的 localStorage 作用域 |
-| `core:ui` | 界面与面板 | toast / 状态栏 / 模态框 / 确认框 / 插件面板 |
+| `core:ui` | 界面与面板 | toast / 状态栏 / 模态框 / 确认框 / 插件面板 / 停靠标签页 / 工具栏按钮 / 样式与 DOM 修改 |
 | `core:tools` | 工具注册表 | 统一工具注册、调用、前 / 后置事件 |
 | `core:prompts` | 提示词片段 | 按 order 拼接系统提示词 |
 | `core:commands` | 命令注册表 | 具名命令注册与执行 |
@@ -539,13 +582,49 @@ ctx.registerCommand({
 });
 ```
 
+### 9.6 UI 插件：标签页 + 工具栏按钮 + 样式（用户插件与内置插件同等权限）
+
+```js
+function renderOverview(container) {
+  const info = ctx.editor.getScriptInfo();
+  const nodes = ctx.editor.getNodes();
+  container.replaceChildren();
+  const box = document.createElement('div');
+  box.className = 'demo-overview';
+  box.textContent = `脚本：${info.name}，节点 ${Object.keys(nodes).length} 个，起点：${info.startNode || '（未设置）'}`;
+  container.append(box);
+}
+
+ctx.registerTab({
+  id: 'demo.overview',
+  title: '脚本概览',
+  zone: 'center',
+  render: renderOverview,
+  refresh: renderOverview,
+});
+
+ctx.ui.registerToolbarButton({
+  id: 'demo.overview.open',
+  label: '概览',
+  title: '打开脚本概览标签页',
+  onClick: () => ctx.ui.focusTab('demo.overview'),
+});
+
+ctx.ui.addStyle(`
+  .demo-overview { padding: 16px; color: var(--vs-text); line-height: 1.8; }
+`);
+```
+
+> `registerTab` / `registerToolbarButton` / `addStyle` 返回的清理函数由内核自动记录，插件卸载、禁用或重载时标签页、按钮与样式会一起移除。`render` 可以返回 DOM 节点、字符串、Promise 或清理函数；需要手动清理事件监听时，使用 `api.onCleanup(fn)` 或直接 `return () => { ... }`。
+
 ---
 
 ## 10. 调试与常见问题
 
 - **工具名重复**：`工具名重复：xxx（已由 ... 注册）`。先 `list_plugins` 或用 `ctx.tools.has(name)` 检查。
 - **工具名不合法**：只能包含字母、数字、下划线，不能以数字开头，1–64 位。
-- **提示词段 / 命令 / 面板 id 重复**：id 在整个注册表内唯一；卸载插件会自动清理。
+- **提示词段 / 命令 / 面板 / 标签页 id 重复**：id 在整个注册表内唯一（标签页 id 还不能与内置 `tree` / `items` / `music` / `achievements` / `variables` / `issues` / `inspector` / `agent` 冲突）；卸载插件会自动清理。
+- **插件标签页 / 界面改动没显示**：确认插件已启用且加载成功；`ctx.registerTab` 需要编辑器界面已初始化（`core:ui` 在插件加载时已就绪）。若在 `render` 里抛错，标签页会显示错误信息，详细错误在插件日志与浏览器控制台。
 - **编辑器尚未初始化**：插件在编辑器 `loadPlot()` 之前加载时调用 `ctx.editor.getNodes()` 会抛错；请用 `ctx.editor.isReady()` 判断，或监听事件后延迟调用。
 - **语法错误**：`manager.save()` 保存前会用 `evaluatePluginSource` 做语法预检并抛出 `插件代码语法错误：…`。
 - **插件创建后没生效**：Agent 创建 / 更新的插件和导入的插件默认禁用（`status: disabled`），需要用户在插件管理面板审查后手动点击「启用」。

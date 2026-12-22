@@ -112,12 +112,337 @@
   kernel.registerBuiltin({
     id: 'core:ui',
     name: '核心 · 界面与面板',
-    description: '提供通知、状态栏、模态框、确认框，以及可注册到插件管理里的自定义面板。',
-    version: '1.0.0',
+    description: '提供通知、状态栏、模态框、确认框，以及可挂载到编辑器停靠标签页、工具栏和任意 DOM 位置的自定义界面。',
+    version: '1.1.0',
     protected: true,
     apply(ctx) {
       const panels = new Map();
       const listPanels = () => Array.from(panels.values());
+      const TAB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+      const SLOT_TARGETS = {
+        toolbar: '.top-quick',
+        'top-actions': '.top-actions',
+        statusbar: '#statusbar',
+        'statusbar-right': '.status-right',
+        header: '#topbar',
+        main: '#main',
+        body: 'body',
+        'dock-center': '#centerHost',
+        'dock-left': '#dockLeft',
+        'dock-right': '#dockRight',
+        'dock-bottom': '#dockBottom',
+        tabs: '#tabs',
+      };
+      const reportError = (err) => {
+        const message = err && err.message ? err.message : String(err);
+        try {
+          if (typeof global.toast === 'function') global.toast(`插件界面出错：${message}`, 'err');
+        } catch (e) { /* ignore */ }
+        console.warn('[plugin-ui]', err);
+      };
+      const resolveNode = (target) => {
+        if (!target) return null;
+        if (typeof target !== 'string') {
+          if (target.nodeType === 1) return target;
+          return null;
+        }
+        const key = target.trim();
+        if (!key) return null;
+        const selector = SLOT_TARGETS[key] || key;
+        try { return document.querySelector(selector); } catch (e) { return null; }
+      };
+      const resolveNodes = (target) => {
+        if (!target) return [];
+        if (typeof target !== 'string') {
+          if (target.nodeType === 1) return [target];
+          if (typeof target.length === 'number') return Array.from(target).filter(n => n && n.nodeType === 1);
+          return [];
+        }
+        const key = target.trim();
+        if (!key) return [];
+        const selector = SLOT_TARGETS[key] || key;
+        try { return Array.from(document.querySelectorAll(selector)); } catch (e) { return []; }
+      };
+
+      const registerTab = (def) => {
+        if (!def || typeof def !== 'object') throw new Error('标签页定义必须是对象');
+        const id = String(def.id || '').trim();
+        if (!TAB_ID_RE.test(id)) throw new Error('标签页 id 只能包含字母、数字、点、下划线、冒号、连字符（1–64 位，且不能以符号开头）');
+        const dock = global.PlotEditorDock;
+        if (!dock || typeof dock.registerTab !== 'function') throw new Error('编辑器界面尚未初始化');
+        const off = dock.registerTab({
+          id,
+          title: String(def.title || id),
+          description: String(def.description || ''),
+          zone: def.zone || def.defaultZone || 'center',
+          tab: def.tab,
+          render: typeof def.render === 'function' ? def.render : null,
+          refresh: typeof def.refresh === 'function' ? def.refresh : null,
+          onShow: typeof def.onShow === 'function' ? def.onShow : null,
+          onHide: typeof def.onHide === 'function' ? def.onHide : null,
+          onDispose: typeof def.onDispose === 'function' ? def.onDispose : null,
+          source: String(def.source || ''),
+        });
+        return () => {
+          if (typeof off === 'function') off();
+        };
+      };
+
+      const addStyle = (css, options) => {
+        let text = '';
+        let opts = {};
+        if (css && typeof css === 'object' && !Array.isArray(css)) {
+          opts = css;
+          text = String(opts.css || opts.text || '');
+        } else {
+          text = String(css == null ? '' : css);
+          opts = options && typeof options === 'object' ? options : {};
+        }
+        if (!text.trim()) throw new Error('样式内容不能为空');
+        const style = document.createElement('style');
+        style.dataset.pluginStyle = String(opts.id || opts.source || 'style');
+        if (opts.source) style.dataset.plugin = String(opts.source);
+        style.textContent = text;
+        const host = opts.target ? (resolveNode(opts.target) || document.head) : document.head;
+        host.append(style);
+        return () => style.remove();
+      };
+
+      const mount = (target, render, options = {}) => {
+        if (typeof render !== 'function') throw new Error('mount 需要传入 render(container, api) 函数');
+        const opts = options && typeof options === 'object' ? options : {};
+        const host = resolveNode(target);
+        if (!host) throw new Error(`找不到 UI 挂载目标：${String(target)}`);
+        const wrapper = document.createElement('div');
+        wrapper.className = `plugin-ui-mount${opts.className ? ` ${String(opts.className)}` : ''}`;
+        if (opts.id) wrapper.dataset.pluginMount = String(opts.id);
+        if (opts.source) wrapper.dataset.plugin = String(opts.source);
+        const cleanups = [];
+        let disposed = false;
+        const off = () => {
+          if (disposed) return;
+          disposed = true;
+          for (const fn of cleanups.slice().reverse()) {
+            try { fn(); } catch (err) { console.warn('[plugin-ui] 清理挂载内容失败：', err); }
+          }
+          cleanups.length = 0;
+          wrapper.remove();
+        };
+        const api = {
+          id: String(opts.id || ''),
+          pluginId: String(opts.source || ''),
+          container: wrapper,
+          host,
+          onCleanup(fn) {
+            if (typeof fn === 'function') cleanups.push(fn);
+            return fn;
+          },
+          dispose: off,
+        };
+        const position = opts.position || 'append';
+        if (position === 'prepend') host.prepend(wrapper);
+        else if (position === 'before' && opts.before) {
+          const ref = resolveNode(opts.before);
+          if (ref && ref.parentElement === host) host.insertBefore(wrapper, ref);
+          else host.append(wrapper);
+        } else if (position === 'after' && opts.after) {
+          const ref = resolveNode(opts.after);
+          if (ref && ref.parentElement === host) host.insertBefore(wrapper, ref.nextSibling);
+          else host.append(wrapper);
+        } else {
+          host.append(wrapper);
+        }
+        try {
+          const ret = render(wrapper, api);
+          if (typeof ret === 'function') cleanups.push(ret);
+          else if (ret && ret.nodeType && ret.parentElement !== wrapper) wrapper.append(ret);
+          else if (typeof ret === 'string') wrapper.append(document.createTextNode(ret));
+        } catch (err) {
+          off();
+          throw err;
+        }
+        return off;
+      };
+
+      const addClass = (selector, className) => {
+        const cls = String(className || '').trim();
+        if (!cls) throw new Error('类名不能为空');
+        const nodes = resolveNodes(selector);
+        const added = [];
+        for (const node of nodes) {
+          if (!node.classList.contains(cls)) {
+            node.classList.add(cls);
+            added.push(node);
+          }
+        }
+        return () => {
+          for (const node of added) node.classList.remove(cls);
+        };
+      };
+
+      const removeClass = (selector, className) => {
+        const cls = String(className || '').trim();
+        if (!cls) throw new Error('类名不能为空');
+        const nodes = resolveNodes(selector);
+        const removed = [];
+        for (const node of nodes) {
+          if (node.classList.contains(cls)) {
+            node.classList.remove(cls);
+            removed.push(node);
+          }
+        }
+        return () => {
+          for (const node of removed) node.classList.add(cls);
+        };
+      };
+
+      const setAttribute = (selector, name, value) => {
+        const attr = String(name || '').trim();
+        if (!attr) throw new Error('属性名不能为空');
+        const nodes = resolveNodes(selector);
+        const saved = [];
+        for (const node of nodes) {
+          const had = node.hasAttribute(attr);
+          const prev = had ? node.getAttribute(attr) : null;
+          saved.push({ node, had, prev });
+          node.setAttribute(attr, String(value));
+        }
+        return () => {
+          for (const item of saved) {
+            if (item.had) item.node.setAttribute(attr, item.prev);
+            else item.node.removeAttribute(attr);
+          }
+        };
+      };
+
+      const removeAttribute = (selector, name) => {
+        const attr = String(name || '').trim();
+        if (!attr) throw new Error('属性名不能为空');
+        const nodes = resolveNodes(selector);
+        const saved = [];
+        for (const node of nodes) {
+          if (!node.hasAttribute(attr)) continue;
+          saved.push({ node, prev: node.getAttribute(attr) });
+          node.removeAttribute(attr);
+        }
+        return () => {
+          for (const item of saved) item.node.setAttribute(attr, item.prev);
+        };
+      };
+
+      const setStyle = (selector, styles) => {
+        const nodes = resolveNodes(selector);
+        if (!nodes.length) return () => {};
+        if (typeof styles === 'string') {
+          const saved = [];
+          for (const node of nodes) {
+            const prev = node.style.cssText;
+            node.style.cssText = prev ? `${prev};${styles}` : styles;
+            saved.push({ node, prev });
+          }
+          return () => {
+            for (const item of saved) item.node.style.cssText = item.prev;
+          };
+        }
+        const entries = Object.entries(styles && typeof styles === 'object' ? styles : {}).map(([prop, value]) => ({
+          prop: prop.startsWith('--') ? prop : prop.replace(/[A-Z]/g, m => `-${m.toLowerCase()}`),
+          value: value == null ? '' : String(value),
+        }));
+        if (!entries.length) return () => {};
+        const saved = [];
+        for (const node of nodes) {
+          const prev = entries.map(e => ({
+            prop: e.prop,
+            value: node.style.getPropertyValue(e.prop),
+            priority: node.style.getPropertyPriority(e.prop),
+          }));
+          saved.push({ node, prev });
+          for (const e of entries) {
+            if (e.value === '') node.style.removeProperty(e.prop);
+            else node.style.setProperty(e.prop, e.value);
+          }
+        }
+        return () => {
+          for (const item of saved) {
+            for (const p of item.prev) {
+              if (p.value === '') item.node.style.removeProperty(p.prop);
+              else item.node.style.setProperty(p.prop, p.value, p.priority);
+            }
+          }
+        };
+      };
+
+      const setCSSVar = (name, value, options = {}) => {
+        const raw = String(name || '').trim();
+        if (!raw) throw new Error('CSS 变量名不能为空');
+        const varName = raw.startsWith('--') ? raw : `--${raw}`;
+        const opts = options && typeof options === 'object' ? options : {};
+        const target = opts.target || document.documentElement;
+        return setStyle(target, { [varName]: value });
+      };
+
+      const registerToolbarButton = (def) => {
+        if (!def || typeof def !== 'object') throw new Error('按钮定义必须是对象');
+        const id = String(def.id || '').trim();
+        if (!id) throw new Error('按钮 id 不能为空');
+        const slot = resolveNode(def.target || 'toolbar');
+        if (!slot) throw new Error('找不到工具栏容器');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `btn ghost small plugin-toolbar-btn${def.className ? ` ${String(def.className)}` : ''}`;
+        btn.textContent = String(def.label || def.title || id);
+        btn.title = String(def.title || def.label || id);
+        if (def.hidden) btn.classList.add('hidden');
+        btn.dataset.pluginButton = id;
+        if (def.source) btn.dataset.plugin = String(def.source);
+        const onClick = (ev) => {
+          if (typeof def.onClick !== 'function') return;
+          try {
+            const r = def.onClick(ev);
+            if (r && typeof r.catch === 'function') r.catch(reportError);
+          } catch (err) {
+            reportError(err);
+          }
+        };
+        btn.addEventListener('click', onClick);
+        const position = def.position === 'start' || def.position === 'prepend' ? 'start' : (def.position === 'before' ? 'before' : 'end');
+        if (position === 'start') {
+          slot.prepend(btn);
+        } else if (position === 'before' && def.before) {
+          const ref = resolveNode(def.before);
+          if (ref && ref.parentElement === slot) slot.insertBefore(btn, ref);
+          else slot.append(btn);
+        } else {
+          slot.append(btn);
+        }
+        return () => {
+          btn.removeEventListener('click', onClick);
+          btn.remove();
+        };
+      };
+
+      const registerPanel = (def) => {
+        if (!def || typeof def !== 'object') throw new Error('面板定义必须是对象');
+        const id = String(def.id || '').trim();
+        if (!id) throw new Error('面板 id 不能为空');
+        if (panels.has(id)) throw new Error(`面板 id 重复：${id}`);
+        const panel = {
+          id,
+          title: String(def.title || id),
+          description: String(def.description || ''),
+          render: typeof def.render === 'function' ? def.render : null,
+          source: String(def.source || ''),
+        };
+        panels.set(id, panel);
+        kernel.emitSync('ui/panels-changed', {});
+        return () => {
+          if (panels.get(id) === panel) {
+            panels.delete(id);
+            kernel.emitSync('ui/panels-changed', {});
+          }
+        };
+      };
+
       ctx.provide('ui', {
         toast(message, kind = '') {
           if (typeof global.toast === 'function') global.toast(String(message), kind);
@@ -146,30 +471,40 @@
           if (typeof global.askConfirm === 'function') return global.askConfirm(title, message, okLabel, danger);
           return Promise.resolve(window.confirm(String(message || '')));
         },
-        registerPanel(def) {
-          if (!def || typeof def !== 'object') throw new Error('面板定义必须是对象');
-          const id = String(def.id || '').trim();
-          if (!id) throw new Error('面板 id 不能为空');
-          if (panels.has(id)) throw new Error(`面板 id 重复：${id}`);
-          const panel = {
-            id,
-            title: String(def.title || id),
-            description: String(def.description || ''),
-            render: typeof def.render === 'function' ? def.render : null,
-            source: String(def.source || ''),
-          };
-          panels.set(id, panel);
-          kernel.emitSync('ui/panels-changed', {});
-          return () => {
-            if (panels.get(id) === panel) {
-              panels.delete(id);
-              kernel.emitSync('ui/panels-changed', {});
-            }
-          };
-        },
+        registerPanel,
         listPanels() {
           return listPanels().map(p => ({ ...p }));
         },
+        registerTab,
+        addTab: registerTab,
+        listTabs() {
+          const dock = global.PlotEditorDock;
+          return dock && typeof dock.listTabs === 'function' ? dock.listTabs() : [];
+        },
+        focusTab(id) {
+          const dock = global.PlotEditorDock;
+          if (dock && typeof dock.focusTab === 'function') dock.focusTab(String(id || ''));
+        },
+        refreshTab(id) {
+          const dock = global.PlotEditorDock;
+          if (dock && typeof dock.refreshTab === 'function') dock.refreshTab(String(id || ''));
+        },
+        setTabTitle(id, title) {
+          const dock = global.PlotEditorDock;
+          if (dock && typeof dock.setTabTitle === 'function') dock.setTabTitle(String(id || ''), String(title || ''));
+        },
+        registerToolbarButton,
+        addButton: registerToolbarButton,
+        addStyle,
+        registerStyle: addStyle,
+        mount,
+        addClass,
+        removeClass,
+        setAttribute,
+        removeAttribute,
+        setStyle,
+        setCSSVar,
+        getSlots() { return Object.keys(SLOT_TARGETS); },
       });
     },
   });
@@ -915,19 +1250,20 @@
     '- ctx.registerPrompt({ id, order, content })? 追加系统提示词（content 可为字符串或函数）',
     '- ctx.registerCommand({ id, title, description, run })? 注册命令',
     '- ctx.registerPanel({ id, title, description, render })? 注册面板（显示在插件管理里）',
+    '- ctx.registerTab({ id, title, description, zone, render(container, api), refresh, onShow, onHide, onDispose })? 在编辑器停靠标签栏新增标签页（等价 ctx.ui.registerTab）',
     '- ctx.on(event, handler) / ctx.once(...) / ctx.emit(event, payload) / ctx.emitSync(...)',
     '- ctx.provide(name, value, { override? })? 提供服务；ctx.require(name) / ctx.get(name) / ctx.has(name)',
     '- ctx.storage：get(key, fallback) / set(key, value) / remove(key) / keys() / clear()',
     '- ctx.agent：isConfigured(), getConfig(), getState(), notify(text, kind), openSettings(), systemPrompt(cfg), refreshTools()',
     '- ctx.mcp：listClients(), listTools(), reload(force), ensureReady(), callTool(name,args,signal)',
     '- ctx.play：isOpen(), isFinished(), getInfo(), getScript(), getMeta(), getContext(), getCurrent(), getCurrentNodeId(), getSteps(), getVars(), getVar(key), setVar(key,value), mergeVars(vars), addNote(kind,message), notify(message,kind), render(opts), registerDirectiveHandler(name,handler), unregisterDirectiveHandler(name,handler), listDirectiveHandlers(), hasDirectiveHandler(name)；registerDirectiveHandler 返回注销函数，插件卸载前请用 ctx.effect(off) 或自行注销',
-    '- ctx.ui：toast(msg, kind), status(text), modal({ title, body, buttons, wide }), confirm(title, msg, okLabel, danger), listPanels()',
+    '- ctx.ui：toast(msg, kind), status(text), modal({ title, body, buttons, wide }), confirm(title, msg, okLabel, danger), listPanels(), registerTab(def) / addTab(def), listTabs(), focusTab(id), refreshTab(id), setTabTitle(id, title), registerToolbarButton({ id, label, title, onClick }), addStyle(css|{ id, css }), mount(target, render, options), addClass/removeClass(selector, className), setAttribute/removeAttribute(selector, name, value), setStyle(selector, styles), setCSSVar(name, value), getSlots()；所有方法返回清理函数，插件卸载时自动回滚',
     '- ctx.plugins：list(), get(id), save(record), remove(id), setEnabled(id, enabled), reload(id), reloadAll(), readApiDoc()',
     '- ctx.items（builtin:items）：list(), get(id), exists(id), dirty(), create(args), update(args), delete(id), grant(playCtx, id, count?), held(playCtx)；ctx.music（builtin:music）：list(), get(id), defaultTrack(), dirty(), create(args), update(args), delete(id), set(playCtx, id), current(playCtx)；ctx.achievements（builtin:achievements）：list(), get(id), exists(id), dirty(), create(args), update(args), delete(id), unlock(playCtx, id), unlocked(playCtx)。三个功能插件可单独禁用，禁用后服务、Agent 工具与提示词、get_script 资源数据与对应指令处理器一并移除',
     '- ctx.minigames（builtin:minigames）：list(), get(key), resolve(key), openPreview(key, params), openManager(), listCustom(), saveCustom(def), deleteCustom(id), register(def), reload(force), resultVariables(key, params, result)',
     '',
     '## 事件',
-    'plugin/loaded, plugin/unloaded, plugin/error, plugin/removed, plugin/registered, service/provided, service/removed, tools/registered, tools/unregistered, tools/pre-execute（可设 payload.blocked / blockedReason）, tools/post-execute, prompts/changed, commands/changed, ui/panels-changed, mcp/updated, editor/collect-issues, agent/collect-script（payload.data / payload.summary，功能插件借此追加资源数据）, play/started, play/closed',
+    'plugin/loaded, plugin/unloaded, plugin/error, plugin/removed, plugin/registered, service/provided, service/removed, tools/registered, tools/unregistered, tools/pre-execute（可设 payload.blocked / blockedReason）, tools/post-execute, prompts/changed, commands/changed, ui/panels-changed, ui/tabs-changed, mcp/updated, editor/collect-issues, agent/collect-script（payload.data / payload.summary，功能插件借此追加资源数据）, play/started, play/closed',
     '',
     '## 自定义 HTML 小游戏（builtin:minigames，需启用该插件）',
     '剧情节点正文写 #(sgm,<游戏id>,<参数…>) 即可在网页游玩时打开自定义 HTML 页面（保存在浏览器本地；也可在 static/games/manifest.json 声明）；页面通过 postMessage({ source: "plot-minigame", type: "ready" | "progress" | "cancel" | "result", session, result }) 与编辑器通信，结束后结果写入 is_game_<key>_win / minigame_<key>_score 等变量。Agent 可用 list_minigames / get_minigame / create_minigame / update_minigame / delete_minigame / insert_minigame_directive / reload_minigames 管理小游戏。',
@@ -1468,7 +1804,7 @@
     {
       name: 'create_plugin',
       label: '创建插件',
-      description: '创建并保存一个用户插件（不会立即执行）。插件是浏览器端 JS 代码，顶层直接调用 ctx.registerTool / ctx.registerPrompt / ctx.registerCommand / ctx.registerPanel / ctx.on / ctx.provide 等注册能力（无需 export）。保存前只做语法预检；插件默认处于禁用状态并向用户发出启用请求，必须由用户在插件管理面板审查并手动启用后才会加载。',
+      description: '创建并保存一个用户插件（不会立即执行）。插件是浏览器端 JS 代码，顶层直接调用 ctx.registerTool / ctx.registerPrompt / ctx.registerCommand / ctx.registerPanel / ctx.registerTab / ctx.ui.* / ctx.on / ctx.provide 等注册能力（无需 export）；可以通过 ctx.registerTab 添加停靠标签页，通过 ctx.ui.registerToolbarButton / addStyle / mount / setStyle 等修改编辑器 UI。保存前只做语法预检；插件默认处于禁用状态并向用户发出启用请求，必须由用户在插件管理面板审查并手动启用后才会加载。',
       parameters: {
         type: 'object',
         properties: {
@@ -1565,7 +1901,7 @@
               .map(t => t.name)
             : [];
           let text = '插件系统：编辑器采用 Cordis 风格的插件化架构——内核只负责加载 / 卸载 / 依赖 / 服务容器 / 事件总线，存储、界面、工具、提示词、命令、编辑器 API、MCP、内置编辑工具与插件管理器本身都是插件。你（内置 Agent）也可以编写和维护用户插件，可用工具：list_plugins、get_plugin、get_plugin_api、create_plugin、update_plugin、delete_plugin、enable_plugin、reload_plugins。';
-          text += '\n- 写插件前先调用 get_plugin_api 读取完整 API 文档。插件代码是浏览器端 JS，顶层直接调用 ctx.registerTool({ name, label, description, parameters, mutating, handler })、ctx.registerPrompt({ id, order, content })、ctx.registerCommand({ id, title, description, run })、ctx.registerPanel({ id, title, description, render })、ctx.on(event, handler)、ctx.provide(name, value)、ctx.editor.*、ctx.storage.*、ctx.play.* 等（无需 export）。';
+          text += '\n- 写插件前先调用 get_plugin_api 读取完整 API 文档。插件代码是浏览器端 JS，顶层直接调用 ctx.registerTool({ name, label, description, parameters, mutating, handler })、ctx.registerPrompt({ id, order, content })、ctx.registerCommand({ id, title, description, run })、ctx.registerPanel({ id, title, description, render })、ctx.registerTab({ id, title, zone, render(container, api), refresh })、ctx.ui.*（工具栏按钮 / 样式 / DOM 挂载 / 修改编辑器 UI）、ctx.on(event, handler)、ctx.provide(name, value)、ctx.editor.*、ctx.storage.*、ctx.play.* 等（无需 export）。';
           if (kernel.hasService('minigames')) {
             text += '\n- 小游戏插件 builtin:minigames 已启用，提供 ctx.minigames 服务与 ctx.play 指令扩展点：节点正文写 #(sgm,<小游戏id>,<参数…>) 进入自定义 HTML 页面（保存在浏览器本地；也可在 static/games/manifest.json 声明），结果通过 postMessage 返回并写入剧情变量；可用工具 list_minigames / get_minigame / create_minigame / update_minigame / delete_minigame / insert_minigame_directive / reload_minigames 查看、创建、修改、删除小游戏或插入指令。';
           } else {
@@ -1616,6 +1952,9 @@
               commands: p.stats.commands,
               prompts: p.stats.prompts,
               panels: p.stats.panels,
+              tabs: p.stats.tabs || [],
+              styles: p.stats.styles || [],
+              ui: p.stats.ui || [],
               services: p.stats.services,
             }));
           const loaded = plugins.filter(p => p.status === 'loaded').length;
@@ -2130,6 +2469,9 @@
         if (p.stats.commands.length) stats.push(`命令 ${p.stats.commands.join('、')}`);
         if (p.stats.prompts.length) stats.push(`提示词 ${p.stats.prompts.join('、')}`);
         if (p.stats.panels.length) stats.push(`面板 ${p.stats.panels.join('、')}`);
+        if (Array.isArray(p.stats.tabs) && p.stats.tabs.length) stats.push(`标签页 ${p.stats.tabs.join('、')}`);
+        if (Array.isArray(p.stats.styles) && p.stats.styles.length) stats.push(`样式 ${p.stats.styles.length} 个`);
+        if (Array.isArray(p.stats.ui) && p.stats.ui.length) stats.push(`界面扩展 ${p.stats.ui.length} 个`);
         if (stats.length) row.append(el('div', { class: 'plugin-stats muted small' }, stats.join(' · ')));
         if (p.error) row.append(el('div', { class: 'plugin-row-error' }, `错误：${p.error}`));
         list.append(row);

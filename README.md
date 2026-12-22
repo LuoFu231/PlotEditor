@@ -12,7 +12,7 @@
 | 独立游戏开发者 / Mod 作者 | 编辑并导出标准脚本文件夹（`plot.json`、`items.json`、`music.json`、`achievements.json`），接入自己的游戏或叙事运行时。 |
 | 想把作品直接发给读者的人 | 点「发布」生成独立单文件网页或发布文件夹，读者双击 `index.html` 就能离线游玩，也可以直接上传到任意静态托管。 |
 | 想用 AI 从零写剧本的人 | 内置 Agent 可对话创建 / 修改整份脚本、自动校验并修复；也可让外部 Agent 通过 MCP 驱动编辑器。 |
-| 插件 / 工具开发者 | 「一切皆插件」内核 + 完整 API 文档，可扩展指令、游玩处理器、Agent 工具、命令与面板。 |
+| 插件 / 工具开发者 | 「一切皆插件」内核 + 完整 API 文档，可扩展指令、游玩处理器、Agent 工具、命令、停靠标签页、工具栏与编辑器 UI。 |
 
 ## 核心能力
 
@@ -21,7 +21,7 @@
 - **完整的剧情资源**：道具（物品 / 文档 / 卡牌盒 / 消耗品）、音乐曲库、成就与解锁条件；支持 `#(get,…)`、`#(msc,…)`、`#(ach,…)` 等剧情指令。
 - **直接在网页里游玩**：逐词 / 逐句打字输出（`#(stc,…)`、`#(sts,…)`），条件选项、随机正文、变量 / 道具 / 成就 / 音乐全部真实生效，可导出游玩记录 JSON。
 - **自定义 HTML 小游戏**：在正文写 `#(sgm,<游戏id>,<参数…>)`，游玩到该处时弹出独立 HTML 游戏页面，结果自动写回剧情变量；项目本身不内置任何小游戏。
-- **一切皆插件**：内核只负责加载 / 卸载 / 依赖 / 服务容器 / 事件总线；道具、音乐、成就、小游戏都是可单独禁用的内置插件，Agent 也能自己写插件。
+- **一切皆插件**：内核只负责加载 / 卸载 / 依赖 / 服务容器 / 事件总线；道具、音乐、成就、小游戏都是可单独禁用的内置插件，Agent 也能自己写插件。用户插件拥有与内置插件同等的 UI 权限，可以新增停靠标签页、工具栏按钮，并修改编辑器界面（UI 插件）。
 - **内置 AI 助手**：支持 OpenAI 兼容 / Responses / Anthropic 协议，流式回复、思考过程、工具调用、上下文管理、撤销与自动校验修复；可按脚本保存对话。
 - **双向 MCP**：内置 Agent 可连接外部 MCP 服务器；PlotEditor 本身也能作为 MCP 服务器，让 Claude Desktop、Cursor、VS Code Copilot 等外部 Agent 通过 22 个工具从零构建脚本。
 - **实时校验**：悬空 `to_id`、缺失节点、重复 id、空正文、未定义变量、未配对正文 / 拼音、未知指令等问题实时提示，支持跳转定位。
@@ -242,11 +242,12 @@ PlotEditor 模仿 DeepSeek Harness / Cordis 的插件化思路：**内核只做�
 
 ### 架构
 
-- **内核**：`static/plugin_core.js`（`window.PlotKernel`）——服务容器（`provide / require / override`）、事件总线（`on / once / emit / emitSync`）、插件生命周期（`registerBuiltin / registerUser / loadPlugin / unloadPlugin / reloadPlugin / setPluginEnabled`）、依赖检查与环检测、自动回滚副作用（服务、工具、命令、提示词、面板、事件监听）。
+- **内核**：`static/plugin_core.js`（`window.PlotKernel`）——服务容器（`provide / require / override`）、事件总线（`on / once / emit / emitSync`）、插件生命周期（`registerBuiltin / registerUser / loadPlugin / unloadPlugin / reloadPlugin / setPluginEnabled`）、依赖检查与环检测、自动回滚副作用（服务、工具、命令、提示词、面板、停靠标签页、工具栏按钮、注入样式、DOM 挂载与界面修改、事件监听）。
 - **内置插件**：`static/plugin_builtin.js`——`core:storage`、`core:ui`、`core:tools`、`core:prompts`、`core:commands`、`core:editor`、`core:mcp`、`core:agent`、`core:play`、`builtin:editor-tools`、`builtin:plugin-manager`、`builtin:plugin-tools`；`static/plugin_features.js` 提供可禁用的 `builtin:items`（道具）、`builtin:music`（音乐）、`builtin:achievements`（成就）；`static/plugin_minigames.js` 提供可禁用的 `builtin:minigames`（HTML 小游戏）。核心插件只暴露通用脚本与游玩能力，道具 / 音乐 / 成就的数据读写、Agent 工具与提示词、`get_script` 资源数据与游玩操作都由对应功能插件自己提供。核心插件受保护、不能禁用或删除，其余内置功能插件都可以在插件管理里单独启用 / 禁用。
 - **统一工具注册表**：12 个基础编辑工具（含脚本列出 / 新建 / 打开 / 重命名）+ 9 个功能资源工具（道具 / 成就 / 音乐，随对应功能插件启停）+ 8 个插件管理工具 + 7 个小游戏工具（列出 / 读取 / 创建 / 更新 / 删除 / 插入指令 / 重载，随小游戏插件启停）、MCP 远端工具与用户插件注册的工具全部进入 `tools` 服务；内置 Agent 的模型工具列表、工具 token 估算与工具执行都从注册表读取，禁用对应功能插件后其工具会一并移除。
 - **插件管理**：顶栏拼图图标按钮打开「插件管理」：查看内置 / 用户插件、启用 / 禁用、重载、编辑、删除、新建插件、导入 / 导出插件 JSON、查看 API 文档；用户插件保存在 `data/plugins/<id>.json`（本地服务）或浏览器 `localStorage`（在线版），禁用或删除时会立即回滚它注册的一切。插件记录可声明 `apiVersion`（semver 范围，默认 `^1.0.0`），与当前内核 API 不兼容时加载失败并给出明确错误；Agent 创建 / 更新的插件和导入的插件默认禁用，需用户在面板中审查代码后手动启用。
-- **插件 API 文档**：完整接口说明见 [static/plugin-api.md](static/plugin-api.md)（在线版 `https://luofu231.github.io/PlotEditor/static/plugin-api.md`），也可在插件管理里点「API 文档」直接阅读。文档覆盖 `ctx` 接口、14 个服务、全部事件、工具 / 提示词 / 命令 / 面板 / 存储写法、权限约定、示例插件与调试方法。
+- **UI 插件（用户插件与内置插件同等权限）**：插件（包括用户插件）可以通过 `ctx.registerTab(def)` 或 `ctx.ui.registerTab(def)` 向编辑器停靠系统新增标签页（支持中心 / 左 / 右 / 底部停靠、浮动、拖拽重排与布局记忆），也可以通过 `ctx.ui` 添加顶栏按钮（`registerToolbarButton`）、注入样式（`addStyle`）、向工具栏 / 状态栏 / 停靠区等槽位挂载 DOM（`mount`），或对现有编辑器界面增删类名 / 属性 / 内联样式 / CSS 变量（`addClass` / `setAttribute` / `setStyle` / `setCSSVar`）。所有界面扩展都走 `ctx.ui`，插件卸载、禁用或重载时自动清理并恢复原状。内置小游戏 / 功能插件与用户插件使用同一套 `core:ui` 服务和停靠系统，不再有权限差异。
+- **插件 API 文档**：完整接口说明见 [static/plugin-api.md](static/plugin-api.md)（在线版 `https://luofu231.github.io/PlotEditor/static/plugin-api.md`），也可在插件管理里点「API 文档」直接阅读。文档覆盖 `ctx` 接口、14 个服务、全部事件、工具 / 提示词 / 命令 / 面板 / 标签页 / UI 插件写法、权限约定、示例插件与调试方法。
 
 ### 内置 Agent 自写插件
 
@@ -272,7 +273,37 @@ ctx.registerTool({
 });
 ```
 
-更多示例（随机事件生成器、导出 Markdown、自定义校验规则、工具执行审计等）见 [static/plugin-api.md](static/plugin-api.md)。
+UI 插件示例（新增停靠标签页 + 顶栏按钮 + 注入样式）：
+
+```js
+function renderOverview(container) {
+  const info = ctx.editor.getScriptInfo();
+  const nodes = ctx.editor.getNodes();
+  container.replaceChildren();
+  const box = document.createElement('div');
+  box.textContent = `脚本：${info.name}，节点 ${Object.keys(nodes).length} 个`;
+  container.append(box);
+}
+
+ctx.registerTab({
+  id: 'demo.overview',
+  title: '脚本概览',
+  zone: 'center',
+  render: renderOverview,
+  refresh: renderOverview,
+});
+
+ctx.ui.registerToolbarButton({
+  id: 'demo.overview.open',
+  label: '概览',
+  title: '打开脚本概览标签页',
+  onClick: () => ctx.ui.focusTab('demo.overview'),
+});
+
+ctx.ui.addStyle('.demo-overview { padding: 16px; line-height: 1.8; }');
+```
+
+更多示例（随机事件生成器、导出 Markdown、自定义校验规则、工具执行审计、UI 插件等）见 [static/plugin-api.md](static/plugin-api.md)。
 
 ### 可禁用的内置功能插件（`builtin:items` / `builtin:music` / `builtin:achievements`）
 

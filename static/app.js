@@ -7806,6 +7806,8 @@ const DOCK_ZONE_LABELS = { center: '标签页', left: '左侧', right: '右侧',
 const DOCK_DEFAULT_WIDTHS = { left: 300, right: 640, bottom: 220 };
 const DOCK_FLOAT_MIN_W = 260;
 const DOCK_FLOAT_MIN_H = 180;
+const PLUGIN_DOCK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const pluginDockPanels = new Map();
 
 function defaultZoneOrder(panels) {
   const order = { left: [], right: [], bottom: [] };
@@ -7853,8 +7855,11 @@ function loadDockState() {
     const obj = JSON.parse(raw);
     if (!obj || typeof obj !== 'object') return base;
     if (obj.panels && typeof obj.panels === 'object') {
-      for (const id of Object.keys(DOCK_PANELS)) {
-        if (DOCK_ZONES.includes(obj.panels[id])) base.panels[id] = obj.panels[id];
+      for (const id of Object.keys(obj.panels)) {
+        if (!id || !DOCK_ZONES.includes(obj.panels[id])) continue;
+        if (Object.prototype.hasOwnProperty.call(DOCK_PANELS, id) || PLUGIN_DOCK_ID_RE.test(id)) {
+          base.panels[id] = obj.panels[id];
+        }
       }
     }
     if (obj.widths && typeof obj.widths === 'object') {
@@ -7866,12 +7871,19 @@ function loadDockState() {
     if (obj.floats && typeof obj.floats === 'object') base.floats = obj.floats;
     if (obj.activeCenter && DOCK_PANELS[obj.activeCenter] && DOCK_PANELS[obj.activeCenter].tab) {
       base.activeCenter = obj.activeCenter;
+    } else if (typeof obj.activeCenter === 'string' && PLUGIN_DOCK_ID_RE.test(obj.activeCenter)) {
+      base.pendingActiveCenter = obj.activeCenter;
     }
-    if (obj.activePanel && DOCK_PANELS[obj.activePanel]) base.activePanel = obj.activePanel;
+    if (obj.activePanel && DOCK_PANELS[obj.activePanel]) {
+      base.activePanel = obj.activePanel;
+    } else if (typeof obj.activePanel === 'string' && PLUGIN_DOCK_ID_RE.test(obj.activePanel)) {
+      base.pendingActivePanel = obj.activePanel;
+    }
     if (Array.isArray(obj.tabOrder)) {
       const order = [];
       for (const id of obj.tabOrder) {
-        if (DOCK_PANELS[id] && DOCK_PANELS[id].tab && !order.includes(id)) order.push(id);
+        if (typeof id !== 'string' || !id || order.includes(id)) continue;
+        if (DOCK_PANELS[id] ? DOCK_PANELS[id].tab : PLUGIN_DOCK_ID_RE.test(id)) order.push(id);
       }
       for (const id of base.tabOrder) if (!order.includes(id)) order.push(id);
       base.tabOrder = order;
@@ -7882,7 +7894,7 @@ function loadDockState() {
         const order = [];
         const rawOrder = Array.isArray(obj.zoneOrder[zone]) ? obj.zoneOrder[zone] : [];
         for (const id of rawOrder) {
-          if (DOCK_PANELS[id] && base.panels[id] === zone && !order.includes(id)) order.push(id);
+          if (typeof id === 'string' && base.panels[id] === zone && !order.includes(id)) order.push(id);
         }
         for (const id of base.zoneOrder[zone]) if (!order.includes(id)) order.push(id);
         base.zoneOrder[zone] = order;
@@ -7892,7 +7904,7 @@ function loadDockState() {
     if (obj.activeByZone && typeof obj.activeByZone === 'object') {
       for (const zone of SIDE_ZONES) {
         const id = obj.activeByZone[zone];
-        if (DOCK_PANELS[id] && base.panels[id] === zone) base.activeByZone[zone] = id;
+        if (typeof id === 'string' && base.panels[id] === zone) base.activeByZone[zone] = id;
       }
     }
     if (base.activePanel && DOCK_PANELS[base.activePanel] && SIDE_ZONES.includes(base.panels[base.activePanel])) {
@@ -7913,6 +7925,396 @@ function saveDockState() {
 function dockPanelEl(id) {
   return document.querySelector(`.dock-panel[data-panel="${id}"]`);
 }
+
+function findDockTabButton(id) {
+  const tabsBar = $('#tabs');
+  if (!tabsBar) return null;
+  return Array.from(tabsBar.querySelectorAll('.tab[data-tab]')).find(btn => btn.dataset.tab === id) || null;
+}
+
+function notifyDockPanelsChanged() {
+  try {
+    const kernel = window.PlotKernel;
+    if (kernel && typeof kernel.emitSync === 'function') {
+      kernel.emitSync('ui/tabs-changed', {});
+      kernel.emitSync('ui/panels-changed', {});
+    }
+  } catch (e) { /* ignore */ }
+}
+
+function bindDockTabButton(btn, panelId) {
+  if (!btn || btn.dataset.dockTabBound) return;
+  btn.dataset.dockTabBound = '1';
+  btn.addEventListener('click', () => {
+    if (state.tabDragGuard) return;
+    switchTab(btn.dataset.tab || panelId);
+  });
+  btn.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    const id = btn.dataset.tab || panelId;
+    if (!id || !DOCK_PANELS[id] || panelZone(id) !== 'center') return;
+    startPanelDrag(id, e, { fromTab: true, sourceEl: btn });
+  });
+}
+
+function bindDockPanelTitlebar(titlebar, panelId) {
+  if (!titlebar || !panelId || titlebar.dataset.dockChromeBound) return;
+  titlebar.dataset.dockChromeBound = '1';
+  titlebar.addEventListener('dblclick', (e) => {
+    if (e.target.closest('.panel-icon-btn')) return;
+    resetPanelDock(panelId);
+  });
+  titlebar.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || e.target.closest('.panel-icon-btn') || e.target.closest('button')) return;
+    e.preventDefault();
+    startPanelDrag(panelId, e, { fromTab: false });
+  });
+  titlebar.addEventListener('click', (e) => {
+    const btn = e.target.closest('.panel-icon-btn');
+    if (!btn) return;
+    e.stopPropagation();
+    const action = btn.dataset.panelAction;
+    if (action === 'float') {
+      setPanelDock(panelId, panelZone(panelId) === 'float' ? DOCK_PANELS[panelId].def : 'float');
+    } else if (action === 'tab') {
+      setPanelDock(panelId, 'center');
+    } else if (action === 'dock') {
+      setPanelDock(panelId, DOCK_PANELS[panelId].def);
+    }
+  });
+}
+
+function ensureDynamicTabButton(id) {
+  const def = DOCK_PANELS[id];
+  if (!def || !def.tab) return null;
+  const tabsBar = $('#tabs');
+  if (!tabsBar) return null;
+  let btn = findDockTabButton(id);
+  if (!btn) {
+    btn = el('button', { class: 'tab plugin-tab', type: 'button', dataset: { tab: id } }, def.title);
+    btn.title = def.title;
+    const viewWrap = tabsBar.querySelector('.tab-view-wrap');
+    tabsBar.insertBefore(btn, viewWrap || null);
+  } else {
+    btn.textContent = def.title;
+  }
+  bindDockTabButton(btn, id);
+  return btn;
+}
+
+function createPluginPanelElement(id, def) {
+  const titlebar = el('div', { class: 'panel-titlebar', dataset: { dragPanel: id } },
+    el('span', { class: 'panel-grip', 'aria-hidden': 'true' }),
+    el('span', { class: 'panel-title' }, def.title),
+    el('span', { class: 'panel-dock-tag', dataset: { dockTag: '' } }),
+    el('span', { class: 'spacer' }),
+    el('button', { class: 'panel-icon-btn', type: 'button', dataset: { panelAction: 'float' }, title: '浮动窗口' },
+      el('span', { class: 'css-icon icon-float' })),
+    el('button', { class: 'panel-icon-btn', type: 'button', dataset: { panelAction: 'tab' }, title: '放回标签栏' },
+      el('span', { class: 'css-icon icon-tab' })),
+  );
+  const content = el('div', { class: 'panel-zoom-content plugin-tab-content', dataset: { pluginContent: id } });
+  const panel = el('section', {
+    id: `view-plugin-${id}`,
+    class: 'view dock-panel plugin-dock-panel',
+    dataset: def.source ? { panel: id, plugin: def.source } : { panel: id },
+  }, titlebar, content);
+  bindDockPanelTitlebar(titlebar, id);
+  panel.addEventListener('wheel', (e) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    adjustPanelZoom(id, e.deltaY < 0 ? PANEL_ZOOM_STEP : -PANEL_ZOOM_STEP);
+  }, { passive: false });
+  const host = $('#centerHost');
+  if (host) host.append(panel);
+  else document.body.append(panel);
+  return panel;
+}
+
+function ensureDockStateForPanel(id, zone) {
+  if (!state.dock) return;
+  if (!state.dock.panels || typeof state.dock.panels !== 'object') state.dock.panels = {};
+  if (!DOCK_ZONES.includes(state.dock.panels[id])) state.dock.panels[id] = zone;
+  if (DOCK_PANELS[id] && DOCK_PANELS[id].tab) {
+    if (!Array.isArray(state.dock.tabOrder)) state.dock.tabOrder = [];
+    if (!state.dock.tabOrder.includes(id)) state.dock.tabOrder.push(id);
+  }
+  if (!state.dock.zoneOrder || typeof state.dock.zoneOrder !== 'object') {
+    state.dock.zoneOrder = { left: [], right: [], bottom: [] };
+  }
+  for (const z of SIDE_ZONES) {
+    if (!Array.isArray(state.dock.zoneOrder[z])) state.dock.zoneOrder[z] = [];
+    if (state.dock.panels[id] === z && !state.dock.zoneOrder[z].includes(id)) state.dock.zoneOrder[z].push(id);
+  }
+  if (!state.dock.activeByZone) state.dock.activeByZone = { left: null, right: null, bottom: null };
+}
+
+function cleanupPluginPanelContent(rec) {
+  rec.renderToken = (rec.renderToken || 0) + 1;
+  const cleanups = rec.cleanups || [];
+  for (const fn of cleanups.slice().reverse()) {
+    try { fn(); } catch (err) { console.warn(`[plugin:${rec.source || rec.id}] 清理标签页失败：`, err); }
+  }
+  rec.cleanups = [];
+  rec.api = null;
+  rec.mounted = false;
+  rec.justMounted = false;
+  const panel = dockPanelEl(rec.id);
+  const content = panel ? panel.querySelector(':scope > .panel-zoom-content') : null;
+  if (content) content.replaceChildren();
+}
+
+function ensurePluginPanelContent(id) {
+  const rec = pluginDockPanels.get(id);
+  if (!rec) return null;
+  const panel = dockPanelEl(id);
+  const content = panel ? panel.querySelector(':scope > .panel-zoom-content') : null;
+  if (!content) return null;
+  if (rec.mounted) return rec;
+  rec.mounted = true;
+  rec.justMounted = true;
+  const token = ++rec.renderToken;
+  const cleanups = [];
+  rec.cleanups = cleanups;
+  const api = {
+    id,
+    pluginId: rec.source || '',
+    container: content,
+    panel,
+    get title() { return DOCK_PANELS[id] ? DOCK_PANELS[id].title : rec.title; },
+    setTitle(title) { setPluginDockPanelTitle(id, title); },
+    onCleanup(fn) {
+      if (typeof fn === 'function') cleanups.push(fn);
+      return fn;
+    },
+    onDispose(fn) { return api.onCleanup(fn); },
+    refresh() { refreshPluginDockPanel(id); },
+    rerender() { rerenderPluginDockPanel(id); },
+    show() { focusPanel(id); },
+    toast(message, kind) {
+      if (typeof window.toast === 'function') window.toast(String(message), kind || '');
+    },
+    status(text) {
+      if (typeof window.setStatus === 'function') window.setStatus(String(text));
+    },
+  };
+  rec.api = api;
+  const fail = (err) => {
+    if (rec !== pluginDockPanels.get(id) || token !== rec.renderToken) return;
+    const message = err && err.message ? err.message : String(err);
+    content.replaceChildren(el('div', { class: 'empty-panel plugin-panel-error' }, `插件标签页渲染失败：${message}`));
+    console.warn(`[plugin:${rec.source || id}] 标签页渲染失败：`, err);
+  };
+  try {
+    content.replaceChildren();
+    if (typeof rec.render === 'function') {
+      const ret = rec.render(content, api);
+      if (ret && typeof ret.then === 'function') {
+        ret.then((value) => {
+          if (rec !== pluginDockPanels.get(id) || token !== rec.renderToken) return;
+          if (typeof value === 'function') cleanups.push(value);
+          else if (value && value.nodeType && value.parentElement !== content) content.append(value);
+          else if (typeof value === 'string') content.append(document.createTextNode(value));
+        }).catch(fail);
+      } else if (typeof ret === 'function') {
+        cleanups.push(ret);
+      } else if (ret && ret.nodeType) {
+        if (ret.parentElement !== content) content.append(ret);
+      } else if (typeof ret === 'string') {
+        content.append(document.createTextNode(ret));
+      }
+    } else {
+      content.append(el('div', { class: 'empty-panel' }, rec.description || '此插件标签页没有提供 render(container, api)。'));
+    }
+  } catch (err) {
+    fail(err);
+  }
+  return rec;
+}
+
+function refreshPluginDockPanel(id, opts = {}) {
+  const rec = pluginDockPanels.get(id);
+  if (!rec) return;
+  if (opts.rerender) cleanupPluginPanelContent(rec);
+  const wasMounted = rec.mounted;
+  const justMounted = rec.justMounted;
+  ensurePluginPanelContent(id);
+  if (!rec.mounted) return;
+  if (wasMounted && justMounted && !opts.forceRefresh) {
+    rec.justMounted = false;
+    return;
+  }
+  if (wasMounted && typeof rec.refresh === 'function' && !opts.skipRefresh) {
+    try {
+      rec.refresh(rec.api ? rec.api.container : null, rec.api);
+    } catch (err) {
+      console.warn(`[plugin:${rec.source || id}] 标签页刷新失败：`, err);
+      if (rec.api && typeof rec.api.toast === 'function') rec.api.toast(`标签页刷新失败：${err && err.message ? err.message : err}`, 'err');
+    }
+  }
+  rec.justMounted = false;
+}
+
+function rerenderPluginDockPanel(id) {
+  refreshPluginDockPanel(id, { rerender: true });
+}
+
+function setPluginDockPanelTitle(id, title) {
+  const rec = pluginDockPanels.get(id);
+  if (!rec || !DOCK_PANELS[id]) return;
+  const text = String(title || id).trim() || id;
+  rec.title = text;
+  DOCK_PANELS[id].title = text;
+  const panel = dockPanelEl(id);
+  const titleEl = panel ? panel.querySelector(':scope > .panel-titlebar .panel-title') : null;
+  if (titleEl) titleEl.textContent = text;
+  const btn = findDockTabButton(id);
+  if (btn) {
+    btn.textContent = text;
+    btn.title = text;
+  }
+  renderZoneTabs('left');
+  renderZoneTabs('right');
+  renderZoneTabs('bottom');
+  renderViewsMenu();
+  updatePanelZoomUI();
+}
+
+function registerPluginDockPanel(def) {
+  if (!def || typeof def !== 'object') throw new Error('标签页定义必须是对象');
+  const id = String(def.id || '').trim();
+  if (!PLUGIN_DOCK_ID_RE.test(id)) {
+    throw new Error('标签页 id 只能包含字母、数字、点、下划线、冒号、连字符（1–64 位，且不能以符号开头）');
+  }
+  if (Object.prototype.hasOwnProperty.call(DOCK_PANELS, id)) throw new Error(`标签页 id 重复：${id}`);
+  const zone = DOCK_ZONES.includes(def.zone) ? def.zone : 'center';
+  const title = String(def.title || id);
+  const tab = zone === 'center' ? true : def.tab !== false;
+  const dockDef = { title, def: zone, tab, plugin: true, source: String(def.source || '') };
+  DOCK_PANELS[id] = dockDef;
+  const rec = {
+    id,
+    title,
+    description: String(def.description || ''),
+    zone,
+    source: String(def.source || ''),
+    render: typeof def.render === 'function' ? def.render : null,
+    refresh: typeof def.refresh === 'function' ? def.refresh : null,
+    onShow: typeof def.onShow === 'function' ? def.onShow : null,
+    onHide: typeof def.onHide === 'function' ? def.onHide : null,
+    onDispose: typeof def.onDispose === 'function' ? def.onDispose : null,
+    mounted: false,
+    renderToken: 0,
+    api: null,
+    cleanups: [],
+    shown: false,
+  };
+  pluginDockPanels.set(id, rec);
+  createPluginPanelElement(id, dockDef);
+  applyPanelZoom(id);
+  if (tab) ensureDynamicTabButton(id);
+  ensureDockStateForPanel(id, zone);
+  if (state.dock) {
+    if (state.dock.pendingActiveCenter === id) {
+      delete state.dock.pendingActiveCenter;
+      if (tab && panelZone(id) === 'center') {
+        state.dock.activeCenter = id;
+        state.activeTab = id;
+        state.activePanel = id;
+      }
+    }
+    if (state.dock.pendingActivePanel === id) {
+      delete state.dock.pendingActivePanel;
+      if (panelAvailable(id)) {
+        state.activePanel = id;
+        if (SIDE_ZONES.includes(panelZone(id))) {
+          if (!state.dock.activeByZone) state.dock.activeByZone = { left: null, right: null, bottom: null };
+          state.dock.activeByZone[panelZone(id)] = id;
+        }
+      }
+    }
+  }
+  if (state.dock) applyDockLayout();
+  if (state.dock && panelShown(id)) refreshPluginDockPanel(id);
+  notifyDockPanelsChanged();
+  return () => unregisterPluginDockPanel(id);
+}
+
+function unregisterPluginDockPanel(id) {
+  const rec = pluginDockPanels.get(id);
+  if (!rec) return;
+  if (typeof rec.onDispose === 'function') {
+    try { rec.onDispose(rec.api); } catch (err) { console.warn(`[plugin:${rec.source || id}] 标签页销毁回调失败：`, err); }
+  }
+  cleanupPluginPanelContent(rec);
+  pluginDockPanels.delete(id);
+  delete DOCK_PANELS[id];
+  const panel = dockPanelEl(id);
+  if (panel) panel.remove();
+  const btn = findDockTabButton(id);
+  if (btn) btn.remove();
+  if (state.panelZoom) delete state.panelZoom[id];
+  savePanelZoom();
+  try { delete panelZoomShown[id]; } catch (e) { /* ignore */ }
+  if (state.dock) {
+    if (state.dock.panels) delete state.dock.panels[id];
+    if (state.dock.floats) delete state.dock.floats[id];
+    if (Array.isArray(state.dock.tabOrder)) state.dock.tabOrder = state.dock.tabOrder.filter(x => x !== id);
+    if (state.dock.zoneOrder) {
+      for (const z of SIDE_ZONES) {
+        if (Array.isArray(state.dock.zoneOrder[z])) state.dock.zoneOrder[z] = state.dock.zoneOrder[z].filter(x => x !== id);
+      }
+    }
+    if (state.dock.activeByZone) {
+      for (const z of SIDE_ZONES) {
+        if (state.dock.activeByZone[z] === id) state.dock.activeByZone[z] = null;
+      }
+    }
+    if (state.dock.activeCenter === id) state.dock.activeCenter = null;
+    if (state.dock.pendingActiveCenter === id) delete state.dock.pendingActiveCenter;
+    if (state.dock.pendingActivePanel === id) delete state.dock.pendingActivePanel;
+    if (state.activeTab === id) state.activeTab = null;
+    if (state.activePanel === id) state.activePanel = null;
+  }
+  if (state.dock) {
+    applyDockLayout();
+    saveDockState();
+    if (state.activeTab && DOCK_PANELS[state.activeTab]) refreshTabContent(state.activeTab);
+  }
+  updatePanelZoomUI();
+  notifyDockPanelsChanged();
+}
+
+window.PlotEditorDock = {
+  registerTab: registerPluginDockPanel,
+  unregisterTab: unregisterPluginDockPanel,
+  listTabs() {
+    return Object.keys(DOCK_PANELS)
+      .filter(id => pluginDockPanels.has(id))
+      .map((id) => {
+        const rec = pluginDockPanels.get(id);
+        return {
+          id,
+          title: DOCK_PANELS[id].title,
+          description: rec.description,
+          zone: panelZone(id),
+          source: rec.source,
+        };
+      });
+  },
+  focusTab(id) {
+    if (!DOCK_PANELS[id] || !pluginDockPanels.has(id)) return;
+    focusPanel(id);
+  },
+  refreshTab(id) {
+    if (!pluginDockPanels.has(id)) return;
+    refreshPluginDockPanel(id, { forceRefresh: true });
+  },
+  setTabTitle(id, title) {
+    setPluginDockPanelTitle(id, title);
+  },
+};
 
 function panelZone(id) {
   const z = state.dock && state.dock.panels ? state.dock.panels[id] : '';
@@ -7998,7 +8400,8 @@ function loadPanelZoom() {
   try {
     const raw = JSON.parse(localStorage.getItem(PANEL_ZOOM_KEY) || '{}');
     if (raw && typeof raw === 'object') {
-      for (const id of Object.keys(DOCK_PANELS)) {
+      for (const id of Object.keys(raw)) {
+        if (!Object.prototype.hasOwnProperty.call(DOCK_PANELS, id) && !PLUGIN_DOCK_ID_RE.test(id)) continue;
         const n = Number(raw[id]);
         if (Number.isFinite(n)) out[id] = clamp(Math.round(n * 100) / 100, PANEL_ZOOM_MIN, PANEL_ZOOM_MAX);
       }
@@ -8245,7 +8648,7 @@ function applyTabOrder() {
   const order = Array.isArray(state.dock.tabOrder) ? state.dock.tabOrder : [];
   const viewWrap = tabsBar.querySelector('.tab-view-wrap');
   for (const id of order) {
-    const btn = tabsBar.querySelector(`.tab[data-tab="${id}"]`);
+    const btn = findDockTabButton(id);
     if (btn) tabsBar.insertBefore(btn, viewWrap || null);
   }
 }
@@ -8447,6 +8850,19 @@ function applyDockLayout() {
     }
     view.classList.toggle('is-active-panel', state.activePanel === id);
   }
+  for (const [id, rec] of pluginDockPanels) {
+    const shown = panelShown(id);
+    if (shown && !rec.mounted) ensurePluginPanelContent(id);
+    if (shown !== rec.shown) {
+      rec.shown = shown;
+      const hook = shown ? rec.onShow : rec.onHide;
+      if (typeof hook === 'function') {
+        try { hook(rec.api); } catch (err) {
+          console.warn(`[plugin:${rec.source || id}] 标签页${shown ? '显示' : '隐藏'}回调失败：`, err);
+        }
+      }
+    }
+  }
   if (centerEmpty) centerEmpty.classList.toggle('hidden', !!active);
   renderViewsMenu();
   updatePanelZoomUI();
@@ -8460,6 +8876,10 @@ function applyDockLayout() {
 
 function refreshTabContent(tab) {
   if (!panelAvailable(tab)) return;
+  if (pluginDockPanels.has(tab)) {
+    refreshPluginDockPanel(tab, { show: true });
+    return;
+  }
   if (tab === 'tree') {
     if (state.selectedId && getNode(state.selectedId)) renderInspector();
     renderTree();
@@ -8530,7 +8950,14 @@ function setPanelDock(id, zone, opts = {}) {
     if (!state.dock.activeByZone) state.dock.activeByZone = { left: null, right: null, bottom: null };
     if (opts.activate !== false) state.dock.activeByZone[zone] = id;
   }
-  if (zone === 'center' && DOCK_PANELS[id].tab) {
+  if (zone === 'center') {
+    if (!DOCK_PANELS[id].tab) {
+      DOCK_PANELS[id].tab = true;
+      if (state.dock && Array.isArray(state.dock.tabOrder) && !state.dock.tabOrder.includes(id)) {
+        state.dock.tabOrder.push(id);
+      }
+      if (pluginDockPanels.has(id)) ensureDynamicTabButton(id);
+    }
     state.dock.activeCenter = id;
     state.activeTab = id;
     state.activePanel = id;
@@ -8557,12 +8984,13 @@ function resetPanelDock(id) {
 }
 
 function switchTab(tab) {
-  if (!DOCK_PANELS[tab] || !DOCK_PANELS[tab].tab || !panelAvailable(tab)) return;
+  if (!DOCK_PANELS[tab] || !panelAvailable(tab)) return;
   if (!state.dock) state.dock = loadDockState();
   if (panelZone(tab) !== 'center') {
     focusPanel(tab);
     return;
   }
+  if (!DOCK_PANELS[tab].tab) return;
   state.dock.activeCenter = tab;
   state.activeTab = tab;
   state.activePanel = tab;
@@ -8926,38 +9354,7 @@ function bindDockEvents() {
   // titlebar drag / docking
   for (const titlebar of $$('.panel-titlebar')) {
     const panelId = titlebar.dataset.dragPanel;
-    titlebar.addEventListener('dblclick', (e) => {
-      if (e.target.closest('.panel-icon-btn')) return;
-      resetPanelDock(panelId);
-    });
-    titlebar.addEventListener('mousedown', (e) => {
-      if (e.button !== 0 || e.target.closest('.panel-icon-btn') || e.target.closest('button')) return;
-      e.preventDefault();
-      startPanelDrag(panelId, e, { fromTab: false });
-    });
-    titlebar.addEventListener('click', (e) => {
-      const btn = e.target.closest('.panel-icon-btn');
-      if (!btn) return;
-      e.stopPropagation();
-      const action = btn.dataset.panelAction;
-      if (action === 'float') {
-        setPanelDock(panelId, panelZone(panelId) === 'float' ? DOCK_PANELS[panelId].def : 'float');
-      } else if (action === 'tab') {
-        setPanelDock(panelId, 'center');
-      } else if (action === 'dock') {
-        setPanelDock(panelId, DOCK_PANELS[panelId].def);
-      }
-    });
-  }
-
-  // tabs can be dragged out like VS2026 document tabs
-  for (const tabBtn of $$('#tabs .tab')) {
-    const panelId = tabBtn.dataset.tab;
-    tabBtn.addEventListener('mousedown', (e) => {
-      if (e.button !== 0) return;
-      if (!panelId || panelZone(panelId) !== 'center') return;
-      startPanelDrag(panelId, e, { fromTab: true, sourceEl: tabBtn });
-    });
+    if (panelId) bindDockPanelTitlebar(titlebar, panelId);
   }
 
   // floating panel resize handles (8 directions)
@@ -11432,10 +11829,7 @@ function bindEvents() {
 
   // tabs
   for (const btn of $$('#tabs .tab')) {
-    btn.addEventListener('click', () => {
-      if (state.tabDragGuard) return;
-      switchTab(btn.dataset.tab);
-    });
+    bindDockTabButton(btn, btn.dataset.tab);
   }
 
   // tree viewport
