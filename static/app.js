@@ -35,6 +35,7 @@ const KNOWN_DIRECTIVES = new Set([
   'fcl', 'bcl', 'stc', 'sts', 'stl', 'cls', 'sgm', 'fbk', 'doc', 'get', 'msc', 'ach', 'clk',
 ]);
 const ITEM_TYPES = ['物品', '文档', '卡牌盒', '消耗品'];
+const PANEL_FEATURE = { items: 'items', music: 'music', achievements: 'achievements' };
 
 const state = {
   data: { nodes: {}, start_node: '' },
@@ -103,6 +104,7 @@ const state = {
   savedAchJson: '',
   dock: null,
   panelZoom: {},
+  features: { items: true, music: true, achievements: true, minigames: true },
   rowOpen: new Set(),
   randomOpen: new Set(),
   searchHits: new Set(),
@@ -118,6 +120,15 @@ const state = {
 };
 
 const wholeDraftMeta = new Map();
+
+function featureEnabled(name) {
+  return !state.features || state.features[name] !== false;
+}
+
+function panelAvailable(id) {
+  const feature = PANEL_FEATURE[id];
+  return !feature || featureEnabled(feature);
+}
 
 /* ------------------------------------------------------------------ utils */
 
@@ -4577,13 +4588,9 @@ function directiveChipModel(raw, prefix, argsText) {
     case 'fbk':
       return { tone: 'fbk', icon: '↺', label: '回溯', title: '时间回溯' };
     case 'sgm': {
-      const kind = parts[1] || '1';
-      let label = `小游戏${kind}`;
-      if (kind === '2') label = `对战${Number(parts[2] || 0) + 1}`;
-      else if (kind === '4') label = (parts[2] || 'b') === 'g' ? '女寝' : '男寝';
-      else if (kind === '6') label = '小卖部';
-      else if (kind === '7') label = '食堂点菜';
-      return { tone: 'sgm', icon: '▶', label, title: `小游戏：${label}` };
+      const key = parts[1] || '';
+      const label = key || '小游戏';
+      return { tone: 'sgm', icon: '▶', label, title: key ? `进入小游戏：${key}` : '小游戏（未指定 id）' };
     }
     case 'doc': {
       const ending = parts[1] === 'e';
@@ -5139,11 +5146,14 @@ function buildDirectiveBar(rawArea, onChanged, nodeParam) {
     { value: 'doc', label: '文档显示' }, { value: 'get', label: '获得道具' },
     { value: 'msc', label: '切换音乐' }, { value: 'ach', label: '解锁成就' },
     { value: 'clk', label: '轮回表盘' },
-  ];
+  ].filter(option => {
+    const feature = { get: 'items', msc: 'music', ach: 'achievements', sgm: 'minigames' }[option.value];
+    return !feature || featureEnabled(feature);
+  });
   const directiveDefaultArgs = (name) => {
     const defaults = {
       stc: ['stc', '31'], sts: ['sts', '186'], fcl: ['fcl', '255', '255', '255'], bcl: ['bcl', '8', '8', '8'],
-      stl: ['stl', 'l'], cls: ['cls'], fbk: ['fbk'], sgm: ['sgm', '1'], doc: ['doc', 'b'],
+      stl: ['stl', 'l'], cls: ['cls'], fbk: ['fbk'], sgm: ['sgm', ''], doc: ['doc', 'b'],
       get: ['get', itemList()[0]?.id ?? ''], msc: ['msc', '0'], ach: ['ach', achievementsList()[0]?.id ?? ''],
       clk: ['clk', '1'],
     };
@@ -5424,41 +5434,102 @@ function buildDirectiveBar(rawArea, onChanged, nodeParam) {
       } else if (name === 'cls' || name === 'fbk') {
         // 无参数函数：不显示参数控件
       } else if (name === 'sgm') {
-        const kind = opts([
-          { value: '1', label: '小游戏 1' }, { value: '2', label: '卡牌对战' },
-          { value: '3', label: '小游戏 3' }, { value: '4', label: '寝室小游戏' },
-          { value: '5', label: '小游戏 5' }, { value: '6', label: '小卖部' },
-          { value: '7', label: '食堂点菜' },
-        ], arg(parts, 1, '1'));
-        kind.dataset.dirFocus = 'kind';
-        const detail = opts(arg(parts, 1) === '2'
-          ? Array.from({ length: 7 }, (_, i) => ({ value: String(i), label: `对战 ${i + 1}` }))
-          : [{ value: 'b', label: '男生寝室' }, { value: 'g', label: '女生寝室' }], arg(parts, 2, '0'));
-        const syncDetailVisibility = () => {
-          const showDetail = kind.value === '2' || kind.value === '4';
-          detail.hidden = !showDetail;
-          const detailWrapper = detail.closest('.vs-select');
-          if (detailWrapper) detailWrapper.hidden = !showDetail;
+        let games = [];
+        let svc = null;
+        try {
+          const kernel = window.PlotKernel;
+          svc = kernel && typeof kernel.hasService === 'function' && kernel.hasService('minigames')
+            ? kernel.getService('minigames') : null;
+          games = svc && typeof svc.list === 'function' ? svc.list() : [];
+        } catch (err) { /* ignore */ }
+        const currentId = arg(parts, 1, '');
+        const gameOptions = games.map(g => ({ value: g.id, label: `${g.name || g.id} [${g.id}]` }));
+        if (currentId && !gameOptions.some(option => option.value === currentId)) {
+          gameOptions.push({ value: currentId, label: `${currentId}（未定义）` });
+        }
+        const gameSel = opts(gameOptions, currentId, !featureEnabled('minigames') ? '小游戏插件已禁用' : (games.length ? '选择小游戏…' : '还没有小游戏（顶栏「小游戏」新建）'));
+        gameSel.className = 'directive-select';
+        gameSel.title = '选择自定义小游戏';
+        gameSel.dataset.dirFocus = 'game';
+        const argsHost = el('span', { class: 'dir-inline-args' });
+        let argInputs = [];
+        let fallbackArgsInput = null;
+        const selectedGame = () => {
+          const id = gameSel.value.trim();
+          if (!id) return null;
+          if (svc && typeof svc.get === 'function') {
+            try {
+              const game = svc.get(id);
+              if (game) return game;
+            } catch (e) { /* ignore */ }
+          }
+          return games.find(g => g.id === id || (Array.isArray(g.aliases) && g.aliases.includes(id))) || null;
         };
-        const syncGame = () => {
-          const value = kind.value === '2' ? ['2', detail.value] : kind.value === '4' ? ['4', detail.value] : [kind.value];
-          commit(['sgm', ...value]);
+        const collectArgs = () => {
+          let list;
+          if (argInputs.length) list = argInputs.map(input => input.value.trim());
+          else if (fallbackArgsInput) list = fallbackArgsInput.value.split(',').map(v => v.trim());
+          else list = [];
+          while (list.length && list[list.length - 1] === '') list.pop();
+          return list;
         };
-        kind.addEventListener('change', () => {
-          const second = kind.value === '2'
-            ? Array.from({ length: 7 }, (_, i) => ({ value: String(i), label: `对战 ${i + 1}` }))
-            : [{ value: 'b', label: '男生寝室' }, { value: 'g', label: '女生寝室' }];
-          detail.replaceChildren(...second.map(option => el('option', { value: option.value }, option.label)));
-          if (kind.value === '2') detail.value = '0';
-          else if (kind.value === '4') detail.value = 'b';
-          syncDetailVisibility();
-          syncGame();
+        const gameHasArgs = (game) => {
+          if (!game) return false;
+          if (Array.isArray(game.params) && game.params.length) return true;
+          if (game.argWinVar) return true;
+          const templates = [game.winVar, game.scoreVar, ...Object.keys(game.variables || {})];
+          return templates.some(t => /\{arg\d+\}/.test(String(t || '')));
+        };
+        const renderArgs = (preset) => {
+          argsHost.textContent = '';
+          argInputs = [];
+          fallbackArgsInput = null;
+          const values = Array.isArray(preset) ? preset : [];
+          const game = selectedGame();
+          const params = game && Array.isArray(game.params) ? game.params : [];
+          if (params.length) {
+            params.forEach((paramName, index) => {
+              const input = el('input', {
+                type: 'text',
+                class: 'directive-input',
+                placeholder: paramName,
+                title: `参数：${paramName}`,
+                value: values[index] || '',
+                spellcheck: 'false',
+              });
+              input.dataset.dirFocus = `arg-${index}`;
+              input.addEventListener('input', commitSgm);
+              input.addEventListener('change', commitSgm);
+              argInputs.push(input);
+              argsHost.append(input);
+            });
+          } else if (gameHasArgs(game) || values.length) {
+            fallbackArgsInput = el('input', {
+              type: 'text',
+              class: 'directive-input',
+              placeholder: '参数（逗号分隔）',
+              value: values.join(','),
+              spellcheck: 'false',
+            });
+            fallbackArgsInput.dataset.dirFocus = 'args';
+            fallbackArgsInput.addEventListener('input', commitSgm);
+            fallbackArgsInput.addEventListener('change', commitSgm);
+            argsHost.append(fallbackArgsInput);
+          }
+        };
+        const commitSgm = () => {
+          const id = gameSel.value.trim();
+          if (!id) return;
+          commit(['sgm', id, ...collectArgs()]);
+        };
+        gameSel.addEventListener('change', () => {
+          const preset = collectArgs();
+          renderArgs(preset);
+          commitSgm();
         });
-        detail.dataset.dirFocus = 'detail';
-        detail.addEventListener('change', syncGame);
-        controls.append(kind, detail);
-        syncDetailVisibility();
-        requestAnimationFrame(syncDetailVisibility);
+        renderArgs(parts.slice(2));
+        session.flushes.push(commitSgm);
+        controls.append(gameSel, argsHost);
       } else if (name === 'doc') {
         const mode = opts([{ value: 'b', label: '开始显示文档' }, { value: 'e', label: '结束显示文档' }], arg(parts, 1, 'b'));
         mode.dataset.dirFocus = 'mode';
@@ -6535,23 +6606,25 @@ function directiveErrors(raw) {
       if (args.length !== 0 && !(args.length === 1 && args[0] === ''))
         out.push({ severity: 'warning', message: `指令 ${full} 不需要参数` });
     } else if (name === 'sgm') {
-      const kind = args[0];
-      const ok = (kind === '1' || kind === '3' || kind === '5' || kind === '6' || kind === '7') && args.length === 1 ||
-        (kind === '2' && args.length === 2 && /^[0-6]$/.test(args[1])) ||
-        (kind === '4' && args.length === 2 && ['b', 'g'].includes(args[1]));
-      if (!ok) out.push({ severity: 'warning', message: `指令 ${full} 参数不合法（支持 1 / 2,0..6 / 3 / 4,b|g / 5 / 6 / 7）` });
+      if (!featureEnabled('minigames')) continue;
+      const key = args[0] || '';
+      const customOk = Boolean(key) && /^[^\s,]+$/.test(key) && args.slice(1).every(value => !/\s/.test(value));
+      if (!customOk) out.push({ severity: 'warning', message: `指令 ${full} 参数不合法（应为 #(sgm,<小游戏id>,<参数…>)）` });
     } else if (name === 'doc') {
       if (args.length !== 1 || !['b', 'e'].includes(args[0]))
         out.push({ severity: 'warning', message: `指令 ${full} 需要 b 或 e（#(doc,b) / #(doc,e)）` });
     } else if (name === 'get') {
+      if (!featureEnabled('items')) continue;
       if (args.length !== 1 || !args[0])
         out.push({ severity: 'warning', message: `指令 ${full} 需要一个道具编号，如 #(get,1)` });
       else if (!hasItemDefinition(args[0]))
         out.push({ severity: 'warning', message: `指令 ${full} 引用了 items.json 中不存在的道具编号` });
     } else if (name === 'msc') {
+      if (!featureEnabled('music')) continue;
       if (args.length !== 1 || !intArg(args[0]) || Number(args[0]) < 0 || (Number(args[0]) !== 0 && !musicTrackExists(Number(args[0]))))
         out.push({ severity: 'warning', message: `指令 ${full} 的曲号应为 0（停止）或 music.json 中已定义的曲目编号` });
     } else if (name === 'ach') {
+      if (!featureEnabled('achievements')) continue;
       if (args.length !== 1 || !args[0])
         out.push({ severity: 'warning', message: `指令 ${full} 需要一个成就编号，如 #(ach,first_ending)` });
       else if (!achievementExists(args[0]))
@@ -6596,8 +6669,10 @@ function validateAll() {
     if (!cond || !String(cond).trim()) return;
     const err = conditionSyntaxError(cond);
     if (err) push('error', nodeId, section, `${where} 条件语法错误：${err}（条件：${cond}）`, extra);
-    for (const itemId of conditionItemIds(cond)) {
-      if (!hasItemDefinition(itemId)) push('error', nodeId, section, `${where} 引用了不存在的道具编号「${itemId}」。`, extra);
+    if (featureEnabled('items')) {
+      for (const itemId of conditionItemIds(cond)) {
+        if (!hasItemDefinition(itemId)) push('error', nodeId, section, `${where} 引用了不存在的道具编号「${itemId}」。`, extra);
+      }
     }
   };
   const checkTextArray = (arr, nodeId, where, section, locBase = {}) => {
@@ -6720,7 +6795,7 @@ function validateAll() {
           if (op === 'get') {
             if (typeof eff.key !== 'string' || !eff.key.trim()) {
               push('error', id, 'effects', `effects[${ei}] 获得道具没有选择道具编号。`, { effectIndex: ei, field: 'key' });
-            } else if (!hasItemDefinition(eff.key)) {
+            } else if (featureEnabled('items') && !hasItemDefinition(eff.key)) {
               push('error', id, 'effects', `effects[${ei}] 引用了不存在的道具编号「${eff.key}」。`, { effectIndex: ei, field: 'key' });
             }
           } else if (typeof eff.key !== 'string' || !eff.key.trim()) {
@@ -6772,6 +6847,9 @@ function validateAll() {
       }
     }
   }
+  if (typeof window !== 'undefined' && window.PlotKernel && typeof window.PlotKernel.emitSync === 'function') {
+    window.PlotKernel.emitSync('editor/collect-issues', { issues, push });
+  }
   const order = { error: 0, warning: 1, info: 2 };
   const locNum = (v) => (typeof v === 'number' ? v : 9999);
   issues.sort((a, b) => (order[a.severity] - order[b.severity])
@@ -6795,6 +6873,9 @@ function validateAll() {
     state.activeIssue = same || null;
   }
   updateChrome();
+  if (typeof window !== 'undefined' && window.PlotKernel && typeof window.PlotKernel.emitSync === 'function') {
+    window.PlotKernel.emitSync('editor/validated', { issues });
+  }
   if (state.loaded && issueMapSignature(state.nodeIssues) !== prevIssueSig) scheduleTreeRender();
   return issues;
 }
@@ -7034,7 +7115,7 @@ function openHelpModal() {
       ['#(stl,x)', '固定该行对齐方式（l / m / r）'],
       ['#(cls)', '清屏，准备下一页'],
       ['#(fbk,…)', '回溯已显示的段落'],
-      ['#(sgm,N)', '触发第 N 个小游戏'],
+      ['#(sgm,id)', '进入玩家自定义的小游戏（id 见顶栏「小游戏」）'],
       ['#(doc,…)', '弹出文档'],
       ['#(get,id)', '获得道具'],
       ['#(msc,N)', '切换背景音乐（0 = 停止）'],
@@ -7073,7 +7154,7 @@ function openHelpModal() {
       ['继续 / 选择', '点击选项或按数字键 1–9 选择；空格 / 回车继续自动跳转；Esc 退出游玩'],
       ['道具与文档', '右侧「道具」可查看文档、使用消耗品；使用消耗品会执行其 effects 并扣减数量'],
       ['结局与导出', '走到结局或中断后会显示结局卡片，可点「导出游玩数据」下载 JSON；顶栏「导出游玩数据」随时可导出当前记录'],
-      ['网页游玩说明', '小游戏 / 回溯 / 文档显示等指令会记录在游玩数据中并给出提示，不实际打开游戏层；音乐指令只记录当前曲目，不播放音频'],
+      ['网页游玩说明', '#(sgm,id) 会打开玩家自定义的 HTML 小游戏页面；回溯 / 文档显示等指令会记录在游玩数据中并给出提示；音乐指令只记录当前曲目，不播放音频'],
     ]),
     card('AI 助手（Agent）', [
       ['打开方式', '右侧「AI 助手」标签页（与检查器同区，可拖动停靠 / 浮动）'],
@@ -7084,6 +7165,13 @@ function openHelpModal() {
       ['实时编辑与校验', 'Agent 通过工具创建 / 修改 / 删除节点、设置起点、创建道具 / 成就 / 曲目；每次修改后自动运行校验并把错误反馈给 Agent 继续修复，工具卡片可展开查看校验结果并定位节点'],
       ['撤回与停止', '每次工具修改都会记入撤销历史（Ctrl+Z 逐步撤回）；请求进行中可点「停止」中断；失败请求（429 / 5xx / 网络错误）会自动重试'],
       ['隐私', '接口配置只保存在本机浏览器 localStorage；请求由浏览器直接发往你填写的接口地址，需要接口允许跨域（CORS）'],
+    ]),
+    card('插件系统', [
+      ['架构', '内核只负责插件加载 / 卸载 / 依赖 / 服务容器 / 事件总线；存储、界面、工具、提示词、命令、编辑器 API、MCP、内置编辑工具与插件管理器本身都是内置插件'],
+      ['插件管理', '顶栏「插件」按钮打开管理面板：查看内置 / 用户插件、启用 / 禁用、重载、编辑 / 删除；用户插件保存到 data/plugins/（本地服务）或浏览器 localStorage（在线版）'],
+      ['Agent 自写插件', '内置 Agent 可通过 list_plugins / get_plugin / get_plugin_api / create_plugin / update_plugin / delete_plugin / enable_plugin / reload_plugins 工具读取 API 文档并自己创建、修改、调试插件'],
+      ['插件能做什么', '注册 Agent 工具、追加系统提示词、注册命令与面板、监听事件、读写插件存储、调用编辑器 / MCP / Agent 服务；禁用或删除时自动回滚全部注册'],
+      ['API 文档', '点击插件管理里的「API 文档」，或阅读 static/plugin-api.md（含完整 ctx 接口、服务、事件、示例插件与权限说明）'],
     ]),
   );
   openModal({
@@ -7507,7 +7595,7 @@ function panelZone(id) {
 }
 
 function zonePanels(zone) {
-  const panels = Object.keys(DOCK_PANELS).filter(id => panelZone(id) === zone);
+  const panels = Object.keys(DOCK_PANELS).filter(id => panelAvailable(id) && panelZone(id) === zone);
   if (!state.dock || zone === 'float') return panels;
   const order = zone === 'center'
     ? (Array.isArray(state.dock.tabOrder) ? state.dock.tabOrder : [])
@@ -7539,12 +7627,39 @@ function activeZonePanel(zone) {
 }
 
 function panelShown(id) {
-  if (!DOCK_PANELS[id]) return false;
+  if (!DOCK_PANELS[id] || !panelAvailable(id)) return false;
   if (!state.dock) return true;
   const zone = panelZone(id);
   if (zone === 'float') return true;
   return activeZonePanel(zone) === id;
 }
+
+function refreshFeatureUI() {
+  const btnMinigames = document.getElementById('btnMinigames');
+  if (btnMinigames) btnMinigames.classList.toggle('hidden', !featureEnabled('minigames'));
+  if (!state.dock) return;
+  const active = state.activeTab;
+  if (active && !panelAvailable(active)) {
+    state.dock.activeCenter = 'tree';
+    state.activeTab = 'tree';
+    state.activePanel = 'tree';
+  }
+  applyDockLayout();
+  if (state.activeTab && panelAvailable(state.activeTab)) refreshTabContent(state.activeTab);
+  scheduleValidate();
+}
+
+function setEditorFeature(name, enabled) {
+  if (!Object.prototype.hasOwnProperty.call(state.features, name)) return;
+  state.features[name] = Boolean(enabled);
+  refreshFeatureUI();
+}
+
+window.PlotEditorFeatures = {
+  isEnabled: featureEnabled,
+  set: setEditorFeature,
+  refresh: refreshFeatureUI,
+};
 
 /* --------------------------------------------------------- per-panel zoom */
 
@@ -7765,6 +7880,7 @@ function renderViewsMenu() {
   if (!menu || !state.dock) return;
   const frag = document.createDocumentFragment();
   for (const [id, def] of Object.entries(DOCK_PANELS)) {
+    if (!panelAvailable(id)) continue;
     const zone = panelZone(id);
     const active = zone === 'center'
       ? state.dock.activeCenter === id
@@ -7924,6 +8040,7 @@ function applyDockLayout() {
   for (const id of Object.keys(DOCK_PANELS)) {
     const panel = dockPanelEl(id);
     if (!panel) continue;
+    panel.classList.toggle('hidden', !panelAvailable(id));
     const zone = panelZone(id);
     panel.dataset.dock = zone;
     if (zone === 'center') {
@@ -7953,7 +8070,7 @@ function applyDockLayout() {
     const tabBtn = panel.querySelector('[data-panel-action="tab"]');
     if (tabBtn) tabBtn.title = zone === 'center' ? '已在标签栏' : '放回标签栏';
   }
-  const zones = Object.keys(DOCK_PANELS).map(panelZone);
+  const zones = Object.keys(DOCK_PANELS).filter(panelAvailable).map(panelZone);
   const hasLeft = zones.includes('left');
   const hasRight = zones.includes('right');
   const hasBottom = zones.includes('bottom');
@@ -7967,15 +8084,15 @@ function applyDockLayout() {
   root.style.setProperty('--dock-right-w', `${Math.round(state.dock.widths.right)}px`);
   root.style.setProperty('--dock-bottom-h', `${Math.round(state.dock.widths.bottom)}px`);
   let active = state.dock.activeCenter;
-  if (!active || !DOCK_PANELS[active] || !DOCK_PANELS[active].tab || panelZone(active) !== 'center') {
+  if (!active || !DOCK_PANELS[active] || !panelAvailable(active) || !DOCK_PANELS[active].tab || panelZone(active) !== 'center') {
     active = zonePanels('center').find(id => DOCK_PANELS[id].tab) || null;
     state.dock.activeCenter = active;
   }
   state.activeTab = active || null;
-  if (!state.activePanel || !DOCK_PANELS[state.activePanel]
+  if (!state.activePanel || !DOCK_PANELS[state.activePanel] || !panelAvailable(state.activePanel)
       || (panelZone(state.activePanel) === 'center' && state.activePanel !== active)) {
     state.activePanel = active || activeZonePanel('left') || activeZonePanel('right') || activeZonePanel('bottom')
-      || Object.keys(DOCK_PANELS).find(id => panelZone(id) !== 'center') || null;
+      || Object.keys(DOCK_PANELS).filter(panelAvailable).find(id => panelZone(id) !== 'center') || null;
   }
   if (state.activePanel && DOCK_PANELS[state.activePanel]) {
     const apZone = panelZone(state.activePanel);
@@ -7987,7 +8104,7 @@ function applyDockLayout() {
   for (const zone of SIDE_ZONES) renderZoneTabs(zone);
   for (const btn of $$('#tabs .tab')) {
     const tab = btn.dataset.tab;
-    const inCenter = DOCK_PANELS[tab] && panelZone(tab) === 'center';
+    const inCenter = DOCK_PANELS[tab] && panelAvailable(tab) && panelZone(tab) === 'center';
     btn.classList.toggle('hidden', !inCenter);
     btn.classList.toggle('active', inCenter && tab === active);
   }
@@ -8017,6 +8134,7 @@ function applyDockLayout() {
 }
 
 function refreshTabContent(tab) {
+  if (!panelAvailable(tab)) return;
   if (tab === 'tree') {
     if (state.selectedId && getNode(state.selectedId)) renderInspector();
     renderTree();
@@ -8043,7 +8161,7 @@ function refreshTabContent(tab) {
 }
 
 function setPanelDock(id, zone, opts = {}) {
-  if (!DOCK_PANELS[id] || !DOCK_ZONES.includes(zone)) return;
+  if (!DOCK_PANELS[id] || !panelAvailable(id) || !DOCK_ZONES.includes(zone)) return;
   if (!state.dock) state.dock = defaultDockState();
   const prevZone = panelZone(id);
   const prevActiveCenter = state.dock.activeCenter;
@@ -8114,7 +8232,7 @@ function resetPanelDock(id) {
 }
 
 function switchTab(tab) {
-  if (!DOCK_PANELS[tab] || !DOCK_PANELS[tab].tab) return;
+  if (!DOCK_PANELS[tab] || !DOCK_PANELS[tab].tab || !panelAvailable(tab)) return;
   if (!state.dock) state.dock = loadDockState();
   if (panelZone(tab) !== 'center') {
     focusPanel(tab);
@@ -8130,7 +8248,7 @@ function switchTab(tab) {
 }
 
 function focusPanel(id) {
-  if (!DOCK_PANELS[id]) return;
+  if (!DOCK_PANELS[id] || !panelAvailable(id)) return;
   if (!state.dock) state.dock = loadDockState();
   const zone = panelZone(id);
   if (zone === 'center') {
@@ -9965,6 +10083,9 @@ function renderAllDerived() {
   if (panelShown('variables')) refreshVarsView();
   if (panelShown('issues')) renderIssues();
   if (panelShown('agent') && typeof agentUpdateBusyUI === 'function') agentUpdateBusyUI();
+  if (typeof window !== 'undefined' && window.PlotPluginUI && typeof window.PlotPluginUI.refresh === 'function') {
+    try { window.PlotPluginUI.refresh(); } catch (err) { console.warn('[plugins] 刷新界面失败：', err); }
+  }
 }
 
 /* --------------------------------------------------------- load plot */
@@ -11404,6 +11525,9 @@ async function init() {
   initPanelZoom();
   bindEvents();
   initDockLayout();
+  if (typeof window !== 'undefined' && window.PlotPluginUI && typeof window.PlotPluginUI.init === 'function') {
+    try { await window.PlotPluginUI.init(); } catch (err) { console.warn('[plugins] 初始化插件系统失败：', err); }
+  }
   await loadPlot();
 }
 

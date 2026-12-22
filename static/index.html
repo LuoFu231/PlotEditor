@@ -8,7 +8,7 @@
   <meta http-equiv="Expires" content="0">
   <title>PlotEditor · 剧情编辑器</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="static/style.css?v=20261221-2124">
+  <link rel="stylesheet" href="static/style.css?v=20261222-2350">
 </head>
 <body>
   <header id="topbar">
@@ -36,6 +36,8 @@
         <span class="vs-toolbar__sep" aria-hidden="true"></span>
         <button id="btnRefresh" class="btn ghost icon-btn" title="从磁盘重新加载" aria-label="从磁盘重新加载"><span class="css-icon icon-refresh"></span></button>
         <button id="btnTheme" class="btn ghost icon-btn" title="切换主题" aria-label="切换主题"><span class="css-icon icon-theme"></span></button>
+        <button id="btnMinigames" class="btn ghost small hidden" title="自定义小游戏管理" aria-label="小游戏" type="button">小游戏</button>
+        <button id="btnPlugins" class="btn ghost icon-btn" title="插件管理" aria-label="插件"><span class="css-icon icon-plugin"></span></button>
         <button id="btnHelp" class="btn ghost icon-btn" title="快捷键与格式说明 (F1)" aria-label="帮助"><span class="css-icon icon-help"></span></button>
       </div>
     </div>
@@ -465,9 +467,13 @@
     </div>
   </div>
 
-  <script src="static/app.js?v=20261221-2124"></script>
-  <script src="static/agent_mcp.js?v=20261221-2124"></script>
-      <script src="static/agent.js?v=20261221-2124"></script>
-      <script src="static/play.js?v=20261221-2124"></script>
+  <script src="static/app.js?v=20261222-2350"></script>
+  <script src="static/agent_mcp.js?v=20261222-2350"></script>
+  <script src="static/agent.js?v=20261222-2350"></script>
+  <script src="static/plugin_core.js?v=20261222-2350"></script>
+  <script src="static/plugin_builtin.js?v=20261222-2350"></script>
+  <script src="static/play.js?v=20261222-2350"></script>
+  <script src="static/plugin_minigames.js?v=20261222-2350"></script>
+  <script src="static/plugin_features.js?v=20261222-2350"></script>
 </body>
 </html>

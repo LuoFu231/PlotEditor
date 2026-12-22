@@ -40,6 +40,7 @@ SINGLE_MODE = False
 LOCK = threading.Lock()
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # 分词 / 拼音逻辑放在 static/py/tokenizer.py，本地服务与 Pyodide 静态版共用同一份实现。
 sys.path.insert(0, str(TOOL_DIR / "static" / "py"))
@@ -323,6 +324,91 @@ def write_plain_json(path: Path, data: dict) -> None:
     path.write_bytes(("\ufeff" + text).encode("utf-8"))
 
 
+def plugins_dir() -> Path:
+    return DATA_DIR / "plugins"
+
+
+def plugin_path(plugin_id: str) -> Path:
+    if not isinstance(plugin_id, str) or not PLUGIN_ID_RE.fullmatch(plugin_id):
+        raise ValueError("插件 id 只能包含字母、数字、点、下划线、连字符（1–64 位，且不能以符号开头）")
+    folder = plugins_dir().resolve()
+    target = (folder / f"{plugin_id}.json").resolve()
+    try:
+        target.relative_to(folder)
+    except ValueError:
+        raise ValueError("非法的插件 id")
+    return target
+
+
+def normalize_plugin(raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("插件数据必须是对象")
+    pid = str(raw.get("id") or "").strip()
+    if not PLUGIN_ID_RE.fullmatch(pid):
+        raise ValueError("插件 id 只能包含字母、数字、点、下划线、连字符（1–64 位，且不能以符号开头）")
+    code = raw.get("code")
+    if not isinstance(code, str) or not code.strip():
+        raise ValueError("插件代码不能为空")
+    permissions = raw.get("permissions")
+    if not isinstance(permissions, list):
+        permissions = []
+    config = raw.get("config")
+    if not isinstance(config, dict):
+        config = {}
+    return {
+        "id": pid,
+        "name": str(raw.get("name") or pid).strip() or pid,
+        "description": str(raw.get("description") or ""),
+        "version": str(raw.get("version") or "1.0.0"),
+        "permissions": [str(p) for p in permissions],
+        "enabled": raw.get("enabled") is not False,
+        "code": code,
+        "config": config,
+        "createdAt": str(raw.get("createdAt") or ""),
+        "updatedAt": str(raw.get("updatedAt") or ""),
+    }
+
+
+def read_plugins() -> list:
+    folder = plugins_dir()
+    if not folder.is_dir():
+        return []
+    out = []
+    for f in sorted(folder.glob("*.json")):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict) and PLUGIN_ID_RE.fullmatch(str(data.get("id") or "")):
+                out.append(normalize_plugin(data))
+        except Exception:
+            continue
+    return out
+
+
+def write_plugin(raw: dict) -> dict:
+    rec = normalize_plugin(raw)
+    target = plugin_path(rec["id"])
+    prev = {}
+    if target.is_file():
+        try:
+            prev = json.loads(target.read_text(encoding="utf-8-sig"))
+            if not isinstance(prev, dict):
+                prev = {}
+        except Exception:
+            prev = {}
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    rec["createdAt"] = str(prev.get("createdAt") or rec.get("createdAt") or now)
+    rec["updatedAt"] = now
+    write_plain_json(target, rec)
+    return rec
+
+
+def delete_plugin(plugin_id: str) -> None:
+    target = plugin_path(str(plugin_id or "").strip())
+    if not target.is_file():
+        raise ValueError("插件不存在")
+    target.unlink()
+
+
 def ensure_script_files(folder: Path) -> None:
     defaults = {
         "plot.json": {"start_node": "", "nodes": {}},
@@ -557,6 +643,7 @@ class Handler(BaseHTTPRequestHandler):
             ".svg": "image/svg+xml",
             ".png": "image/png",
             ".woff2": "font/woff2",
+            ".md": "text/markdown; charset=utf-8",
         }.get(suffix, "application/octet-stream")
         self._send(200, candidate.read_bytes(), ctype)
 
@@ -568,7 +655,16 @@ class Handler(BaseHTTPRequestHandler):
             _mcp_module().handle_http(self, "GET")
             return
         if route == "/api/health":
-            self._json(200, {"ok": True, "name": "plot-editor", "scriptMode": not SINGLE_MODE})
+            self._json(200, {"ok": True, "name": "plot-editor", "scriptMode": not SINGLE_MODE, "plugins": True})
+            return
+        if route == "/api/plugins":
+            with LOCK:
+                try:
+                    plugins = read_plugins()
+                except Exception as exc:
+                    self._error(500, f"读取插件失败：{exc}")
+                    return
+            self._json(200, {"ok": True, "plugins": plugins})
             return
         if route == "/api/scripts":
             with LOCK:
@@ -659,6 +755,37 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json()
         except Exception as exc:
             self._error(400, f"请求不是合法 JSON：{exc}")
+            return
+
+        if route == "/api/plugins":
+            raw = body.get("plugin") if isinstance(body, dict) else None
+            if not isinstance(raw, dict):
+                self._error(400, "缺少 plugin 对象")
+                return
+            with LOCK:
+                try:
+                    plugin = write_plugin(raw)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                except Exception as exc:
+                    self._error(500, f"保存插件失败：{exc}")
+                    return
+            self._json(200, {"ok": True, "plugin": plugin})
+            return
+
+        if route == "/api/plugins/delete":
+            pid = body.get("id") if isinstance(body, dict) else None
+            with LOCK:
+                try:
+                    delete_plugin(pid)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+                except Exception as exc:
+                    self._error(500, f"删除插件失败：{exc}")
+                    return
+            self._json(200, {"ok": True, "id": pid})
             return
 
         if route == "/api/scripts":

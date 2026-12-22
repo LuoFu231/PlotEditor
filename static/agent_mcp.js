@@ -546,6 +546,10 @@ function agentMcpToolDefs() {
 }
 
 function agentAllTools() {
+  if (typeof window !== 'undefined' && window.PlotKernel && typeof window.PlotKernel.hasService === 'function' && window.PlotKernel.hasService('tools')) {
+    const defs = window.PlotKernel.getService('tools').definitions();
+    if (defs && defs.length) return defs;
+  }
   if (!agentMcpState.tools.length) return AGENT_TOOLS;
   return AGENT_TOOLS.concat(agentMcpToolDefs());
 }
@@ -577,6 +581,9 @@ function agentMcpRebuildIndex() {
   agentMcpState.toolByName = byName;
   agentMcpState.epoch++;
   agentToolsTokensCache = null;
+  if (typeof window !== 'undefined' && window.PlotKernel && typeof window.PlotKernel.emitSync === 'function') {
+    window.PlotKernel.emitSync('mcp/updated', {});
+  }
 }
 
 function agentMcpSignature(servers) {

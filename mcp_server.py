@@ -774,14 +774,10 @@ def directive_errors(raw: str, items_ids: set[str], music_ids: set[int], ach_ids
             if len(args) != 0 and not (len(args) == 1 and args[0] == ""):
                 out.append({"severity": "warning", "message": f"指令 {full} 不需要参数"})
         elif name == "sgm":
-            kind = args[0] if args else ""
-            ok = (
-                (kind in ("1", "3", "5", "6", "7") and len(args) == 1)
-                or (kind == "2" and len(args) == 2 and re.fullmatch(r"[0-6]", args[1]) is not None)
-                or (kind == "4" and len(args) == 2 and args[1] in ("b", "g"))
-            )
+            key = args[0] if args else ""
+            ok = bool(key) and re.fullmatch(r"[^\s,]+", key) is not None and all(re.search(r"\s", a) is None for a in args[1:])
             if not ok:
-                out.append({"severity": "warning", "message": f"指令 {full} 参数不合法（支持 1 / 2,0..6 / 3 / 4,b|g / 5 / 6 / 7）"})
+                out.append({"severity": "warning", "message": f"指令 {full} 参数不合法（应为 #(sgm,<小游戏id>,<参数…>)）"})
         elif name == "doc":
             if len(args) != 1 or args[0] not in ("b", "e"):
                 out.append({"severity": "warning", "message": f"指令 {full} 需要 b 或 e（#(doc,b) / #(doc,e)）"})
@@ -2207,7 +2203,7 @@ TOOL_DEFS = [
     },
     {
         "name": "create_node",
-        "description": "创建新的剧情节点。正文会自动切句、分词并生成拼音；choices 可以指向稍后才创建的节点（返回的 missing_targets 会列出还没建的节点 id）。正文里可写指令： #(fcl,r,g,b) 文字色、#(bcl,r,g,b) 背景色、#(stc,毫秒) 逐字速度、#(sts,毫秒) 句间停顿、#(stl,l|m|r) 对齐、#(cls) 清屏、#(fbk) 回溯、#(doc,b|e) 文档显示、#(get,道具id) 获得道具、#(ach,成就id) 解锁成就、#(msc,曲目编号) 切换音乐（0=停止）、#(clk,整数|c) 表盘；指令后面接正文时要加一个空格；不要写 #(sgm,…) 小游戏指令。",
+        "description": "创建新的剧情节点。正文会自动切句、分词并生成拼音；choices 可以指向稍后才创建的节点（返回的 missing_targets 会列出还没建的节点 id）。正文里可写指令： #(fcl,r,g,b) 文字色、#(bcl,r,g,b) 背景色、#(stc,毫秒) 逐字速度、#(sts,毫秒) 句间停顿、#(stl,l|m|r) 对齐、#(cls) 清屏、#(fbk) 回溯、#(doc,b|e) 文档显示、#(get,道具id) 获得道具、#(ach,成就id) 解锁成就、#(msc,曲目编号) 切换音乐（0=停止）、#(clk,整数|c) 表盘、#(sgm,小游戏id,参数…) 进入玩家自定义 HTML 小游戏（仅在玩家已创建对应 id 时使用）；指令后面接正文时要加一个空格。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2459,7 +2455,7 @@ MCP_INSTRUCTIONS = "\n".join([
     "- #(cls) 清屏、#(fbk) 回溯、#(doc,b) / #(doc,e) 开始 / 结束文档显示模式",
     "- #(get,道具id) 获得道具、#(ach,成就id) 解锁成就、#(msc,曲目编号) 切换背景音乐（0 = 停止音乐）",
     "- #(clk,整数) 轮回表盘转动（正数顺时针、负数逆时针、0 直接显示）或 #(clk,c) 收起表盘",
-    "- 不要写 #(sgm,…) 小游戏指令（编辑器不支持）。",
+    "- #(sgm,小游戏id,参数…) 进入玩家在浏览器「小游戏」里自定义的 HTML 小游戏（仅在玩家已创建对应 id 时使用）。",
     "",
     "条件 condition（选项、随机正文、效果上的可选条件；空条件恒真）：",
     "- 顶层可用 ||、&& 与括号组合；原子形式只有两种：",

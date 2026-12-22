@@ -32,6 +32,15 @@ function playClampInt(value) {
   return Math.max(0, Math.min(255, Math.round(n)));
 }
 
+function playFeatureEnabled(name) {
+  try {
+    if (typeof window !== 'undefined' && window.PlotEditorFeatures && typeof window.PlotEditorFeatures.isEnabled === 'function') {
+      return window.PlotEditorFeatures.isEnabled(name) !== false;
+    }
+  } catch (_) { /* ignore */ }
+  return true;
+}
+
 function playItemDef(ctx, id) {
   const list = Array.isArray(ctx.script?.items?.items) ? ctx.script.items.items : [];
   return list.find(item => item && item.id === id) || null;
@@ -45,6 +54,47 @@ function playAchievementDef(ctx, id) {
 function playTrackDef(ctx, id) {
   const list = Array.isArray(ctx.script?.music?.tracks) ? ctx.script.music.tracks : [];
   return list.find(track => track && Number(track.id) === Number(id)) || null;
+}
+
+/* ------------------------------------------------- directive extensions */
+
+const playDirectiveHandlers = new Map();
+
+function playRegisterDirectiveHandler(name, handler) {
+  const key = String(name || '').trim().toLowerCase();
+  if (!key) throw new Error('指令名不能为空');
+  if (typeof handler !== 'function') throw new Error('指令处理函数必须是函数');
+  playDirectiveHandlers.set(key, handler);
+  return () => {
+    if (playDirectiveHandlers.get(key) === handler) playDirectiveHandlers.delete(key);
+  };
+}
+
+function playUnregisterDirectiveHandler(name, handler) {
+  const key = String(name || '').trim().toLowerCase();
+  if (!key) return false;
+  const cur = playDirectiveHandlers.get(key);
+  if (!cur) return false;
+  if (handler && cur !== handler) return false;
+  playDirectiveHandlers.delete(key);
+  return true;
+}
+
+function playHasDirectiveHandler(name) {
+  const key = String(name || '').trim().toLowerCase();
+  return Boolean(key && playDirectiveHandlers.has(key));
+}
+
+function playListDirectiveHandlers() {
+  return Array.from(playDirectiveHandlers.keys());
+}
+
+function playEmitEvent(name, payload) {
+  try {
+    if (typeof window !== 'undefined' && window.PlotKernel && typeof window.PlotKernel.emitSync === 'function') {
+      window.PlotKernel.emitSync(name, payload || {});
+    }
+  } catch (_) { /* 插件事件失败不影响游玩 */ }
 }
 
 /* --------------------------------------------------------- condition eval */
@@ -211,7 +261,7 @@ function playEvalAtom(raw, ctx) {
   const item = text.match(/^(!?)\s*has_item\s*\(\s*(?:"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)'|([A-Za-z0-9_-]+))\s*\)$/);
   if (item) {
     const id = item[2] || item[3] || item[4];
-    const held = Number(ctx.items[id] || 0) > 0;
+    const held = playFeatureEnabled('items') && Number(ctx.items[id] || 0) > 0;
     return item[1] ? !held : held;
   }
   const cmp = text.match(/^([^\s=!<>]+)\s*(==|!=|>=|<=|>|<)\s*([\s\S]+)$/);
@@ -255,6 +305,10 @@ function playApplyEffects(effects, ctx) {
       continue;
     }
     if (op === 'get') {
+      if (!playFeatureEnabled('items')) {
+        applied.push({ op: 'get', key, applied: false, reason: 'plugin_disabled' });
+        continue;
+      }
       const def = playGrantItem(ctx, key);
       applied.push({ op: 'get', key, name: def ? (def.name || key) : key, applied: true });
       continue;
@@ -301,6 +355,7 @@ function playApplyEffects(effects, ctx) {
 }
 
 function playCheckAchievements(ctx, isEnding) {
+  if (!playFeatureEnabled('achievements')) return [];
   const list = Array.isArray(ctx.script?.achievements?.achievements) ? ctx.script.achievements.achievements : [];
   const unlocked = [];
   for (const ach of list) {
@@ -322,6 +377,18 @@ function playCheckAchievements(ctx, isEnding) {
 
 /* --------------------------------------------------------- text processing */
 
+const PLAY_TYPE_STC_DEFAULT = 31;
+const PLAY_TYPE_STS_DEFAULT = 186;
+
+function playLineEndsSentence(token) {
+  return /[。！？!?…；;]/.test(String(token || ''));
+}
+
+function playLineTokenList(line) {
+  if (line && Array.isArray(line.tokens)) return line.tokens;
+  return line && line.text ? [String(line.text)] : [];
+}
+
 function playProcessText(textArr, ctx, opts = {}) {
   const lines = [];
   const directives = [];
@@ -340,17 +407,28 @@ function playProcessText(textArr, ctx, opts = {}) {
   for (let i = 0; i + 1 < textArr.length; i += 2) {
     const raw = String(textArr[i] ?? '');
     let lineText = '';
+    let lineTokens = [];
     let lineDoc = docMode;
     const flushLine = () => {
       if (!lineText.trim()) {
         lineText = '';
+        lineTokens = [];
         lineDoc = docMode;
         return;
       }
-      const entry = { text: lineText, fg: style.fg, bg: style.bg, align: style.align };
+      const entry = {
+        text: lineText,
+        tokens: lineTokens.slice(),
+        fg: style.fg,
+        bg: style.bg,
+        align: style.align,
+        stc: style.stc,
+        sts: style.sts,
+      };
       if (lineDoc) entry.doc = true;
       lines.push(entry);
       lineText = '';
+      lineTokens = [];
       lineDoc = docMode;
     };
     for (const part of rawParts(raw)) {
@@ -378,72 +456,49 @@ function playProcessText(textArr, ctx, opts = {}) {
         if (ignoreActions) continue;
         if (name === 'cls') {
           lineText = '';
+          lineTokens = [];
           lines.length = 0;
-          events.push({ type: 'clear_screen' });
+          events.push({ type: 'clear_screen', lineIndex: 0 });
         } else if (name === 'get') {
-          const id = args[1] || '';
-          if (!id) {
-            events.push({ type: 'get_item', id: '', missing: true });
-          } else {
-            const def = playGrantItem(ctx, id);
-            events.push({ type: 'get_item', id, name: def ? (def.name || id) : id, missing: !def });
-          }
+          events.push({ type: 'get_item', directive: 'get', raw: full, args: args.slice(1), id: args[1] || '', lineIndex: lines.length });
         } else if (name === 'ach') {
-          const id = args[1] || '';
-          const def = id ? playAchievementDef(ctx, id) : null;
-          if (id && !ctx.achievements.includes(id)) {
-            ctx.achievements.push(id);
-            events.push({ type: 'achievement', id, name: def ? (def.name || id) : id, missing: !def, auto: false });
-          } else if (!def) {
-            events.push({ type: 'achievement', id, name: id || '（空）', missing: true, auto: false });
-          }
+          events.push({ type: 'achievement', directive: 'ach', raw: full, args: args.slice(1), id: args[1] || '', lineIndex: lines.length });
         } else if (name === 'msc') {
-          const n = Number(args[1]);
-          if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
-            events.push({ type: 'music', id: null, raw: full, missing: true });
-          } else {
-            ctx.music = n;
-            const track = n > 0 ? playTrackDef(ctx, n) : null;
-            events.push({
-              type: 'music',
-              id: n,
-              name: n > 0 ? (track ? (track.name || String(n)) : String(n)) : '无音乐',
-              missing: n > 0 && !track,
-              raw: full,
-            });
-          }
+          events.push({ type: 'music', directive: 'msc', raw: full, args: args.slice(1), lineIndex: lines.length });
         } else if (name === 'sgm') {
-          events.push({ type: 'minigame', raw: full, args: args.slice(1) });
+          flushLine();
+          events.push({ type: 'minigame', directive: 'sgm', raw: full, args: args.slice(1), lineIndex: lines.length });
         } else if (name === 'fbk') {
-          events.push({ type: 'rewind', raw: full });
+          events.push({ type: 'rewind', raw: full, lineIndex: lines.length });
         } else if (name === 'doc') {
           flushLine();
           const mode = (args[1] || '').toLowerCase();
           if (mode === 'b' || mode === 'begin') docMode = true;
           else if (mode === 'e' || mode === 'end') docMode = false;
           lineDoc = docMode;
-          events.push({ type: 'doc', raw: full, mode: mode || '' });
+          events.push({ type: 'doc', raw: full, mode: mode || '', lineIndex: lines.length });
         } else if (name === 'clk') {
-          events.push({ type: 'clock', raw: full, arg: args[1] || '' });
+          events.push({ type: 'clock', raw: full, arg: args[1] || '', lineIndex: lines.length });
         } else if (!KNOWN_DIRECTIVES.has(name)) {
-          events.push({ type: 'unknown_directive', raw: full });
+          events.push({ type: 'unknown_directive', raw: full, lineIndex: lines.length });
         }
         continue;
       }
       if (part.type !== 'text') continue;
       const tokens = textTokensInPart(part.raw);
       if (!tokens.length) continue;
-      const text = tokens.map(token => {
-        if (parameterName && token === 'parameter') {
+      for (const rawToken of tokens) {
+        let text = rawToken;
+        if (parameterName && rawToken === 'parameter') {
           const value = ctx.vars[parameterName];
-          return value === undefined || value === null ? '' : String(value);
+          text = value === undefined || value === null ? '' : String(value);
         }
-        return token;
-      }).join('');
-      if (!text.trim()) continue;
-      if (lineText && docMode !== lineDoc) flushLine();
-      lineDoc = docMode;
-      lineText += text;
+        if (!text || !text.trim()) continue;
+        if (lineText && docMode !== lineDoc) flushLine();
+        lineDoc = docMode;
+        lineText += text;
+        lineTokens.push(text);
+      }
     }
     flushLine();
   }
@@ -502,18 +557,33 @@ function playHandleEvents(step, events) {
   const play = state.play;
   if (!play) return;
   for (const ev of events) {
-    if (!ev) continue;
+    if (!ev || ev.handled) continue;
     if (ev.type === 'get_item') {
-      if (ev.missing) playAddNote(step, 'warning', `道具编号「${ev.id || '（空）'}」在 items.json 中不存在，仍已记入持有。`);
-      playNotify(`获得道具：${ev.name || ev.id}`, ev.missing ? 'warn' : 'ok');
+      if (!playHasDirectiveHandler('get')) {
+        playAddNote(step, 'warning', `道具指令 ${ev.raw || '#(get,…)'} 未执行（道具插件未启用），已跳过。`);
+        playNotify('道具指令已跳过（道具插件未启用）', 'warn');
+      } else if (ev.missing) {
+        playAddNote(step, 'warning', `道具编号「${ev.id || '（空）'}」在 items.json 中不存在，仍已记入持有。`);
+      }
     } else if (ev.type === 'achievement') {
-      if (ev.missing) playAddNote(step, 'warning', `成就编号「${ev.id || '（空）'}」在 achievements.json 中不存在。`);
-      playNotify(`解锁成就：${ev.name || ev.id}`, ev.missing ? 'warn' : 'ok');
+      if (!playHasDirectiveHandler('ach')) {
+        playAddNote(step, 'warning', `成就指令 ${ev.raw || '#(ach,…)'} 未执行（成就插件未启用），已跳过。`);
+        playNotify('成就指令已跳过（成就插件未启用）', 'warn');
+      } else if (ev.missing) {
+        playAddNote(step, 'warning', `成就编号「${ev.id || '（空）'}」在 achievements.json 中不存在。`);
+      }
     } else if (ev.type === 'music') {
-      if (ev.missing) playAddNote(step, 'warning', `音乐曲号 ${ev.id} 在 music.json 中不存在（指令 ${ev.raw || '#(msc,…)'}）。`);
+      if (!playHasDirectiveHandler('msc')) {
+        playAddNote(step, 'warning', `音乐指令 ${ev.raw || '#(msc,…)'} 未执行（音乐插件未启用），已跳过。`);
+        playNotify('音乐指令已跳过（音乐插件未启用）', 'warn');
+      } else if (ev.missing) {
+        playAddNote(step, 'warning', `音乐曲号 ${ev.id} 在 music.json 中不存在（指令 ${ev.raw || '#(msc,…)'}）。`);
+      }
     } else if (ev.type === 'minigame') {
-      playAddNote(step, 'warning', `小游戏指令 ${ev.raw || '#(sgm,…)'} 在网页游玩中暂不支持，已跳过。`);
-      playNotify('小游戏指令已跳过（网页游玩暂不支持）', 'warn');
+      if (ev.handled) continue;
+      if (playHasDirectiveHandler(ev.directive || 'sgm')) continue;
+      playAddNote(step, 'warning', `小游戏指令 ${ev.raw || '#(sgm,…)'} 未执行（小游戏插件未启用），已跳过。`);
+      playNotify('小游戏指令已跳过（小游戏插件未启用）', 'warn');
     } else if (ev.type === 'rewind') {
       playAddNote(step, 'info', `回溯指令 ${ev.raw || '#(fbk)'} 在网页游玩中不重放历史段落。`);
     } else if (ev.type === 'doc') {
@@ -573,6 +643,7 @@ function playNotify(message, kind = '') {
 function playFinish(reason, message = '', opts = {}) {
   const play = state.play;
   if (!play || play.finished) return;
+  playCancelTyping(play);
   play.finished = true;
   play.finishedAtMs = Date.now();
   play.finishedAt = new Date(play.finishedAtMs).toISOString();
@@ -589,9 +660,306 @@ function playFinish(reason, message = '', opts = {}) {
   playUpdateMeta();
 }
 
+function playApplyDirectiveResult(play, step, result) {
+  if (!play || !result || typeof result !== 'object') return;
+  if (result.variables && typeof result.variables === 'object' && !Array.isArray(result.variables)) {
+    for (const [key, value] of Object.entries(result.variables)) {
+      const k = String(key || '').trim();
+      if (k) play.ctx.vars[k] = value;
+    }
+  }
+  if (result.items && typeof result.items === 'object' && !Array.isArray(result.items)) {
+    for (const [id, raw] of Object.entries(result.items)) {
+      const itemId = String(id || '').trim();
+      const count = Number(raw);
+      if (!itemId || !Number.isFinite(count)) continue;
+      if (count <= 0) delete play.ctx.items[itemId];
+      else play.ctx.items[itemId] = Math.floor(count);
+    }
+  }
+  if (Array.isArray(result.achievements)) {
+    for (const rawId of result.achievements) {
+      const id = String(rawId || '').trim();
+      if (!id) continue;
+      if (!play.ctx.achievements.includes(id)) play.ctx.achievements.push(id);
+      if (step && !step.events.some(ev => ev && ev.type === 'achievement' && ev.id === id)) {
+        const def = playAchievementDef(play.ctx, id);
+        step.events.push({ type: 'achievement', id, name: def ? (def.name || id) : id, missing: !def, auto: true });
+      }
+    }
+  }
+  if (result.music !== undefined && result.music !== null && Number.isFinite(Number(result.music))) {
+    play.ctx.music = Number(result.music);
+  }
+  if (result.note && typeof result.note === 'object' && result.note.message) {
+    playAddNote(step, result.note.kind || 'info', String(result.note.message));
+  } else if (typeof result.note === 'string' && result.note) {
+    playAddNote(step, 'info', result.note);
+  }
+}
+
+function playCreateDirectiveApi(play, step, cur, nodeKey) {
+  const ensureOpen = () => Boolean(state.play && state.play === play && play.open && !play.finished);
+  return {
+    play,
+    step,
+    nodeId: nodeKey,
+    getVars() { return { ...play.ctx.vars }; },
+    getVar(key) { return play.ctx.vars[String(key)]; },
+    setVar(key, value) {
+      if (!ensureOpen()) return value;
+      const k = String(key || '').trim();
+      if (k) play.ctx.vars[k] = value;
+      return value;
+    },
+    mergeVars(vars) {
+      if (!ensureOpen()) return;
+      if (!vars || typeof vars !== 'object' || Array.isArray(vars)) return;
+      for (const [key, value] of Object.entries(vars)) {
+        const k = String(key || '').trim();
+        if (k) play.ctx.vars[k] = value;
+      }
+    },
+    grantItem(id, count = 1) {
+      if (!ensureOpen()) return;
+      const itemId = String(id || '').trim();
+      const n = Number(count);
+      if (!itemId || !Number.isFinite(n) || n <= 0) return;
+      play.ctx.items[itemId] = Math.floor((Number(play.ctx.items[itemId]) || 0) + n);
+    },
+    unlockAchievement(id) {
+      if (!ensureOpen()) return;
+      const achId = String(id || '').trim();
+      if (!achId || play.ctx.achievements.includes(achId)) return;
+      play.ctx.achievements.push(achId);
+      const def = playAchievementDef(play.ctx, achId);
+      if (step) step.events.push({ type: 'achievement', id: achId, name: def ? (def.name || achId) : achId, missing: !def, auto: true });
+    },
+    setMusic(id) {
+      if (!ensureOpen()) return;
+      const n = Number(id);
+      if (Number.isFinite(n)) play.ctx.music = n;
+    },
+    addNote(kind, message) { playAddNote(step, kind || 'info', String(message || '')); },
+    notify(message, kind = '') { playNotify(String(message || ''), kind); },
+    render(opts) { if (ensureOpen()) playRender(opts || {}); },
+    isCancelled() { return !ensureOpen(); },
+  };
+}
+
+function playCancelTyping(play) {
+  if (!play) return;
+  const session = play.typing;
+  if (!session) return;
+  play.typing = null;
+  session.cancelled = true;
+  if (session.cur && session.cur.typing === session) session.cur.typing = null;
+  if (session.timer) {
+    clearTimeout(session.timer);
+    session.timer = null;
+  }
+  const wake = session.wake;
+  session.wake = null;
+  if (typeof wake === 'function') wake(false);
+}
+
+function playWaitTyping(play, session, ms) {
+  return new Promise((resolve) => {
+    const alive = () => !session.cancelled && state.play === play && play.open && !play.finished;
+    if (!alive()) { resolve(false); return; }
+    if (session.fast || ms <= 0) { resolve(true); return; }
+    let settled = false;
+    let wake = null;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      if (session.timer) {
+        clearTimeout(session.timer);
+        session.timer = null;
+      }
+      if (session.wake === wake) session.wake = null;
+      resolve(ok);
+    };
+    wake = (ok) => finish(ok !== false);
+    session.wake = wake;
+    session.timer = setTimeout(() => finish(true), ms);
+  });
+}
+
+function playSkipTyping(play) {
+  const session = play && play.typing;
+  if (!session || session.cancelled || session.done) return false;
+  session.fast = true;
+  const wake = session.wake;
+  if (typeof wake === 'function') {
+    session.wake = null;
+    wake(true);
+  }
+  return true;
+}
+
+function playRevealToken(play, cur, lineIndex, token) {
+  const story = $('#playStory');
+  if (!story || !cur || !Array.isArray(cur.lines)) return;
+  const line = cur.lines[lineIndex];
+  if (!line) return;
+  const stage = $('#playStage');
+  const defaultFg = stage ? (stage.style.color || '#f2f2f2') : '#f2f2f2';
+  let p = story.querySelector(`[data-play-line="${lineIndex}"]`);
+  if (!p) {
+    p = el('p', { class: line.doc ? 'play-para play-para-doc' : 'play-para' });
+    p.dataset.playLine = String(lineIndex);
+    p.style.color = line.fg || defaultFg;
+    p.style.textAlign = line.align || 'left';
+    story.append(p);
+  }
+  p.textContent = (p.textContent || '') + String(token || '');
+  if (Array.isArray(cur.revealed)) {
+    cur.revealed[lineIndex] = (Number(cur.revealed[lineIndex]) || 0) + 1;
+  }
+  if (stage) stage.scrollTop = stage.scrollHeight;
+}
+
+async function playRunNodeSequence(play, nodeKey, node, step, cur, lines, directiveEvents) {
+  const session = { cancelled: false, done: false, fast: false, timer: null, wake: null, cur, play };
+  cur.typing = session;
+  play.typing = session;
+  cur.revealed = Array.isArray(lines) ? lines.map(() => 0) : [];
+  playRender({ scroll: 'top' });
+  const pendingEvents = Array.isArray(directiveEvents) ? directiveEvents.slice() : [];
+  const isAlive = () => !session.cancelled && state.play === play && play.open && !play.finished;
+  const runEvent = async (ev) => {
+    if (!ev || !isAlive()) return false;
+    const handler = playDirectiveHandlers.get(ev.directive);
+    if (!handler) return true;
+    const api = playCreateDirectiveApi(play, step, cur, nodeKey);
+    cur.pendingDirective = true;
+    try {
+      const result = await handler(ev, api);
+      ev.handled = true;
+      if (result !== undefined) {
+        ev.result = result;
+        if (result && typeof result === 'object') playApplyDirectiveResult(play, step, result);
+      }
+    } catch (err) {
+      ev.handled = true;
+      ev.error = err && err.message ? err.message : String(err);
+      playAddNote(step, 'warning', `指令 ${ev.raw || ''} 执行失败：${ev.error}`);
+      playNotify(`指令执行失败：${ev.error}`, 'warn');
+    } finally {
+      cur.pendingDirective = false;
+    }
+    return isAlive();
+  };
+  try {
+    let evIndex = 0;
+    for (let li = 0; li < lines.length; li++) {
+      if (!isAlive()) return;
+      while (evIndex < pendingEvents.length) {
+        const ev = pendingEvents[evIndex];
+        const evLine = Number.isFinite(Number(ev.lineIndex)) ? Number(ev.lineIndex) : 0;
+        if (evLine > li) break;
+        evIndex += 1;
+        if (!(await runEvent(ev))) return;
+      }
+      const line = lines[li];
+      const tokens = playLineTokenList(line);
+      if (!tokens.length) continue;
+      const hasStc = line.stc !== null && line.stc !== undefined && Number.isFinite(Number(line.stc));
+      const hasSts = line.sts !== null && line.sts !== undefined && Number.isFinite(Number(line.sts));
+      const stc = hasStc ? Math.max(0, Number(line.stc)) : PLAY_TYPE_STC_DEFAULT;
+      const sts = hasSts ? Math.max(0, Number(line.sts)) : PLAY_TYPE_STS_DEFAULT;
+      for (let ti = 0; ti < tokens.length; ti++) {
+        if (!isAlive()) return;
+        if (!session.fast && stc > 0 && ti > 0) {
+          const ok = await playWaitTyping(play, session, stc);
+          if (!ok) return;
+        }
+        if (!isAlive()) return;
+        playRevealToken(play, cur, li, tokens[ti]);
+        const sentenceEnd = playLineEndsSentence(tokens[ti]) || ti === tokens.length - 1;
+        if (sentenceEnd && sts > 0 && !session.fast) {
+          const ok = await playWaitTyping(play, session, sts);
+          if (!ok) return;
+        }
+      }
+    }
+    while (evIndex < pendingEvents.length) {
+      if (!isAlive()) return;
+      const ev = pendingEvents[evIndex];
+      evIndex += 1;
+      if (!(await runEvent(ev))) return;
+    }
+    if (!isAlive()) return;
+    session.done = true;
+    if (play.typing === session) play.typing = null;
+    if (cur.typing === session) cur.typing = null;
+    playFinalizeEnteredNode(play, nodeKey, node, step, cur, lines);
+  } finally {
+    if (session.timer) {
+      clearTimeout(session.timer);
+      session.timer = null;
+    }
+    session.wake = null;
+    if (play.typing === session) play.typing = null;
+    if (cur.typing === session) cur.typing = null;
+  }
+}
+
+function playFinalizeEnteredNode(play, nodeKey, node, step, cur, lines) {
+  if (!play || state.play !== play || !play.open || play.finished) return;
+  const computed = playComputeChoices(node, play.ctx);
+  step.choices = computed.choices;
+  const newly = playCheckAchievements(play.ctx, computed.isEnding);
+  for (const ach of newly) {
+    step.events.push({ type: 'achievement', id: ach.id, name: ach.name, auto: true });
+  }
+  step.achievements = play.ctx.achievements.slice();
+  step.variables = { ...play.ctx.vars };
+  step.items = { ...play.ctx.items };
+  step.music = play.ctx.music;
+  cur.choices = computed.choices;
+  cur.autoChoice = computed.autoChoice;
+  cur.manualChoices = computed.manualChoices;
+  cur.isEnding = computed.isEnding;
+  cur.reason = computed.reason;
+  cur.pendingDirective = false;
+  cur.typing = null;
+  if (play.typing && play.typing.cur === cur) play.typing = null;
+  playHandleEvents(step, step.events);
+  if (computed.isEnding) {
+    playFinish(computed.reason, '', { node: nodeKey, ending: true });
+    playRender({ scroll: 'bottom' });
+    return;
+  }
+  if (computed.autoChoice && !lines.length) {
+    const chosen = { index: computed.autoChoice.index, text: '', to_id: computed.autoChoice.to_id, auto: true };
+    step.chosen = chosen;
+    play.choicePath.push({
+      step: step.index,
+      node: nodeKey,
+      choice_index: chosen.index,
+      text: '',
+      to_id: chosen.to_id,
+      auto: true,
+    });
+    play.autoChain += 1;
+    if (play.autoChain > 100) {
+      playFinish('loop_guard', '自动跳转节点过多（可能形成了死循环），游玩已中断。', { node: nodeKey, ending: false });
+      playRender({ scroll: 'bottom' });
+      return;
+    }
+    playEnterNode(computed.autoChoice.to_id);
+    return;
+  }
+  play.autoChain = 0;
+  playRender({ scroll: 'bottom' });
+}
+
 function playEnterNode(nodeId) {
   const play = state.play;
   if (!play || !play.open || play.finished) return;
+  playCancelTyping(play);
   const nodeKey = String(nodeId ?? '').trim();
   const nodes = play.script?.plot?.nodes && typeof play.script.plot.nodes === 'object' ? play.script.plot.nodes : {};
   const node = nodes[nodeKey];
@@ -645,6 +1013,10 @@ function playEnterNode(nodeId) {
   let finalStyle = mainRes.style;
   if (randomText) {
     const rndRes = playProcessText(randomText.text, play.ctx, { style: mainRes.style, parameterName });
+    const lineOffset = lines.length;
+    for (const ev of rndRes.events) {
+      if (ev && Number.isFinite(Number(ev.lineIndex))) ev.lineIndex = Number(ev.lineIndex) + lineOffset;
+    }
     lines.push(...rndRes.lines);
     directives.push(...rndRes.directives);
     events.push(...rndRes.events);
@@ -661,57 +1033,30 @@ function playEnterNode(nodeId) {
   step.items = { ...play.ctx.items };
   step.music = play.ctx.music;
 
-  const computed = playComputeChoices(node, play.ctx);
-  step.choices = computed.choices;
-  const newly = playCheckAchievements(play.ctx, computed.isEnding);
-  for (const ach of newly) {
-    step.events.push({ type: 'achievement', id: ach.id, name: ach.name, auto: true });
-  }
-  step.achievements = play.ctx.achievements.slice();
-
   play.visited.push(nodeKey);
   play.steps.push(step);
-  play.current = {
+  const cur = {
     nodeId: nodeKey,
     node,
     step,
     lines,
     style: finalStyle,
-    choices: computed.choices,
-    autoChoice: computed.autoChoice,
-    manualChoices: computed.manualChoices,
-    isEnding: computed.isEnding,
-    reason: computed.reason,
+    choices: [],
+    autoChoice: null,
+    manualChoices: [],
+    isEnding: false,
+    reason: '',
+    pendingDirective: false,
+    typing: null,
+    revealed: lines.map(() => 0),
   };
-  playHandleEvents(step, step.events);
-
-  if (computed.isEnding) {
-    playFinish(computed.reason, '', { node: nodeKey, ending: true });
-    playRender({ scroll: 'bottom' });
+  play.current = cur;
+  const directiveEvents = step.events.filter(ev => ev && ev.directive && playHasDirectiveHandler(ev.directive));
+  if (!lines.length && !directiveEvents.length) {
+    playFinalizeEnteredNode(play, nodeKey, node, step, cur, lines);
     return;
   }
-  if (computed.autoChoice && !lines.length) {
-    const chosen = { index: computed.autoChoice.index, text: '', to_id: computed.autoChoice.to_id, auto: true };
-    step.chosen = chosen;
-    play.choicePath.push({
-      step: step.index,
-      node: nodeKey,
-      choice_index: chosen.index,
-      text: '',
-      to_id: chosen.to_id,
-      auto: true,
-    });
-    play.autoChain += 1;
-    if (play.autoChain > 100) {
-      playFinish('loop_guard', '自动跳转节点过多（可能形成了死循环），游玩已中断。', { node: nodeKey, ending: false });
-      playRender({ scroll: 'bottom' });
-      return;
-    }
-    playEnterNode(computed.autoChoice.to_id);
-    return;
-  }
-  play.autoChain = 0;
-  playRender({ scroll: 'top' });
+  playRunNodeSequence(play, nodeKey, node, step, cur, lines, directiveEvents);
 }
 
 function playChoose(choice, step, forceAuto = false) {
@@ -766,6 +1111,10 @@ function playRefreshAfterItemUse() {
   play.current.manualChoices = computed.manualChoices;
   play.current.isEnding = computed.isEnding;
   if (computed.isEnding) {
+    if (play.current.typing && !play.current.typing.done) {
+      playRender();
+      return;
+    }
     playFinish(computed.reason, '', { node: play.current.nodeId, ending: true });
     playRender({ scroll: 'bottom' });
     return;
@@ -877,6 +1226,7 @@ function playRender(opts = {}) {
   story.textContent = '';
   choicesHost.textContent = '';
   const cur = play.current;
+  const typing = cur && cur.typing && !cur.typing.done ? cur.typing : null;
   const style = cur?.style || { fg: null, bg: null, align: null };
   const bg = style.bg || '#121216';
   stage.style.backgroundColor = bg;
@@ -884,17 +1234,31 @@ function playRender(opts = {}) {
   stage.style.color = defaultFg;
   stage.style.setProperty('--play-fg', defaultFg);
   if (cur && Array.isArray(cur.lines)) {
-    for (const line of cur.lines) {
-      const p = el('p', { class: line.doc ? 'play-para play-para-doc' : 'play-para' }, line.text);
+    for (let li = 0; li < cur.lines.length; li++) {
+      const line = cur.lines[li];
+      const tokens = playLineTokenList(line);
+      let text = line.text;
+      if (typing) {
+        const count = Math.max(0, Math.min(tokens.length, Number(cur.revealed?.[li]) || 0));
+        if (count <= 0) continue;
+        text = tokens.slice(0, count).join('');
+      }
+      if (!text) continue;
+      const p = el('p', { class: line.doc ? 'play-para play-para-doc' : 'play-para' }, text);
+      p.dataset.playLine = String(li);
       p.style.color = line.fg || defaultFg;
       p.style.textAlign = line.align || 'left';
       story.append(p);
     }
   }
-  if (play.finished) {
+  if (typing) {
+    /* 剧情正在逐词输出，选项等输出完成后再显示 */
+  } else if (play.finished) {
     choicesHost.append(playBuildEndingCard());
   } else if (cur) {
-    if (cur.autoChoice) {
+    if (cur.pendingDirective) {
+      choicesHost.append(el('div', { class: 'play-choice play-choice-pending' }, '指令执行中…'));
+    } else if (cur.autoChoice) {
       const btn = el('button', { class: 'play-choice play-choice-auto', type: 'button' }, '继续 →');
       btn.addEventListener('click', () => playChooseAuto(cur.autoChoice, cur.step));
       choicesHost.append(btn);
@@ -947,61 +1311,67 @@ function playRenderSide() {
     }
   }));
 
-  const items = Object.entries(play.ctx.items).filter(([, count]) => Number(count) > 0);
-  host.append(makeSection('道具', items.length, body => {
-    if (!items.length) {
-      body.append(el('div', { class: 'play-side-empty' }, '还没有道具'));
-      return;
-    }
-    for (const [id, count] of items) {
-      const def = playItemDef(play.ctx, id);
-      const name = def ? (def.name || id) : id;
-      const type = def ? (def.type || '') : '';
-      const row = el('div', { class: 'play-item-row' });
-      row.append(el('span', { class: 'play-item-name', title: `${name} [${id}]` }, name));
-      if (type) row.append(el('span', { class: 'play-item-type' }, type));
-      if (Number(count) > 1 || type === '消耗品') row.append(el('span', { class: 'play-item-count' }, `×${count}`));
-      const actions = el('span', { class: 'play-item-actions' });
-      if (!play.finished && def && type === '消耗品' && Array.isArray(def.effects) && def.effects.length) {
-        const useBtn = el('button', { class: 'play-item-btn', type: 'button', title: `使用 ${name}` }, '使用');
-        useBtn.addEventListener('click', () => playUseItem(id));
-        actions.append(useBtn);
+  if (playFeatureEnabled('items')) {
+    const items = Object.entries(play.ctx.items).filter(([, count]) => Number(count) > 0);
+    host.append(makeSection('道具', items.length, body => {
+      if (!items.length) {
+        body.append(el('div', { class: 'play-side-empty' }, '还没有道具'));
+        return;
       }
-      if (def && Array.isArray(def.doc) && def.doc.length) {
-        const docBtn = el('button', { class: 'play-item-btn', type: 'button', title: `查看 ${name}` }, '查看');
-        docBtn.addEventListener('click', () => playShowDoc(id));
-        actions.append(docBtn);
+      for (const [id, count] of items) {
+        const def = playItemDef(play.ctx, id);
+        const name = def ? (def.name || id) : id;
+        const type = def ? (def.type || '') : '';
+        const row = el('div', { class: 'play-item-row' });
+        row.append(el('span', { class: 'play-item-name', title: `${name} [${id}]` }, name));
+        if (type) row.append(el('span', { class: 'play-item-type' }, type));
+        if (Number(count) > 1 || type === '消耗品') row.append(el('span', { class: 'play-item-count' }, `×${count}`));
+        const actions = el('span', { class: 'play-item-actions' });
+        if (!play.finished && def && type === '消耗品' && Array.isArray(def.effects) && def.effects.length) {
+          const useBtn = el('button', { class: 'play-item-btn', type: 'button', title: `使用 ${name}` }, '使用');
+          useBtn.addEventListener('click', () => playUseItem(id));
+          actions.append(useBtn);
+        }
+        if (def && Array.isArray(def.doc) && def.doc.length) {
+          const docBtn = el('button', { class: 'play-item-btn', type: 'button', title: `查看 ${name}` }, '查看');
+          docBtn.addEventListener('click', () => playShowDoc(id));
+          actions.append(docBtn);
+        }
+        if (actions.childNodes.length) row.append(actions);
+        body.append(row);
       }
-      if (actions.childNodes.length) row.append(actions);
-      body.append(row);
-    }
-  }));
+    }));
+  }
 
-  const achDefs = Array.isArray(play.ctx.script?.achievements?.achievements) ? play.ctx.script.achievements.achievements : [];
-  const unlocked = play.ctx.achievements.slice();
-  host.append(makeSection('成就', `${unlocked.length}/${achDefs.length}`, body => {
-    if (!unlocked.length) {
-      body.append(el('div', { class: 'play-side-empty' }, '尚未解锁成就'));
-      return;
-    }
-    for (const id of unlocked) {
-      const def = playAchievementDef(play.ctx, id);
-      body.append(el('div', { class: 'play-item-row' },
-        el('span', { class: 'play-item-name', title: def && def.desc ? def.desc : id }, def ? (def.name || id) : id),
+  if (playFeatureEnabled('achievements')) {
+    const achDefs = Array.isArray(play.ctx.script?.achievements?.achievements) ? play.ctx.script.achievements.achievements : [];
+    const unlocked = play.ctx.achievements.slice();
+    host.append(makeSection('成就', `${unlocked.length}/${achDefs.length}`, body => {
+      if (!unlocked.length) {
+        body.append(el('div', { class: 'play-side-empty' }, '尚未解锁成就'));
+        return;
+      }
+      for (const id of unlocked) {
+        const def = playAchievementDef(play.ctx, id);
+        body.append(el('div', { class: 'play-item-row' },
+          el('span', { class: 'play-item-name', title: def && def.desc ? def.desc : id }, def ? (def.name || id) : id),
+        ));
+      }
+    }));
+  }
+
+  if (playFeatureEnabled('music')) {
+    const track = play.ctx.music > 0 ? playTrackDef(play.ctx, play.ctx.music) : null;
+    const musicText = play.ctx.music > 0
+      ? (track ? (track.name || `曲目 ${play.ctx.music}`) : `曲目 ${play.ctx.music}（未定义）`)
+      : '无音乐';
+    host.append(makeSection('音乐', null, body => {
+      body.append(el('div', { class: 'play-kv' },
+        el('span', { class: 'play-kv-key' }, '当前'),
+        el('span', { class: 'play-kv-val' }, musicText),
       ));
-    }
-  }));
-
-  const track = play.ctx.music > 0 ? playTrackDef(play.ctx, play.ctx.music) : null;
-  const musicText = play.ctx.music > 0
-    ? (track ? (track.name || `曲目 ${play.ctx.music}`) : `曲目 ${play.ctx.music}（未定义）`)
-    : '无音乐';
-  host.append(makeSection('音乐', null, body => {
-    body.append(el('div', { class: 'play-kv' },
-      el('span', { class: 'play-kv-key' }, '当前'),
-      el('span', { class: 'play-kv-val' }, musicText),
-    ));
-  }));
+    }));
+  }
 
   host.append(makeSection('路径', play.visited.length, body => {
     if (!play.visited.length) {
@@ -1139,9 +1509,11 @@ function playExportData() {
 function playBegin(script, meta, startId) {
   const old = state.play;
   if (old && old.timer) clearInterval(old.timer);
+  if (old) playCancelTyping(old);
+  if (old && old.open) playEmitEvent('play/closed', { reason: 'restart', play: old });
   const overlay = $('#playOverlay');
   if (!overlay) return;
-  const musicDefault = script.music && Number.isFinite(Number(script.music.default_track))
+  const musicDefault = playFeatureEnabled('music') && script.music && Number.isFinite(Number(script.music.default_track))
     ? Number(script.music.default_track) : 0;
   state.play = {
     open: true,
@@ -1184,6 +1556,7 @@ function playBegin(script, meta, startId) {
   document.body.classList.add('play-open');
   state.play.timer = setInterval(playUpdateMeta, 1000);
   playUpdateMeta();
+  playEmitEvent('play/started', { play: state.play });
   playEnterNode(startId);
 }
 
@@ -1247,7 +1620,9 @@ function playClose() {
   const play = state.play;
   if (!play) return;
   try { if (state.modalOpen) closeModal(); } catch (_) { /* ignore */ }
+  playCancelTyping(play);
   if (play.timer) clearInterval(play.timer);
+  playEmitEvent('play/closed', { reason: 'close', play });
   state.play = null;
   const overlay = $('#playOverlay');
   if (overlay) overlay.classList.add('hidden');
@@ -1277,6 +1652,10 @@ function playAdvanceKey() {
   const play = state.play;
   if (!play || play.finished || !play.current) return;
   const cur = play.current;
+  if (cur.typing && !cur.typing.done) {
+    playSkipTyping(play);
+    return;
+  }
   if (cur.autoChoice) {
     playChooseAuto(cur.autoChoice, cur.step);
     return;
@@ -1304,6 +1683,11 @@ function playHandleKeydown(event) {
       event.preventDefault();
       closeModal();
     }
+    event.stopPropagation();
+    return;
+  }
+  if (play.current && play.current.pendingDirective) {
+    if (event.key !== 'Escape') event.preventDefault();
     event.stopPropagation();
     return;
   }

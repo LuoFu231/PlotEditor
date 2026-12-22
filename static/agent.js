@@ -385,7 +385,7 @@ const AGENT_SYSTEM_PROMPT = [
   '- #(cls) 清屏、#(fbk) 回溯、#(doc,b) / #(doc,e) 开始 / 结束文档显示模式（把接下来的行标成文档段落；参数是 b 或 e，不是道具 id）',
   '- #(get,道具id) 获得道具、#(ach,成就id) 解锁成就、#(msc,曲目编号) 切换背景音乐（0 = 停止音乐）',
   '- #(clk,整数) 轮回表盘转动（正数顺时针、负数逆时针、0 直接显示）或 #(clk,c) 收起表盘',
-  '- 不要写 #(sgm,…) 小游戏指令（编辑器不支持）。',
+  '- #(sgm,小游戏id,参数…) 进入玩家在顶栏「小游戏」里自定义的 HTML 小游戏（仅在玩家已创建对应 id 时使用）。',
   '',
   '条件 condition（选项、随机正文、效果上的可选条件；空条件恒真）：',
   '- 顶层可用 ||、&& 与括号组合；原子形式只有两种：',
@@ -484,10 +484,15 @@ function agentIsConfigured(cfg = agentLoadConfig()) {
 }
 
 function agentSystemPrompt(cfg = agentLoadConfig()) {
-  let base = AGENT_SYSTEM_PROMPT;
-  if (agentMcpState.tools.length) {
-    const servers = [...new Set(agentMcpState.tools.map(t => t.serverName))].join('、');
-    base += `\n\nMCP 扩展工具：当前已连接 MCP 服务器（${servers}），它们的工具名以 mcp__ 开头，调用方式与内置工具相同。读写当前脚本仍优先使用内置工具；MCP 工具用于文件、搜索或其他外部服务。调用前确认参数，失败时阅读错误并调整。`;
+  let base = '';
+  if (typeof window !== 'undefined' && window.PlotKernel && typeof window.PlotKernel.hasService === 'function' && window.PlotKernel.hasService('prompts')) {
+    base = window.PlotKernel.getService('prompts').render();
+  } else {
+    base = AGENT_SYSTEM_PROMPT;
+    if (agentMcpState.tools.length) {
+      const servers = [...new Set(agentMcpState.tools.map(t => t.serverName))].join('、');
+      base += `\n\nMCP 扩展工具：当前已连接 MCP 服务器（${servers}），它们的工具名以 mcp__ 开头，调用方式与内置工具相同。读写当前脚本仍优先使用内置工具；MCP 工具用于文件、搜索或其他外部服务。调用前确认参数，失败时阅读错误并调整。`;
+    }
   }
   const rules = String((cfg && cfg.rules) || '').trim();
   if (!rules) return base;
@@ -497,11 +502,20 @@ function agentSystemPrompt(cfg = agentLoadConfig()) {
 let agentToolsTokensCache = null;
 let agentToolsTokensEpoch = -1;
 function agentToolsTokens() {
-  if (agentToolsTokensCache === null || agentToolsTokensEpoch !== agentMcpState.epoch) {
+  const kernelEpoch = (typeof window !== 'undefined' && window.PlotKernel) ? window.PlotKernel.toolEpoch : 0;
+  const epochKey = `${agentMcpState.epoch}:${kernelEpoch}`;
+  if (agentToolsTokensCache === null || agentToolsTokensEpoch !== epochKey) {
     agentToolsTokensCache = agentEstimateTokens(agentAllTools());
-    agentToolsTokensEpoch = agentMcpState.epoch;
+    agentToolsTokensEpoch = epochKey;
   }
   return agentToolsTokensCache;
+}
+
+function agentKernelTool(name) {
+  if (typeof window === 'undefined' || !window.PlotKernel || typeof window.PlotKernel.hasService !== 'function') return null;
+  if (!window.PlotKernel.hasService('tools')) return null;
+  const svc = window.PlotKernel.getService('tools');
+  return svc && typeof svc.get === 'function' ? svc.get(name) : null;
 }
 
 /* ------------------------------------------------------------------ UI */
@@ -2286,6 +2300,12 @@ function agentToolValidateScript() {
 async function agentExecuteTool(name, args, signal) {
   agentBlurActive();
   const a = args && typeof args === 'object' ? args : {};
+  if (typeof window !== 'undefined' && window.PlotKernel && typeof window.PlotKernel.hasService === 'function' && window.PlotKernel.hasService('tools')) {
+    const tools = window.PlotKernel.getService('tools');
+    if (tools && typeof tools.has === 'function' && tools.has(name)) {
+      return await tools.call(name, a, signal);
+    }
+  }
   const mcp = agentMcpState.toolByName.get(name);
   if (mcp) {
     const res = await agentMcpCallTool(mcp, a, signal);
@@ -2460,7 +2480,8 @@ function agentSummarizeArgs(name, args) {
   if (['delete_item', 'delete_achievement', 'delete_music_track'].includes(name)) {
     return args.id !== undefined && args.id !== '' ? String(args.id) : '';
   }
-  if (agentMcpState.toolByName.has(name)) {
+  const kernelTool = agentKernelTool(name);
+  if (agentMcpState.toolByName.has(name) || (kernelTool && kernelTool.source && kernelTool.source !== 'builtin:editor-tools')) {
     const parts = [];
     for (const [k, v] of Object.entries(args)) {
       if (parts.length >= 3) break;
@@ -2965,7 +2986,8 @@ async function agentRunTurn(userText) {
       for (const tc of toolCalls) {
         if (controller.signal.aborted) return;
         const name = tc.name;
-        const label = AGENT_TOOL_LABELS[name] || agentMcpLabelFor(name) || name || '工具';
+        const kernelTool = agentKernelTool(name);
+        const label = AGENT_TOOL_LABELS[name] || agentMcpLabelFor(name) || (kernelTool && kernelTool.label) || name || '工具';
         agentSetStatus(`执行工具：${label}…`);
         let args = {};
         let argError = '';
@@ -2999,7 +3021,7 @@ async function agentRunTurn(userText) {
         }
         entry.pending = false;
         entry.ok = ok;
-        const mutating = AGENT_MUTATING_TOOLS.includes(name);
+        const mutating = AGENT_MUTATING_TOOLS.includes(name) || Boolean(agentKernelTool(name) && agentKernelTool(name).mutating);
         if (mutating || name === 'validate_script') {
           const validation = agentValidationSnapshot(false);
           entry.validation = validation;
