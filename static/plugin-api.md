@@ -90,6 +90,8 @@ function apply(ctx, config) {
 
 插件记录可带 `dependencies: ["core:tools", "my_base"]`。加载时会先递归加载依赖；依赖不存在、被禁用、成环或加载失败时，本插件加载失败并进入 `error` 状态。
 
+`create_plugin` / `update_plugin` 创建或更新的插件默认禁用，并带 `pendingEnable: true`（向用户发出启用请求）；插件管理面板会显示「待启用（Agent 请求）」，必须由用户手动审查并启用后才会加载。插件访问未就绪的服务时不会抛错，而是在插件日志中记录一条警告（每个服务只记一次），可用插件管理面板的「日志」或 `get_plugin_logs` 查看。
+
 ---
 
 ## 3. `ctx` 接口
@@ -102,7 +104,7 @@ function apply(ctx, config) {
 | `ctx.apiVersion` | 插件 API 版本（当前 `1.0.0`） |
 | `ctx.kernel` | 插件内核实例（`PlotKernel`） |
 | `ctx.config` | 插件记录的 `config` 对象 |
-| `ctx.log(...args)` | 带 `[plugin:<id>]` 前缀的日志 |
+| `ctx.log(...args)` / `ctx.warn(...args)` / `ctx.error(...args)` | 带 `[plugin:<id>]` 前缀的日志；同时写入插件级环形缓冲区（每个插件保留最近 200 条），可在插件管理面板「日志」、`ctx.plugins.getLogs(id)` 或 Agent 的 `get_plugin_logs` 工具中查看 |
 | `ctx.effect(fn)` | 注册清理函数，卸载时执行；返回立即执行并清理的 dispose 函数 |
 | `ctx.provide(name, value, { override? })` | 提供服务；同名服务默认报错，传 `override: true` 可替换并在卸载时恢复旧值 |
 | `ctx.has(name)` / `ctx.get(name)` / `ctx.require(name)` | 查询 / 获取服务；`require` 在缺少服务时抛错 |
@@ -116,10 +118,10 @@ function apply(ctx, config) {
 | `ctx.prompts` | 提示词注册表服务 |
 | `ctx.commands` | 命令注册表服务 |
 | `ctx.ui` | 界面服务（`registerPanel` 自动记录） |
-| `ctx.editor` | 编辑器服务 |
+| `ctx.editor` | 编辑器服务（需要 `core:editor` 依赖） |
 | `ctx.mcp` | MCP 客户端服务 |
 | `ctx.agent` | 内置 Agent 服务 |
-| `ctx.plugins` | 插件管理器服务（可读写插件清单、调用命令） |
+| `ctx.plugins` | 插件管理器服务（可读写插件清单、读取插件日志、调用命令） |
 | `ctx.play` | 网页游玩运行时服务（需要 `core:play` 依赖） |
 | `ctx.minigames` | 小游戏服务（需要 `builtin:minigames` 依赖） |
 | `ctx.items` | 道具服务（需要 `builtin:items` 依赖） |
@@ -229,8 +231,9 @@ ctx.registerCommand({
 编辑器服务把当前脚本暴露为稳定 API：
 
 - **只读**：`isReady()`、`getScriptInfo()`、`getData()`、`getNodes()`、`getNode(id)`、`getVariableMeta()`、`getIssues()`、`getSelection()`、`getScripts()`、`getValidation()`、`validate()`
+- **运行时动态变量**：`declareDynamicVars(names)`（声明由插件在运行期写入的变量，校验器不会把它们误报为「只读未写」；插件卸载 / 重载时自动释放）、`releaseDynamicVars(owner?)`、`getDynamicVars()`
 - **节点与变量**：`createNode(args)`、`updateNode(args)`、`deleteNode(id)`、`renameNode(id, newId)`、`setStartNode(id)`、`updateVariable(name, patch)`
-- **界面与脚本**：`selectNode(id)`、`fitView()`、`save()`、`reload()`、`listScripts()`、`createScript(opts)`、`openScript(id)`
+- **界面与脚本**：`selectNode(id)`、`fitView()`、`save()`、`reload()`、`listScripts()`、`createScript(opts)`、`openScript(id)`、`renameScript(id, name)`
 - **工具函数 `ctx.editor.utils`**：`conditionSyntaxError(expr)`、`splitPassageToLines(text, mode, maxLen)`、`linesToPairs(lines, tokenize)`、`combinedRawText(textArray)`、`uniqueNodeId(base)`
 
 `getScriptInfo().dirty` 只反映脚本数据本身是否修改；道具 / 音乐 / 成就的脏状态由对应功能插件的 `dirty()` 提供。节点 / 变量写操作与内置 Agent 工具共用同一套实现（会记录撤销历史并触发校验）。编辑器尚未加载完成时调用会抛 `编辑器尚未初始化`。
@@ -278,6 +281,7 @@ MCP 工具会被 `core:mcp` 自动注册到统一 `tools` 注册表（`source` �
 | `importPlugins(payload, { overwrite? })` | 导入插件并保存为禁用状态，不执行代码；返回 `{ ok, results }` |
 | `setEnabled(id, enabled)` | 启用 / 禁用插件；返回 `{ ok, plugin, error }` |
 | `reload(id, patch?)` / `reloadAll()` | 重载指定插件 / 全部可重载插件 |
+| `getLogs(id)` / `clearLogs(id)` | 读取 / 清空指定插件的日志缓冲（`{ time, level, message }` 数组） |
 | `readApiDoc()` | 读取本文档（失败时返回内嵌摘要） |
 
 ### 4.10 `play`（核心插件 `core:play`）
@@ -336,7 +340,7 @@ MCP 工具会被 `core:mcp` 自动注册到统一 `tools` 注册表（`source` �
 | `commands/changed` | 命令增删 | `{}` |
 | `ui/panels-changed` | 面板增删 | `{}` |
 | `mcp/updated` | MCP 工具列表变化 | `{}` |
-| `editor/collect-issues` | 编辑器校验中，插件可追加自定义问题 | `{ issues, push(severity, nodeId, section, message, extra?) }` |
+| `editor/collect-issues` | 编辑器校验中，插件可追加或抑制自定义问题 | `{ issues, push(severity, nodeId, section, message, extra?), suppress(predicate), remove(predicate) }` |
 | `editor/validated` | 编辑器校验完成 | `{ issues }` |
 | `agent/collect-script` | Agent 读取脚本（`get_script`）时，功能插件向结果追加资源数据 | `{ data, summary }`，可写 `data.items` 等并 `summary.push('N 个…')` |
 | `play/started` | 网页游玩开始 | `{ play }` |
@@ -345,13 +349,15 @@ MCP 工具会被 `core:mcp` 自动注册到统一 `tools` 注册表（`source` �
 `editor/collect-issues` 示例（自定义校验规则）：
 
 ```js
-ctx.on('editor/collect-issues', ({ push }) => {
+ctx.on('editor/collect-issues', ({ push, suppress }) => {
   for (const [id, node] of Object.entries(ctx.editor.getNodes())) {
 	const text = ctx.editor.utils.combinedRawText(node.text || []);
 	if (text.length > 800) {
 	  push('warning', id, 'text', '正文超过 800 字，建议拆成多段或分页。');
 	}
   }
+  // 插件自己的指令如果会被内置校验误报，可以合法地抑制掉
+  // suppress(issue => issue.nodeId === 'my_node' && issue.message.includes('未知指令 #(mycmd'));
 });
 ```
 
@@ -586,8 +592,8 @@ ctx.registerCommand({
 - `HTML 页面代码`：完整 HTML 页面，保存在浏览器本地，运行时通过 iframe `srcdoc` 加载；页面读取 `window.__PLOT_MINIGAME_PARAMS__`（`URLSearchParams`）或改写后的 `location.search` 获取 `embedded`、`game`、`session`、`theme`、`preview`、`args`、`arg0`…。
 - `页面地址`（可选）：填写后改用该 URL 加载（忽略 HTML 代码），适合放在 `static/games/` 或同源的独立页面。
 - `别名` / `标签` / `宽度` / `高度` / `说明`：用于列表展示与 `#(sgm,别名)` 查找。
-- `参数`（可选）：逗号分隔的参数名列表。声明后，剧情正文里编辑 `#(sgm,…)` 时才会显示对应的参数输入框；未声明且指令本身没有参数时不显示参数控件。
-- 结果变量设置：`winVar`（默认 `is_game_{key}_win`）、`scoreVar`（默认 `minigame_{key}_score`）、`argWinVar`（可选）与 `variables`（JSON 对象，结果字段路径 → 剧情变量名映射）。在编辑器里填写 id 后，这些字段里的 `{key}` 会自动填成该 id 的安全变量名（如 `my-game` → `my_game`）；留空使用默认值。
+- `参数`（可选）：逗号分隔的参数名列表。声明后，剧情正文里编辑 `#(sgm,…)` 时才会显示对应的参数输入框；未声明且指令本身没有参数时不显示参数控件。参数名只能包含字母、数字、下划线且不能以数字开头（如 `difficulty_mode`），参数值只能包含字母、数字、下划线（如 `hard_mode`）；不能使用连字符或空格。
+- 结果变量设置：`winVar`（默认 `is_game_{key}_win`）、`scoreVar`（默认 `minigame_{key}_score`）、`argWinVar`（可选）与 `variables`（JSON 对象，结果字段路径 → 剧情变量名映射）。在编辑器里填写 id 后，这些字段里的 `{key}` 会自动填成该 id 的安全变量名（如 `my-game` → `my_game`）；留空使用默认值。模板占位符支持 `{key}`、`{id}`、`{sgm}`、`{arg0}`… 以及声明的参数名（如 `{difficulty_mode}`）；结果变量名只能包含字母、数字、下划线且不能以数字开头，不能包含连字符。
 
 ### 12.3 清单与页面
 
@@ -609,7 +615,7 @@ ctx.registerCommand({
 }
 ```
 
-- 清单里的 `winVar` / `scoreVar` / `variables` 仍支持模板占位符 `{key}`（指令第一个参数）、`{id}`（游戏 id）、`{arg0}` 等；通过编辑器保存的自定义小游戏会直接把 `{key}` 填成当前 id 的变量名。
+- 清单里的 `winVar` / `scoreVar` / `variables` 仍支持模板占位符 `{key}`（指令第一个参数）、`{id}`（游戏 id）、`{arg0}` 以及声明的参数名（如 `{difficulty_mode}`）；结果变量名只能包含字母、数字、下划线且不能以数字开头；通过编辑器保存的自定义小游戏会直接把 `{key}` 填成当前 id 的变量名。
 - 每个小游戏页面读取 URL 参数 `embedded`、`game`、`session`、`theme`、`preview`、`args`、`arg0`…。
 - 清单条目与本地自定义小游戏 id 重复时，自定义小游戏会被跳过。
 
@@ -663,11 +669,11 @@ const off = ctx.play.registerDirectiveHandler('sgm', async (event, api) => {
 ctx.effect(() => off());
 ```
 
-插件注册的处理器优先于 `builtin:minigames` 的默认 `sgm` 处理；请只在自己要接管的指令名上注册。
+插件注册的处理器优先于 `builtin:minigames` 的默认 `sgm` 处理；请只在自己要接管的指令名上注册。通过 `ctx.play.registerDirectiveHandler(name, handler)` 注册的自定义指令名会被编辑器校验器自动识别为已知指令，网页游玩运行时也会把 `#(name,args…)` 分发给对应处理器；若处理器在运行时未注册（例如插件被禁用），游玩事件日志会给出「没有已启用的处理器」警告。
 
 ### 12.7 工具与校验
 
-- 工具：`list_minigames`、`insert_minigame_directive`、`reload_minigames`。
+- 工具：`list_minigames`、`get_minigame`、`get_minigame_template`、`create_minigame`、`update_minigame`、`delete_minigame`、`insert_minigame_directive`、`reload_minigames`。`list_minigames` 返回 `description`、`params`、`directive` 模板、`resultVars`、`argMapping`（指令参数会作为 `arg0/arg1…` 传入并按 `params` 顺序映射到同名变量）与 `htmlSize`；`get_minigame` 返回完整定义（含 HTML）；`get_minigame_template` 返回带 ready / 计分 / result 提交示例的 HTML 模板；`create_minigame` / `update_minigame` 直接保存自定义小游戏（可写完整 HTML）；`update_minigame` / `delete_minigame` 只能修改或删除自定义小游戏，清单 / 插件注册的小游戏不可改。小游戏的结果变量会通过 `ctx.editor.declareDynamicVars` 自动声明，避免校验器把它们误报为未赋值变量。
 - 命令：`minigames.catalog`（打开小游戏管理）、`minigames.reload`（重载清单与本地自定义小游戏）。
 - 校验：`editor/collect-issues` 会扫描节点正文与随机正文里的 `#(sgm,…)`，引用了不存在的小游戏时给出 warning。
 - 提示词段：`minigames`（order 70）会把当前可用小游戏列表追加到内置 Agent 的系统提示词。

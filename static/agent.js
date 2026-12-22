@@ -32,6 +32,10 @@ const AGENT_PROTOCOL_LABELS = {
 };
 
 const AGENT_TOOL_LABELS = {
+  list_scripts: '列出脚本',
+  create_script: '新建脚本',
+  open_script: '打开脚本',
+  rename_script: '重命名脚本',
   get_script: '读取脚本',
   validate_script: '校验脚本',
   create_node: '创建节点',
@@ -49,13 +53,22 @@ const AGENT_TOOL_LABELS = {
   create_music_track: '创建曲目',
   update_music_track: '更新曲目',
   delete_music_track: '删除曲目',
+  list_minigames: '列出小游戏',
+  get_minigame: '读取小游戏',
+  create_minigame: '创建小游戏',
+  update_minigame: '更新小游戏',
+  delete_minigame: '删除小游戏',
+  insert_minigame_directive: '插入小游戏指令',
+  reload_minigames: '重载小游戏清单',
 };
 
 const AGENT_MUTATING_TOOLS = [
+  'create_script', 'rename_script',
   'create_node', 'update_node', 'delete_node', 'rename_node', 'set_start_node', 'update_variable',
   'create_item', 'update_item', 'delete_item',
   'create_achievement', 'update_achievement', 'delete_achievement',
   'create_music_track', 'update_music_track', 'delete_music_track',
+  'create_minigame', 'update_minigame', 'delete_minigame', 'insert_minigame_directive',
 ];
 
 const AGENT_EFFECT_OPS = ['set', 'add', 'sub', 'toggle', 'get'];
@@ -79,7 +92,7 @@ const AGENT_EFFECT_SCHEMA = {
   type: 'object',
   properties: {
     op: { type: 'string', enum: AGENT_EFFECT_OPS, description: 'set 赋值 / add 增加（数字相加或字符串追加）/ sub 减少（数字相减）/ toggle 布尔取反；额外 op（如道具插件的 get）见对应功能插件提示词' },
-    key: { type: 'string', description: '变量名；功能插件扩展 op 时填对应资源 id' },
+    key: { type: 'string', description: '变量名（只能包含字母、数字、下划线，且不能以数字开头）；功能插件扩展 op 时填对应资源 id' },
     value: { description: 'set 必填（数字 / 布尔 / 字符串），add 填数字或字符串，sub 填数字；toggle 和 get 不需要 value' },
     condition: { type: 'string', description: '可选，满足条件才执行。语法同选项 condition' },
   },
@@ -96,6 +109,62 @@ const AGENT_RANDOM_SCHEMA = {
 };
 
 const AGENT_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'list_scripts',
+      description: '列出编辑器里的所有脚本（id、名称、节点数、更新时间）以及当前打开的脚本。需要查看、切换或重命名脚本时先调用。',
+      parameters: {
+        type: 'object',
+        properties: {},
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'create_script',
+      description: '新建一个脚本并打开它。example=false 创建空白脚本（默认）；example=true 复制内置示例脚本。',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '脚本名称（必填）' },
+          example: { type: 'boolean', description: '可选，true = 复制内置示例脚本；默认 false = 空白脚本' },
+        },
+        required: ['name'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'open_script',
+      description: '切换并打开一个已有脚本；之后所有工具都读写这个脚本。',
+      parameters: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: '脚本 id（来自 list_scripts）' },
+        },
+        required: ['id'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'rename_script',
+      description: '修改脚本名称（脚本 id 不变）。省略 id 时重命名当前脚本。',
+      parameters: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: '脚本 id；省略 = 当前脚本' },
+          name: { type: 'string', description: '新名称（必填）' },
+        },
+        required: ['name'],
+      },
+    },
+  },
   {
     type: 'function',
     function: {
@@ -123,7 +192,7 @@ const AGENT_TOOLS = [
           choices: { type: 'array', items: AGENT_CHOICE_SCHEMA, description: '选项列表；没有可用出口的节点会被当作结局' },
           effects: { type: 'array', items: AGENT_EFFECT_SCHEMA, description: '进入该节点时执行的效果' },
           random_texts: { type: 'array', items: AGENT_RANDOM_SCHEMA, description: '随机正文候选（抽中后追加在主正文后面）' },
-          parameter: { type: 'string', description: '可选，节点 parameter 变量名（正文里单独写单词 parameter 占位，并在 effects 里给同名变量赋值）' },
+          parameter: { type: 'string', description: '可选，节点变量占位（parameter）变量名（只能包含字母、数字、下划线，且不能以数字开头；正文里写单词 parameter 作为占位，并在 effects 里给同名变量赋值）' },
           hide_bar: { type: 'boolean', description: '可选，是否隐藏底栏' },
           set_start: { type: 'boolean', description: '是否设为脚本起点' },
         },
@@ -143,7 +212,7 @@ const AGENT_TOOLS = [
           choices: { type: 'array', items: AGENT_CHOICE_SCHEMA, description: '新的选项列表（整体替换；[] 清空）' },
           effects: { type: 'array', items: AGENT_EFFECT_SCHEMA, description: '新的效果列表（整体替换；[] 清空）' },
           random_texts: { type: 'array', items: AGENT_RANDOM_SCHEMA, description: '新的随机正文列表（整体替换；[] 清空）' },
-          parameter: { type: 'string', description: '节点 parameter 变量名；传空字符串清除' },
+          parameter: { type: 'string', description: '节点变量占位（parameter）变量名（只能包含字母、数字、下划线，且不能以数字开头）；传空字符串清除' },
           hide_bar: { type: 'boolean', description: '是否隐藏底栏；传 false 清除' },
           set_start: { type: 'boolean', description: '传 true 把该节点设为起点' },
         },
@@ -194,13 +263,13 @@ const AGENT_TOOLS = [
     type: 'function',
     function: {
       name: 'update_variable',
-      description: '更新变量管理里的变量说明与初始值（只保存在工作区，不写入 plot.json）。变量必须已经在节点的条件 / 效果 / parameter 中使用；传空字符串清除对应字段。',
+      description: '更新变量管理里的变量说明与初始值备注（只保存在工作区，不写入 plot.json）。initial 只是备注，不参与运行期赋值；变量必须已经在节点的条件 / 效果 / parameter 中使用；传空字符串清除对应字段。',
       parameters: {
         type: 'object',
         properties: {
-          name: { type: 'string', description: '变量名（必填）' },
+          name: { type: 'string', description: '变量名（必填，只能包含字母、数字、下划线，且不能以数字开头）' },
           description: { type: 'string', description: '变量说明；传空字符串清除' },
-          initial: { type: 'string', description: '初始值 / 默认值备注；传空字符串清除' },
+          initial: { type: 'string', description: '初始值备注（只保存到工作区，不参与运行期赋值）；传空字符串清除' },
         },
         required: ['name'],
       },
@@ -368,12 +437,12 @@ const AGENT_SYSTEM_PROMPT = [
   '',
   '工作方式：',
   '1. 用户限制优先级最高：用户在本对话中提出的限制，以及「设置 → 用户限制 / 自定义规则」里填写的内容，必须全程严格遵守（例如限定节点 id 前缀、禁止删除或改动某些内容、只改指定部分、字数 / 语言 / 风格要求等）。若限制与默认做法冲突，以用户限制为准；若无法在限制内完成，先说明冲突并询问用户，不得擅自绕过。',
-  '2. 你可以管理整个编辑器的全部内容：节点（创建 / 更新 / 删除 / 重命名 / 设为起点）、变量说明与初始值，以及运行校验；当前启用的功能插件还会提供道具、成就、曲目等资源工具，请按当前工具列表和对应插件的提示词使用；所有修改都必须通过工具完成。',
+  '2. 你可以管理整个编辑器的全部内容：脚本（列出 / 新建 / 打开 / 重命名）、节点（创建 / 更新 / 删除 / 重命名 / 设为起点）、变量说明与初始值备注，以及运行校验；当前启用的功能插件还会提供道具、成就、曲目、小游戏等资源工具，请按当前工具列表和对应插件的提示词使用；所有修改都必须通过工具完成。',
   '3. 开始编辑前先调用 get_script 查看当前脚本（节点、变量、校验问题，以及已启用功能插件提供的资源数据），不要臆造已有 id。若脚本为空，直接从 create_node 开始。',
   '4. 通过工具完成编辑，不要输出 JSON 代码块或工具调用文本；完成后用简短的中文总结你做了什么（可用 Markdown 列表 / 加粗 / 代码块）。玩家只是聊天或提问时直接回答，不必调用工具。',
   '5. 节点 id 用英文小写字母、数字、下划线（如 station_start、bell_1、ending_leave），不要重复使用已有 id；功能插件资源的 id 规则见对应插件提示词。',
   '6. 正文 text 只写纯文本（不要写拼音、单引号分词或成对数组），程序会自动分词并生成拼音。每段 1–3 句，自然、有画面感。',
-  '7. 新建用 create_*，修改已有内容用 update_*，删除用 delete_*，改节点 id 用 rename_node；只改用户要求的部分，保留其余设定。',
+  '7. 新建用 create_*，修改已有内容用 update_*，删除用 delete_*，改节点 id 用 rename_node，改脚本名称用 rename_script；只改用户要求的部分，保留其余设定。',
   '8. 每个工具调用完成一个明确的小步骤；能并行创建多个节点时就一次返回多个工具调用，减少来回。',
   '9. 工具返回的 validation / issues 是脚本校验结果。只要出现 errors，必须继续用工具修复，直到 validate_script 返回 0 个错误；修复后简短说明改了什么。',
   '10. 如果工具返回 ok:false，阅读 error 并修正参数后重试，不要原样重复失败调用。',
@@ -387,7 +456,7 @@ const AGENT_SYSTEM_PROMPT = [
   '',
   '条件 condition（选项、随机正文、效果上的可选条件；空条件恒真）：',
   '- 顶层可用 ||、&& 与括号组合；原子形式默认是：',
-  '  a) 变量 比较符 值：比较符为 ==、!=、>=、<=、>、<，值写数字 / 布尔 true|false / 字符串；如 coins >= 2、flag == false、name == "阿明"。',
+  '  a) 变量 比较符 值：比较符为 ==、!=、>=、<=、>、<，值写数字 / 布尔 true|false / 字符串；如 coins >= 2、flag == false、name == "阿明"。变量名只能包含字母、数字、下划线，且不能以数字开头（如 is_game_my_game_win），不能使用连字符或空格。',
   '  b) 当前启用的功能插件可能提供额外条件函数（见对应插件的提示词段）。',
   '- 不支持 !flag 或单独变量名；否定布尔变量请写 flag == false 或 flag != true。',
   '',
@@ -397,13 +466,13 @@ const AGENT_SYSTEM_PROMPT = [
   '- 每条效果可带 condition，满足条件才执行。',
   '',
   '节点字段：',
-  '- text：主正文（多行用换行分隔）；parameter：在正文里单独写单词 parameter 作为占位，并在 effects 里给同名变量赋值；hide_bar：隐藏底栏。',
+  '- text：主正文（多行用换行分隔）；parameter：变量占位（界面显示为图形令牌），在正文里单独写单词 parameter 作为占位，并在 effects 里给同名变量赋值，变量占位也可以不设置变量；hide_bar：隐藏底栏。',
   '- 节点 id 需要改时用 rename_node（会同步更新所有选项、起点与布局），不要删了重建。',
   '- random_texts：随机正文候选（{text, condition?}）；满足条件（或无条件）的候选随机抽一条，追加在主正文后面播放。',
   '- choices：选项（{text, to_id, condition?}）。text 非空 = 玩家可点的按钮；text 留空且 to_id 非空 = 自动出口（有正文时显示「继续」，没有正文时自动跳转）；to_id 留空 = 占位空行。条件不成立的选项不会出现；如果没有任何可用出口，节点会被当作结局。to_id 必须是已存在或同一轮会创建的节点 id。',
   '',
   '变量：',
-  '- 变量由节点条件 / 效果 / parameter 自动推导，不能单独新增或删除；用 update_variable 设置变量管理里的说明与初始值（只保存在工作区，不写入 plot.json）。',
+  '- 变量由节点条件 / 效果 / parameter 自动推导，不能单独新增或删除；用 update_variable 设置变量管理里的说明与初始值备注（只保存在工作区，不写入 plot.json；initial 不参与运行期赋值）。',
 ].join('\n');
 
 const agentState = {
@@ -1630,6 +1699,9 @@ function agentNormalizeEffects(list) {
     if (!AGENT_EFFECT_OPS.includes(op)) throw new Error(`effects[${i}].op 无效：${op}（支持 set/add/sub/toggle/get）`);
     const key = String(raw.key ?? '').trim();
     if (!key) throw new Error(`effects[${i}].key 不能为空`);
+    if (op !== 'get' && !isValidVarName(key)) {
+      throw new Error(`effects[${i}].key 变量名「${key}」不合法：只能包含字母、数字、下划线，且不能以数字开头`);
+    }
     const eff = { op, key };
     if (op === 'get') {
       if (agentFeatureEnabled('items') && !hasItemDefinition(key)) {
@@ -1679,7 +1751,13 @@ async function agentPrepareNodeFields(args, existing) {
   if (args.choices !== undefined) fields.choices = agentNormalizeChoices(args.choices);
   if (args.effects !== undefined) fields.effects = agentNormalizeEffects(args.effects);
   if (args.random_texts !== undefined) fields.random_texts = await agentNormalizeRandomTexts(args.random_texts);
-  if (args.parameter !== undefined) fields.parameter = String(args.parameter ?? '').trim();
+  if (args.parameter !== undefined) {
+    const parameter = String(args.parameter ?? '').trim();
+    if (parameter && !isValidVarName(parameter)) {
+      throw new Error('parameter 变量名不合法：只能包含字母、数字、下划线，且不能以数字开头');
+    }
+    fields.parameter = parameter;
+  }
   if (args.hide_bar !== undefined) fields.hide_bar = args.hide_bar === null ? false : Boolean(args.hide_bar);
   return fields;
 }
@@ -1837,7 +1915,7 @@ function agentToolSetStartNode(args) {
 function agentToolUpdateVariable(args) {
   const name = String(args.name ?? '').trim();
   if (!name) throw new Error('变量名不能为空');
-  if (/\s/.test(name)) throw new Error('变量名不能包含空白字符');
+  if (!isValidVarName(name)) throw new Error('变量名只能包含字母、数字、下划线，且不能以数字开头');
   let analyze;
   try { analyze = analyzeVariables(); } catch (e) { analyze = null; }
   if (!analyze || !analyze.byName.has(name)) {
@@ -1855,7 +1933,7 @@ function agentToolUpdateVariable(args) {
     const initial = String(args.initial ?? '').trim();
     if (initial) next.initial = initial;
     else delete next.initial;
-    changed.push(initial ? '初始值' : '清除初始值');
+    changed.push(initial ? '初始值备注' : '清除初始值备注');
   }
   if (!changed.length) throw new Error('没有提供任何要修改的字段（description / initial）');
   agentBlurActive();
@@ -2208,6 +2286,77 @@ function agentVariableSummary() {
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+async function agentToolListScripts() {
+  const info = await listScripts();
+  const scripts = Array.isArray(info && info.scripts) ? info.scripts : [];
+  const active = (info && info.active) || (state && state.currentScriptId) || null;
+  const activeMeta = scripts.find(s => s.id === active);
+  const activeName = activeMeta ? activeMeta.name : (active ? (state.scriptName || active) : '');
+  return {
+    result: { ok: true, active, active_name: activeName || '', scripts },
+    summary: scripts.length
+      ? `共 ${scripts.length} 个脚本${activeName ? `，当前「${activeName}」` : ''}`
+      : '还没有脚本',
+  };
+}
+
+async function agentToolCreateScript(args = {}) {
+  const name = String(args.name == null ? '' : args.name).trim();
+  if (!name) throw new Error('脚本名称不能为空');
+  const example = args.example === true;
+  if (state.loaded) {
+    try { await saveWorkspaceNow(); } catch (e) { /* ignore */ }
+    try { if (typeof saveActiveTabSnapshot === 'function') saveActiveTabSnapshot(); } catch (e) { /* ignore */ }
+  } else if (typeof cancelScheduledWorkspaceSave === 'function') {
+    cancelScheduledWorkspaceSave();
+  }
+  try { if (typeof agentSaveConversation === 'function') agentSaveConversation(); } catch (e) { /* ignore */ }
+  const id = await createScript({ name, example });
+  await openCreatedScriptTab(id, name);
+  if (typeof agentCurrentChatKey === 'function') agentState.chatKey = agentCurrentChatKey();
+  return {
+    result: { ok: true, script: { id, name }, active: id, example },
+    summary: `已新建并打开脚本「${name}」（${id}）`,
+  };
+}
+
+async function agentToolOpenScript(args = {}) {
+  const id = String(args.id == null ? '' : args.id).trim();
+  if (!id) throw new Error('缺少脚本 id');
+  const info = await listScripts();
+  const scripts = Array.isArray(info && info.scripts) ? info.scripts : [];
+  state.scripts = scripts;
+  const target = scripts.find(s => s.id === id);
+  if (!target) throw new Error(`脚本「${id}」不存在；请先用 list_scripts 查看现有脚本`);
+  if (state.currentScriptId === id) {
+    return {
+      result: { ok: true, active: id, script: target, already_open: true },
+      summary: `脚本「${target.name || id}」已经打开`,
+    };
+  }
+  try { if (typeof agentSaveConversation === 'function') agentSaveConversation(); } catch (e) { /* ignore */ }
+  await openScriptTab(id, { name: target.name });
+  if (typeof agentCurrentChatKey === 'function') agentState.chatKey = agentCurrentChatKey();
+  return {
+    result: { ok: true, active: id, script: target, node_count: target.nodeCount ?? 0 },
+    summary: `已打开脚本「${state.scriptName || target.name || id}」`,
+  };
+}
+
+async function agentToolRenameScript(args = {}) {
+  const id = String(args.id == null ? '' : args.id).trim() || (state && state.currentScriptId) || '';
+  if (!id) throw new Error('缺少脚本 id（当前也没有打开的脚本）');
+  const name = String(args.name == null ? '' : args.name).trim();
+  if (!name) throw new Error('脚本名称不能为空');
+  const oldMeta = (state.scripts || []).find(s => s.id === id);
+  const oldName = oldMeta ? oldMeta.name : (state.currentScriptId === id ? state.scriptName : id);
+  await renameScript(id, name);
+  return {
+    result: { ok: true, script: { id, name }, old_name: oldName || id },
+    summary: `脚本已重命名：${oldName || id} → ${name}`,
+  };
+}
+
 function agentToolGetScript(args = {}) {
   const allNodes = {};
   for (const [id, node] of Object.entries(state.data.nodes || {})) {
@@ -2241,6 +2390,8 @@ function agentToolGetScript(args = {}) {
     node_ids: allIds,
     nodes: {},
     variables: agentVariableSummary(),
+    layout: JSON.parse(JSON.stringify(state.layout || {})),
+    collapsed_nodes: [...(state.collapsedNodes || [])],
     issues,
   };
   const collectPayload = { data: result, summary: [] };
@@ -2328,6 +2479,10 @@ async function agentExecuteTool(name, args, signal) {
     };
   }
   switch (name) {
+    case 'list_scripts': return await agentToolListScripts();
+    case 'create_script': return await agentToolCreateScript(a);
+    case 'open_script': return await agentToolOpenScript(a);
+    case 'rename_script': return await agentToolRenameScript(a);
     case 'get_script': return agentToolGetScript(a);
     case 'validate_script': return agentToolValidateScript();
     case 'create_node': return await agentToolCreateNode(a);
@@ -2345,6 +2500,14 @@ async function agentExecuteTool(name, args, signal) {
     case 'create_music_track': return agentToolCreateMusicTrack(a);
     case 'update_music_track': return agentToolUpdateMusicTrack(a);
     case 'delete_music_track': return agentToolDeleteMusicTrack(a);
+    case 'list_minigames':
+    case 'get_minigame':
+    case 'create_minigame':
+    case 'update_minigame':
+    case 'delete_minigame':
+    case 'insert_minigame_directive':
+    case 'reload_minigames':
+      throw new Error(`工具不可用：${name}（小游戏插件未启用或未加载）`);
     default: throw new Error(`未知工具：${name}`);
   }
 }
@@ -2461,13 +2624,22 @@ function agentSummarizeArgs(name, args) {
     if (Array.isArray(args.node_ids) && args.node_ids.length) return `当前脚本 · ${args.node_ids.length} 个指定节点`;
     return '当前脚本';
   }
+  if (name === 'rename_script') {
+    return [args.id ? String(args.id) : '', args.name ? String(args.name) : ''].filter(Boolean).join(' → ');
+  }
+  if (name === 'open_script') {
+    return args.id ? String(args.id) : '';
+  }
+  if (name === 'create_script') {
+    return [args.name ? String(args.name) : '', args.example ? '示例' : '空白'].filter(Boolean).join(' · ');
+  }
   if (name === 'rename_node') {
     return `${args.id || ''} → ${args.new_id ?? args.newId ?? args.to ?? ''}`.trim();
   }
   if (name === 'update_variable') {
     const parts = [args.name ? String(args.name) : ''].filter(Boolean);
     if (args.description !== undefined) parts.push('说明');
-    if (args.initial !== undefined) parts.push('初始值');
+    if (args.initial !== undefined) parts.push('初始值备注');
     return parts.join(' · ');
   }
   if (['create_node', 'update_node', 'delete_node', 'set_start_node'].includes(name)) {
@@ -2488,8 +2660,19 @@ function agentSummarizeArgs(name, args) {
     if (args.name) parts.push(String(args.name));
     return parts.join(' · ');
   }
-  if (['delete_item', 'delete_achievement', 'delete_music_track'].includes(name)) {
+  if (['delete_item', 'delete_achievement', 'delete_music_track', 'delete_minigame'].includes(name)) {
     return args.id !== undefined && args.id !== '' ? String(args.id) : '';
+  }
+  if (name === 'get_minigame') {
+    return args.id !== undefined && args.id !== '' ? String(args.id) : '';
+  }
+  if (['create_minigame', 'update_minigame'].includes(name)) {
+    const parts = [];
+    if (args.id) parts.push(String(args.id));
+    if (args.name) parts.push(String(args.name));
+    if (args.html) parts.push('HTML');
+    if (args.url) parts.push(String(args.url));
+    return parts.join(' · ');
   }
   const kernelTool = agentKernelTool(name);
   if (agentMcpState.toolByName.has(name) || (kernelTool && kernelTool.source && kernelTool.source !== 'builtin:editor-tools')) {

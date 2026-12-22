@@ -1622,6 +1622,14 @@ body.dock-dragging { user-select: none; cursor: grabbing; }
 .dir-chip.tone-sgm, .dir-chip.tone-get { background: var(--vs-success-bg); color: var(--vs-success); }
 .dir-chip.tone-ach { background: var(--vs-warning-bg); color: var(--vs-warning); }
 .dir-chip.tone-unknown, .dir-chip.tone-event { background: var(--vs-warning-bg); color: var(--vs-warning); }
+.dir-chip.tone-param { background: var(--vs-accent-bg); color: var(--vs-accent-hover); }
+.dir-chip.tone-param.is-unset { border-color: var(--vs-border-strong); color: var(--vs-text-3); }
+
+.param-picker { padding: 6px; gap: 5px; width: 240px; }
+.param-picker-input { width: 100%; height: var(--vs-h-sm); padding: 0 7px; font: 12px var(--vs-input-font); }
+.param-picker-hint { color: var(--vs-text-3); font-size: 10.5px; line-height: 1.35; white-space: normal; }
+.param-picker-clear { min-height: 26px; font-size: 12px; }
+.hash-menu { min-width: 180px; }
 
 .directive-bar { display: flex; gap: 4px; flex-wrap: wrap; margin: 4px 0 7px; align-items: center; }
 .directive-bar select { width: auto; height: var(--vs-h-sm); padding: 0 6px; font-size: 11px; }

@@ -64,8 +64,53 @@
     return Math.max(min, Math.min(max, Math.round(n)));
   }
 
+  const VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
   function sanitizeVarName(value) {
-    return String(value == null ? '' : value).trim().replace(/[^A-Za-z0-9_]/g, '_') || 'minigame';
+    let name = String(value == null ? '' : value).trim().replace(/[^A-Za-z0-9_]/g, '_') || 'minigame';
+    if (/^[0-9]/.test(name)) name = `_${name}`;
+    return name;
+  }
+
+  function isValidVarName(value) {
+    return VAR_NAME_RE.test(String(value == null ? '' : value).trim());
+  }
+
+  function normalizeResultVarName(value) {
+    const name = String(value == null ? '' : value).trim();
+    if (!name) return '';
+    return isValidVarName(name) ? name : sanitizeVarName(name);
+  }
+
+  function validateParamNames(params, label = '参数名') {
+    for (const raw of params || []) {
+      const name = String(raw == null ? '' : raw).trim();
+      if (!isValidVarName(name)) {
+        throw new Error(`${label}「${name}」不合法：只能包含字母、数字、下划线，且不能以数字开头`);
+      }
+    }
+  }
+
+  function validateVarTemplate(tpl, label, params = []) {
+    const raw = String(tpl == null ? '' : tpl).trim();
+    if (!raw) return '';
+    const allowed = new Set(['key', 'id', 'sgm', ...(params || [])]);
+    const placeholder = /\{([^{}]*)\}/g;
+    let match;
+    while ((match = placeholder.exec(raw))) {
+      const token = match[1];
+      if (!/^[A-Za-z0-9_]+$/.test(token)) {
+        throw new Error(`${label} 的占位符「{${token}}」不合法：只能包含字母、数字、下划线`);
+      }
+      if (!/^arg\d+$/.test(token) && !allowed.has(token)) {
+        throw new Error(`${label} 使用了未声明的占位符「{${token}}」`);
+      }
+    }
+    const literal = raw.replace(/\{[^{}]*\}/g, '');
+    if (!/^[A-Za-z0-9_]*$/.test(literal)) {
+      throw new Error(`${label} 只能包含字母、数字、下划线和占位符`);
+    }
+    return raw;
   }
 
   function expandTemplate(tpl, vars) {
@@ -129,10 +174,15 @@
     const rawParams = Array.isArray(raw.params)
       ? raw.params
       : String(raw.params == null ? '' : raw.params).split(/[,，]/);
-    const params = rawParams
+    const paramCandidates = rawParams
       .map(v => String(v == null ? '' : v).trim())
-      .filter(Boolean)
+      .filter(Boolean);
+    const params = paramCandidates
+      .filter(isValidVarName)
       .filter((v, i, a) => a.indexOf(v) === i);
+    if (paramCandidates.some(v => !isValidVarName(v))) {
+      console.warn('[minigames] 已忽略不合法的参数名（只能包含字母、数字、下划线，且不能以数字开头）：', paramCandidates.filter(v => !isValidVarName(v)));
+    }
     const file = String(raw.url || raw.file || `${id}.html`).trim();
     let url = '';
     if (forcedUrl) {
@@ -195,27 +245,33 @@
     const params = list.slice(1);
     const argVars = { id: sanitizeVarName(game.id), key: keyVar, sgm: keyVar };
     params.forEach((v, i) => { argVars[`arg${i}`] = v; });
+    (Array.isArray(game.params) ? game.params : []).forEach((name, i) => {
+      const paramName = String(name == null ? '' : name).trim();
+      if (isValidVarName(paramName) && !Object.prototype.hasOwnProperty.call(argVars, paramName)) {
+        argVars[paramName] = params[i] === undefined ? '' : params[i];
+      }
+    });
     const vars = {};
     const win = Boolean(result && result.win);
-    const winVar = game.winVar ? expandTemplate(game.winVar, argVars) : `is_game_${keyVar}_win`;
+    const winVar = normalizeResultVarName(game.winVar ? expandTemplate(game.winVar, argVars) : `is_game_${keyVar}_win`);
     if (winVar) vars[winVar] = win;
     if (game.argWinVar && params.length && params[0] !== '') {
-      const argWinVar = expandTemplate(game.argWinVar, argVars);
+      const argWinVar = normalizeResultVarName(expandTemplate(game.argWinVar, argVars));
       if (argWinVar) vars[argWinVar] = win;
     }
     if (game.scoreVar && result && result.score !== undefined && result.score !== null && result.score !== '') {
-      const scoreVar = expandTemplate(game.scoreVar, argVars);
+      const scoreVar = normalizeResultVarName(expandTemplate(game.scoreVar, argVars));
       if (scoreVar) vars[scoreVar] = result.score;
     }
     for (const [rawKey, path] of Object.entries(game.variables || {})) {
-      const keyName = expandTemplate(rawKey, argVars);
+      const keyName = normalizeResultVarName(expandTemplate(rawKey, argVars));
       if (!keyName) continue;
       const value = getPath(result, path);
       if (value !== undefined) vars[keyName] = value;
     }
     if (result && result.variables && typeof result.variables === 'object' && !Array.isArray(result.variables)) {
       for (const [k, v] of Object.entries(result.variables)) {
-        const name = String(k || '').trim();
+        const name = normalizeResultVarName(k);
         if (name) vars[name] = v;
       }
     }
@@ -295,10 +351,57 @@
         return allGames().find(g => g.id.toLowerCase() === k || g.aliases.some(a => a.toLowerCase() === k)) || null;
       };
 
+      const resultVarNamesForGame = (g) => {
+        const keyVar = sanitizeVarName(g.id);
+        const argVars = { id: keyVar, key: keyVar, sgm: keyVar };
+        (g.params || []).forEach((name, i) => {
+          argVars[`arg${i}`] = name;
+          if (isValidVarName(name)) argVars[name] = name;
+        });
+        const out = [];
+        const add = (raw) => {
+          if (!raw) return;
+          const name = normalizeResultVarName(expandTemplate(String(raw), argVars));
+          if (name && !out.includes(name)) out.push(name);
+        };
+        add(g.winVar || `is_game_${keyVar}_win`);
+        add(g.scoreVar || `minigame_${keyVar}_score`);
+        add(g.argWinVar || '');
+        for (const rawKey of Object.keys(g.variables || {})) add(rawKey);
+        return out;
+      };
+
+      const declareDynamicVars = () => {
+        if (!ctx.editor || typeof ctx.editor.declareDynamicVars !== 'function') return [];
+        const names = [];
+        for (const g of allGames()) {
+          for (const name of resultVarNamesForGame(g)) {
+            if (!names.includes(name)) names.push(name);
+          }
+        }
+        try {
+          if (typeof ctx.editor.releaseDynamicVars === 'function') ctx.editor.releaseDynamicVars();
+          return ctx.editor.declareDynamicVars(names);
+        } catch (e) {
+          return [];
+        }
+      };
+
       const listGames = () => allGames().map(g => {
         const copy = { ...g, aliases: g.aliases.slice(), tags: g.tags.slice(), variables: { ...g.variables } };
         delete copy.html;
         copy.inline = Boolean(g.html);
+        copy.custom = g.source === 'custom';
+        copy.editable = g.source === 'custom';
+        copy.directive = formatDirective(g.id, g.params.map(() => '<参数>'));
+        copy.resultVars = {
+          winVar: g.winVar || `is_game_${sanitizeVarName(g.id)}_win`,
+          scoreVar: g.scoreVar || `minigame_${sanitizeVarName(g.id)}_score`,
+          argWinVar: g.argWinVar || '',
+          variables: { ...g.variables },
+        };
+        copy.argMapping = '指令参数按顺序传入 arg0、arg1…，并按 params 顺序映射到同名变量';
+        copy.htmlSize = typeof g.html === 'string' ? g.html.length : 0;
         return copy;
       });
 
@@ -326,6 +429,7 @@
           seen.add(lower);
           customGames.push(entry);
         }
+        declareDynamicVars();
       };
 
       const loadManifest = (force = false) => {
@@ -579,7 +683,13 @@
         if (!id) throw new Error('缺少节点 id');
         const node = ctx.editor.getNode(id);
         if (!node) throw new Error(`节点「${id}」不存在`);
-        const directive = formatDirective(key, params);
+        const cleanParams = Array.isArray(params) ? params.map(v => String(v == null ? '' : v).trim()) : [];
+        for (const value of cleanParams) {
+          if (!/^[A-Za-z0-9_]+$/.test(value)) {
+            throw new Error(`小游戏参数「${value}」不合法：只能包含字母、数字、下划线`);
+          }
+        }
+        const directive = formatDirective(key, cleanParams);
         const utils = ctx.editor.utils || {};
         const raw = typeof utils.combinedRawText === 'function' ? utils.combinedRawText(node.text || []) : '';
         const lines = raw ? raw.split(/\r?\n/) : [];
@@ -619,6 +729,17 @@
         .filter(Boolean)
         .filter((v, i, a) => a.indexOf(v) === i);
 
+      const validateGameDefFields = (def, params) => {
+        validateParamNames(params, '参数名');
+        validateVarTemplate(String(def.winVar || '').trim(), '通关变量 winVar', params);
+        validateVarTemplate(String(def.scoreVar || '').trim(), '得分变量 scoreVar', params);
+        validateVarTemplate(String(def.argWinVar || '').trim(), '参数通关变量 argWinVar', params);
+        const variables = def.variables && typeof def.variables === 'object' && !Array.isArray(def.variables) ? def.variables : {};
+        for (const name of Object.keys(variables)) {
+          validateVarTemplate(name, '结果变量映射的变量名', params);
+        }
+      };
+
       const saveCustomGame = (def) => {
         if (!def || typeof def !== 'object') throw new Error('小游戏定义必须是对象');
         const id = String(def.id || '').trim();
@@ -635,7 +756,8 @@
         }
         const aliases = Array.isArray(def.aliases) ? def.aliases : parseListInput(def.aliases);
         const tags = Array.isArray(def.tags) ? def.tags : parseListInput(def.tags);
-        const params = Array.isArray(def.params) ? def.params : parseListInput(def.params);
+        const params = Array.isArray(def.params) ? def.params.map(v => String(v == null ? '' : v).trim()).filter(Boolean).filter((v, i, a) => a.indexOf(v) === i) : parseListInput(def.params);
+        validateGameDefFields(def, params);
         const record = {
           id,
           name: String(def.name || id).trim() || id,
@@ -708,7 +830,7 @@
         const heightInput = el('input', { type: 'number', min: '240', max: '1600', value: String(existingDef && existingDef.height ? existingDef.height : 660) });
         const descInput = el('input', { type: 'text', placeholder: '一句话说明（可选）', value: existingDef ? String(existingDef.description || '') : '' });
         const aliasesInput = el('input', { type: 'text', placeholder: '用逗号分隔，如 1, 翻牌', value: existingDef && Array.isArray(existingDef.aliases) ? existingDef.aliases.join(', ') : '' });
-        const paramsInput = el('input', { type: 'text', placeholder: '可选，逗号分隔，如 难度, 模式', value: existingDef && Array.isArray(existingDef.params) ? existingDef.params.join(', ') : '' });
+        const paramsInput = el('input', { type: 'text', placeholder: '可选，逗号分隔，如 difficulty_mode, mode', value: existingDef && Array.isArray(existingDef.params) ? existingDef.params.join(', ') : '' });
         const tagsInput = el('input', { type: 'text', placeholder: '用逗号分隔，如 解谜, 休闲', value: existingDef && Array.isArray(existingDef.tags) ? existingDef.tags.join(', ') : '' });
         const urlInput = el('input', { type: 'text', placeholder: '留空则使用下面的 HTML 代码', value: existingDef ? String(existingDef.url || '') : '' });
         const htmlInput = el('textarea', { class: 'minigame-html-input', spellcheck: 'false', placeholder: '粘贴完整 HTML 页面代码' });
@@ -784,7 +906,7 @@
           el('div', { class: 'minigame-editor-note' },
             '小游戏会保存在浏览器本地，可在网页游玩中用 #(sgm,<id>,<参数…>) 进入。页面通过 postMessage 与编辑器通信；结束时发送 ',
             el('code', null, '{ source: "plot-minigame", type: "result", session, result: { win: true, score: 100 } }'),
-            '。通关变量 / 得分变量里的 {key} 会自动填成小游戏 id 对应的变量名（如 my-game → my_game）；留空使用默认值。'),
+            '。通关变量 / 得分变量里的 {key} 会自动填成小游戏 id 对应的变量名（如 my-game → my_game）；模板还支持 {id}、{sgm}、{arg0}… 与声明的参数名（如 {difficulty_mode}）；参数名和结果变量名只能包含字母、数字、下划线，且不能以数字开头；留空使用默认值。'),
           el('div', { class: 'minigame-editor-grid' },
             field('小游戏 id', idInput),
             field('显示名称', nameInput),
@@ -792,7 +914,7 @@
             field('宽度（像素）', widthInput),
             field('高度（像素）', heightInput),
             field('别名（逗号分隔）', aliasesInput),
-            field('参数（可选，逗号分隔；声明后剧情里才显示参数输入）', paramsInput, true),
+            field('参数（可选，逗号分隔；仅限字母、数字、下划线；声明后剧情里才显示参数输入）', paramsInput, true),
             field('标签（逗号分隔）', tagsInput),
             field('说明', descInput, true),
             field('页面地址（可选；填写后忽略下面的 HTML 代码）', urlInput, true),
@@ -1047,17 +1169,282 @@
 
       const unregisterSgmHandler = ctx.play.registerDirectiveHandler('sgm', runSgmHandler);
 
+      const customDefOf = (game) => {
+        if (!game || game.source !== 'custom') return null;
+        const lower = String(game.id || '').toLowerCase();
+        return readCustomDefs().find(d => String(d.id || '').trim().toLowerCase() === lower) || null;
+      };
+
+      const gameDetail = (game) => {
+        const raw = customDefOf(game);
+        const html = typeof game.html === 'string' && game.html ? game.html : (raw && typeof raw.html === 'string' ? raw.html : '');
+        const url = typeof game.url === 'string' ? game.url : '';
+        return {
+          id: game.id,
+          name: game.name,
+          description: game.description,
+          version: game.version,
+          width: game.width,
+          height: game.height,
+          aliases: game.aliases.slice(),
+          params: game.params.slice(),
+          tags: game.tags.slice(),
+          winVar: game.winVar,
+          scoreVar: game.scoreVar,
+          argWinVar: game.argWinVar,
+          variables: { ...game.variables },
+          url,
+          html,
+          htmlSize: html.length,
+          source: game.source,
+          custom: game.source === 'custom',
+          editable: game.source === 'custom',
+          directive: formatDirective(game.id, game.params.map(() => '<参数>')),
+          argMapping: '指令参数按顺序传入 arg0、arg1…，并按 params 顺序映射到同名变量',
+          resultVars: {
+            winVar: game.winVar || `is_game_${sanitizeVarName(game.id)}_win`,
+            scoreVar: game.scoreVar || `minigame_${sanitizeVarName(game.id)}_score`,
+            argWinVar: game.argWinVar || '',
+            variables: { ...game.variables },
+          },
+        };
+      };
+
+      const gameSummary = (game) => ({
+        id: game.id,
+        name: game.name,
+        description: game.description,
+        params: game.params.slice(),
+        aliases: game.aliases.slice(),
+        source: game.source,
+        custom: game.source === 'custom',
+        editable: game.source === 'custom',
+        inline: Boolean(game.html),
+        url: game.url || '',
+        winVar: game.winVar || `is_game_${sanitizeVarName(game.id)}_win`,
+        scoreVar: game.scoreVar || `minigame_${sanitizeVarName(game.id)}_score`,
+        argWinVar: game.argWinVar || '',
+        variables: { ...game.variables },
+        directive: formatDirective(game.id, game.params.map(() => '<参数>')),
+        argMapping: '指令参数按顺序传入 arg0、arg1…，并按 params 顺序映射到同名变量',
+        resultVars: {
+          winVar: game.winVar || `is_game_${sanitizeVarName(game.id)}_win`,
+          scoreVar: game.scoreVar || `minigame_${sanitizeVarName(game.id)}_score`,
+          argWinVar: game.argWinVar || '',
+          variables: { ...game.variables },
+        },
+        htmlSize: typeof game.html === 'string' ? game.html.length : 0,
+      });
+
+      const pickDefFields = (args) => {
+        const out = {};
+        const keys = ['id', 'name', 'description', 'version', 'width', 'height', 'aliases', 'params', 'tags', 'winVar', 'scoreVar', 'argWinVar', 'variables', 'url', 'html'];
+        for (const key of keys) {
+          if (args && Object.prototype.hasOwnProperty.call(args, key) && args[key] !== undefined) out[key] = args[key];
+        }
+        for (const key of ['aliases', 'params', 'tags']) {
+          if (Array.isArray(out[key])) out[key] = out[key].map(v => String(v == null ? '' : v).trim()).filter(Boolean);
+          else if (out[key] !== undefined) out[key] = String(out[key] == null ? '' : out[key]);
+        }
+        if (typeof out.variables === 'string') {
+          try { out.variables = JSON.parse(out.variables); } catch (e) { throw new Error('variables 必须是 JSON 对象'); }
+        }
+        if (out.variables !== undefined && (!out.variables || typeof out.variables !== 'object' || Array.isArray(out.variables))) {
+          throw new Error('variables 必须是 JSON 对象（变量名 → 结果字段路径）');
+        }
+        return out;
+      };
+
       ctx.registerTool({
         name: 'list_minigames',
         label: '列出小游戏',
-        description: '列出 PlotEditor 中可用的玩家自定义 HTML 小游戏（id、别名、说明、指令、结果变量）。',
+        description: '列出 PlotEditor 中可用的 HTML 小游戏（id、别名、说明、参数、指令模板、结果变量、参数映射、来源、是否可编辑、HTML 大小）。description 为空或 params 为空说明创建时没有填写，可用 get_minigame 读取完整 HTML。',
         parameters: { type: 'object', properties: {}, required: [] },
         handler: async () => {
           await loadManifest(false);
           const list = listGames();
           return {
             summary: `共 ${list.length} 个小游戏`,
-            result: { ok: true, manifestUrl, loadError, games: list },
+            result: {
+              ok: true,
+              manifestUrl,
+              loadError,
+              argMapping: '指令 #(sgm,<id>,<参数…>) 的参数按顺序传入 arg0、arg1…，并按 params 顺序映射到同名变量；参数值只能包含字母、数字、下划线。',
+              hint: 'description / params 为空的条目通常是创建时未填写；用 get_minigame 读取完整定义与 HTML。',
+              games: list,
+            },
+          };
+        },
+      });
+
+      ctx.registerTool({
+        name: 'get_minigame',
+        label: '读取小游戏',
+        description: '读取单个小游戏的完整定义：基本信息、参数、结果变量设置、页面地址与完整 HTML 代码。修改前先调用。',
+        parameters: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: '小游戏 id 或别名' },
+          },
+          required: ['id'],
+        },
+        handler: async (args) => {
+          await loadManifest(false);
+          const key = String(args && args.id || '').trim();
+          if (!key) throw new Error('缺少小游戏 id');
+          const game = resolveGame(key);
+          if (!game) {
+            const available = listGames().map(g => g.id).join(' / ') || '（还没有小游戏）';
+            throw new Error(`未找到小游戏「${key}」；可用：${available}`);
+          }
+          return {
+            summary: `小游戏 ${game.id}「${game.name}」`,
+            result: { ok: true, game: gameDetail(game) },
+          };
+        },
+      });
+
+      ctx.registerTool({
+        name: 'get_minigame_template',
+        label: '读取小游戏模板',
+        description: '返回可直接用作 create_minigame html 的 HTML 模板（含 ready、通关计分与 result 提交示例）及 postMessage 协议说明。',
+        parameters: { type: 'object', properties: {}, required: [] },
+        handler: async () => ({
+          summary: '小游戏 HTML 模板',
+          result: {
+            ok: true,
+            template: MINIGAME_TEMPLATE,
+            protocol: '页面通过 window.parent.postMessage({ source: "plot-minigame", session, type: "ready" | "progress" | "cancel" | "result", result: { win, score, variables } }, "*") 与编辑器通信；session 从 window.__PLOT_MINIGAME_PARAMS__ 或 location.search 读取。',
+            argMapping: '指令 #(sgm,<id>,<参数…>) 的参数按顺序传入 arg0、arg1…，并按 params 顺序映射到同名变量；参数值只能包含字母、数字、下划线。',
+          },
+        }),
+      });
+
+      ctx.registerTool({
+        name: 'create_minigame',
+        label: '创建小游戏',
+        description: '创建并保存一个自定义 HTML 小游戏（浏览器本地保存）。必须提供 html 或 url 之一；请同时填写 description 和 params，避免列表里出现空壳条目。指令 #(sgm,<id>,<参数…>) 的参数会按顺序作为 arg0、arg1… 传给页面，并按 params 顺序映射到同名变量；参数值只能包含字母、数字、下划线。页面通过 postMessage({ source: "plot-minigame", type: "ready" | "progress" | "cancel" | "result", session, result }) 与编辑器通信；结果 result 可含 win / score / variables。参数名和结果变量名只能包含字母、数字、下划线，且不能以数字开头。',
+        parameters: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: '小游戏 id：字母、数字、点、下划线、连字符（1–64 位，不能以符号开头，不能与已有游戏重复）' },
+            name: { type: 'string', description: '显示名称' },
+            description: { type: 'string', description: '一句话说明' },
+            version: { type: 'string', description: '版本号，默认 1.0.0' },
+            width: { type: 'integer', description: '页面宽度像素（320–2400），默认 960' },
+            height: { type: 'integer', description: '页面高度像素（240–1600），默认 660' },
+            aliases: { type: 'array', items: { type: 'string' }, description: '别名列表，可在 #(sgm,…) 里代替 id' },
+            params: { type: 'array', items: { type: 'string' }, description: '参数名列表（只能包含字母、数字、下划线，且不能以数字开头），声明后指令编辑器会显示对应输入框' },
+            tags: { type: 'array', items: { type: 'string' }, description: '标签列表' },
+            winVar: { type: 'string', description: '通关变量名，默认 is_game_{key}_win；支持 {key} {id} {arg0}…' },
+            scoreVar: { type: 'string', description: '得分变量名，默认 minigame_{key}_score；支持模板占位符' },
+            argWinVar: { type: 'string', description: '按第一个参数区分的通关变量名，如 is_game_{key}_{arg0}_win；支持模板占位符' },
+            variables: { type: 'object', additionalProperties: { type: 'string' }, description: '结果字段映射：变量名 → result 字段路径，如 {"minigame_{key}_moves": "moves"}' },
+            url: { type: 'string', description: '页面地址（与 html 二选一；填写 url 时忽略 html）' },
+            html: { type: 'string', description: '完整 HTML 页面代码（与 url 二选一）。可用 window.__PLOT_MINIGAME_PARAMS__ 或 new URLSearchParams(location.search) 读取 session、args、arg0…' },
+          },
+          required: ['id'],
+        },
+        mutating: true,
+        handler: async (args) => {
+          await loadManifest(false);
+          const id = String(args && args.id || '').trim();
+          if (!id) throw new Error('缺少小游戏 id');
+          if (resolveGame(id)) throw new Error(`小游戏 id 已存在：${id}；修改请用 update_minigame`);
+          const def = pickDefFields(args);
+          const url = String(def.url || '').trim();
+          const html = typeof def.html === 'string' ? def.html : '';
+          if (!url && !html.trim()) throw new Error('创建小游戏需要提供 html 或 url 之一');
+          const saved = saveCustomGame(def);
+          return {
+            summary: `已创建小游戏 ${saved.id}「${saved.name}」`,
+            result: { ok: true, game: gameSummary(saved), directive: formatDirective(saved.id, []) },
+          };
+        },
+      });
+
+      ctx.registerTool({
+        name: 'update_minigame',
+        label: '更新小游戏',
+        description: '修改一个已有的自定义小游戏；只修改传入的字段，其余保留。可改名称、说明、尺寸、别名、参数、标签、结果变量设置、url 或完整 HTML。清单 / 插件注册的小游戏不可修改。',
+        parameters: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: '要修改的自定义小游戏 id' },
+            name: { type: 'string', description: '新的显示名称' },
+            description: { type: 'string', description: '新的一句话说明' },
+            version: { type: 'string', description: '新版本号' },
+            width: { type: 'integer', description: '新的页面宽度像素（320–2400）' },
+            height: { type: 'integer', description: '新的页面高度像素（240–1600）' },
+            aliases: { type: 'array', items: { type: 'string' }, description: '新的别名列表（整体替换）' },
+            params: { type: 'array', items: { type: 'string' }, description: '新的参数名列表（整体替换，只能包含字母、数字、下划线，且不能以数字开头）' },
+            tags: { type: 'array', items: { type: 'string' }, description: '新的标签列表（整体替换）' },
+            winVar: { type: 'string', description: '新的通关变量名模板' },
+            scoreVar: { type: 'string', description: '新的得分变量名模板' },
+            argWinVar: { type: 'string', description: '新的参数通关变量名模板' },
+            variables: { type: 'object', additionalProperties: { type: 'string' }, description: '新的结果字段映射（整体替换；传 {} 清空）' },
+            url: { type: 'string', description: '新的页面地址（会清掉内嵌 HTML）' },
+            html: { type: 'string', description: '新的完整 HTML 页面代码（会清掉 url）' },
+          },
+          required: ['id'],
+        },
+        mutating: true,
+        handler: async (args) => {
+          await loadManifest(false);
+          const key = String(args && args.id || '').trim();
+          if (!key) throw new Error('缺少小游戏 id');
+          const game = resolveGame(key);
+          if (!game) {
+            const available = listGames().map(g => g.id).join(' / ') || '（还没有小游戏）';
+            throw new Error(`未找到小游戏「${key}」；可用：${available}`);
+          }
+          if (game.source !== 'custom') {
+            throw new Error(`小游戏「${game.id}」来自${sourceLabel(game.source)}，不能通过 update_minigame 修改`);
+          }
+          const raw = customDefOf(game);
+          if (!raw) throw new Error(`未找到自定义小游戏定义：${game.id}`);
+          const def = { ...raw, id: game.id };
+          const patch = pickDefFields(args);
+          delete patch.id;
+          for (const [field, value] of Object.entries(patch)) {
+            if (value === undefined) continue;
+            def[field] = value;
+          }
+          if (patch.html !== undefined && String(patch.html).trim()) delete def.url;
+          if (patch.url !== undefined && String(patch.url).trim()) delete def.html;
+          const saved = saveCustomGame(def);
+          return {
+            summary: `已更新小游戏 ${saved.id}「${saved.name}」`,
+            result: { ok: true, game: gameSummary(saved), directive: formatDirective(saved.id, []) },
+          };
+        },
+      });
+
+      ctx.registerTool({
+        name: 'delete_minigame',
+        label: '删除小游戏',
+        description: '删除一个自定义小游戏（浏览器本地保存）。清单 / 插件注册的小游戏不可删除；删除前应确认用户明确要求。',
+        parameters: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: '要删除的自定义小游戏 id 或别名' },
+          },
+          required: ['id'],
+        },
+        mutating: true,
+        handler: async (args) => {
+          await loadManifest(false);
+          const key = String(args && args.id || '').trim();
+          if (!key) throw new Error('缺少小游戏 id');
+          const game = resolveGame(key);
+          if (game && game.source !== 'custom') {
+            throw new Error(`小游戏「${game.id}」来自${sourceLabel(game.source)}，不能删除`);
+          }
+          const id = game ? game.id : key;
+          deleteCustomGame(id);
+          return {
+            summary: `已删除小游戏 ${id}`,
+            result: { ok: true, id, remaining: listGames().length },
           };
         },
       });
@@ -1065,13 +1452,13 @@
       ctx.registerTool({
         name: 'insert_minigame_directive',
         label: '插入小游戏指令',
-        description: '在指定节点正文末尾或开头插入 #(sgm,<游戏id>,<参数…>) 指令；参数会作为 arg0/arg1… 传给小游戏页面。',
+        description: '在指定节点正文末尾或开头插入 #(sgm,<游戏id>,<参数…>) 指令；参数会作为 arg0/arg1… 传给小游戏页面，参数值只能包含字母、数字、下划线。',
         parameters: {
           type: 'object',
           properties: {
             node_id: { type: 'string', description: '目标节点 id' },
             game: { type: 'string', description: '小游戏 id 或别名，如 my-game' },
-            args: { type: 'array', items: { type: 'string' }, description: '可选参数列表，如 ["0"]' },
+            args: { type: 'array', items: { type: 'string' }, description: '可选参数列表，每项只能包含字母、数字、下划线，如 ["hard_mode"]' },
             position: { type: 'string', enum: ['end', 'start'], description: '插入位置，默认 end' },
           },
           required: ['node_id', 'game'],
@@ -1120,9 +1507,11 @@
           return [
             'HTML 小游戏（builtin:minigames）：在剧情节点正文里写 #(sgm,<游戏id>,<参数…>) 即可在网页游玩时进入玩家自定义的 HTML 小游戏；小游戏结束后自动把结果写入剧情变量并继续当前节点。',
             '可用小游戏（玩家在顶栏「小游戏」里创建，或来自 static/games/manifest.json）：',
-            ...(lines.length ? lines : ['（还没有小游戏；请先让玩家在顶栏「小游戏」里创建）']),
-            '结果变量约定：默认写入 is_game_<key>_win（布尔）与 minigame_<key>_score；自定义小游戏可在「结果变量设置」里配置更多映射。',
-            '常用工具：list_minigames、insert_minigame_directive、reload_minigames。自定义小游戏是浏览器本地保存的 HTML 页面，通过 postMessage 与编辑器通信。',
+            ...(lines.length ? lines : ['（还没有小游戏；你可以用 create_minigame 直接创建）']),
+            '结果变量约定：默认写入 is_game_<key>_win（布尔）与 minigame_<key>_score；自定义小游戏可在「结果变量设置」里配置更多映射。参数名和变量名只能包含字母、数字、下划线（参数名不能以数字开头，如 mode、difficulty_mode），不能使用连字符；#(sgm,id,参数…) 里的参数值也只能包含字母、数字、下划线。',
+            '常用工具：list_minigames、get_minigame、get_minigame_template、create_minigame、update_minigame、delete_minigame、insert_minigame_directive、reload_minigames。',
+            '写自定义小游戏：create_minigame 必须提供 html 或 url；可先用 get_minigame_template 取可用 HTML 模板（含 ready、计分和 result 提交示例），或 get_minigame 参考已有小游戏。HTML 页面里用 window.__PLOT_MINIGAME_PARAMS__ 或 new URLSearchParams(location.search) 读取 session / args / arg0…；用 window.parent.postMessage({ source: "plot-minigame", session, type: "ready" | "progress" | "cancel" | "result", result: { win: true, score: 100, variables: {} } }, "*") 与编辑器通信。小游戏是浏览器本地保存的 HTML 页面。',
+            '修改前先 get_minigame 读取完整定义；delete_minigame 只用于删除自定义小游戏，删除前先确认用户明确要求。',
           ].join('\n');
         },
       });
@@ -1168,6 +1557,8 @@
         const rawUrl = String(def.url || def.file || '').trim();
         const html = typeof def.html === 'string' && def.html.trim() ? def.html : '';
         if (!rawUrl && !html) throw new Error('小游戏定义缺少 url、file 或 html');
+        const params = Array.isArray(def.params) ? def.params.map(v => String(v == null ? '' : v).trim()).filter(Boolean).filter((v, i, a) => a.indexOf(v) === i) : parseListInput(def.params);
+        validateGameDefFields(def, params);
         let url = '';
         if (rawUrl) {
           try { url = new URL(rawUrl, manifestUrl || DEFAULT_MANIFEST_URL).href; } catch (e) { throw new Error('小游戏地址不合法'); }
@@ -1176,9 +1567,11 @@
         if (!entry) throw new Error('小游戏定义不合法');
         if (allGames().some(g => g.id.toLowerCase() === entry.id.toLowerCase())) throw new Error(`小游戏 id 已存在：${entry.id}`);
         extraGames.push(entry);
+        declareDynamicVars();
         return () => {
           const idx = extraGames.indexOf(entry);
           if (idx >= 0) extraGames.splice(idx, 1);
+          declareDynamicVars();
         };
       };
 

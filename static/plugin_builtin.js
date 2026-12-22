@@ -399,6 +399,14 @@
     version: '1.0.0',
     protected: true,
     apply(ctx) {
+      const dynamicVars = new Map();
+      const normalizeDynamicName = (name) => {
+        const text = String(name == null ? '' : name).trim();
+        const ok = typeof global.isValidVarName === 'function'
+          ? global.isValidVarName(text)
+          : /^[A-Za-z_][A-Za-z0-9_]*$/.test(text);
+        return ok ? text : '';
+      };
       const editor = {
         isReady() {
           return typeof state !== 'undefined' && Boolean(state && state.loaded);
@@ -456,6 +464,38 @@
           if (typeof global.validateAll === 'function') global.validateAll();
           return editor.getValidation();
         },
+        declareDynamicVars(names, owner = 'external') {
+          const list = Array.isArray(names) ? names : [names];
+          const ownerKey = String(owner || 'external');
+          const added = [];
+          for (const raw of list) {
+            const name = normalizeDynamicName(raw);
+            if (!name) continue;
+            let owners = dynamicVars.get(name);
+            if (!owners) {
+              owners = new Set();
+              dynamicVars.set(name, owners);
+            }
+            if (!owners.has(ownerKey)) {
+              owners.add(ownerKey);
+              added.push(name);
+            }
+          }
+          return added;
+        },
+        releaseDynamicVars(owner = 'external') {
+          const ownerKey = String(owner || 'external');
+          const removed = [];
+          for (const [name, owners] of [...dynamicVars.entries()]) {
+            if (!owners.delete(ownerKey)) continue;
+            removed.push(name);
+            if (!owners.size) dynamicVars.delete(name);
+          }
+          return removed;
+        },
+        getDynamicVars() {
+          return [...dynamicVars.keys()];
+        },
         async createNode(args) {
           return await editorFn('agentToolCreateNode')(args || {});
         },
@@ -499,6 +539,9 @@
         },
         async openScript(id) {
           return await editorFn('openScript')(id);
+        },
+        async renameScript(id, name) {
+          return await editorFn('renameScript')(id, name);
         },
         utils: {
           conditionSyntaxError(expr) {
@@ -684,9 +727,18 @@
         if (!play || !play.open) throw new Error('当前没有正在进行的游玩');
         return play;
       };
+      const checkVarName = (name) => {
+        const k = String(name == null ? '' : name).trim();
+        if (!k) throw new Error('变量名不能为空');
+        const ok = typeof global.isValidVarName === 'function'
+          ? global.isValidVarName(k)
+          : /^[A-Za-z_][A-Za-z0-9_]*$/.test(k);
+        if (!ok) throw new Error(`变量名「${k}」不合法：只能包含字母、数字、下划线，且不能以数字开头`);
+        return k;
+      };
       const requireDirectiveApi = () => {
         if (typeof global.playRegisterDirectiveHandler !== 'function') {
-          throw new Error('游玩运行时尚未加载');
+          throw new Error('游玩运行时尚未加载（请在插件的 dependencies 中声明 core:play，并确认 play.js 已加载）');
         }
       };
       ctx.provide('play', {
@@ -747,17 +799,14 @@
         },
         setVar(key, value) {
           const play = requirePlay();
-          const k = String(key || '').trim();
-          if (!k) throw new Error('变量名不能为空');
-          play.ctx.vars[k] = value;
+          play.ctx.vars[checkVarName(key)] = value;
           return value;
         },
         mergeVars(vars) {
           const play = requirePlay();
           if (!vars || typeof vars !== 'object' || Array.isArray(vars)) return;
           for (const [key, value] of Object.entries(vars)) {
-            const k = String(key || '').trim();
-            if (k) play.ctx.vars[k] = value;
+            play.ctx.vars[checkVarName(key)] = value;
           }
         },
         addNote(kind, message) {
@@ -794,7 +843,7 @@
   kernel.registerBuiltin({
     id: 'builtin:editor-tools',
     name: '内置 · 脚本编辑工具',
-    description: '把 Agent 的脚本、节点与变量编辑工具（8 个）和基础系统提示词注册到统一工具 / 提示词注册表；道具 / 成就 / 音乐工具由对应功能插件提供。',
+    description: '把 Agent 的脚本管理、节点与变量编辑工具（12 个）和基础系统提示词注册到统一工具 / 提示词注册表；道具 / 成就 / 音乐 / 小游戏工具由对应功能插件提供。',
     version: '1.0.0',
     protected: true,
     apply(ctx) {
@@ -807,6 +856,10 @@
       });
 
       const implementations = {
+        list_scripts: 'agentToolListScripts',
+        create_script: 'agentToolCreateScript',
+        open_script: 'agentToolOpenScript',
+        rename_script: 'agentToolRenameScript',
         get_script: 'agentToolGetScript',
         validate_script: 'agentToolValidateScript',
         create_node: 'agentToolCreateNode',
@@ -856,7 +909,7 @@
     '',
     '## ctx 接口',
     '- ctx.id / ctx.pluginId / ctx.config / ctx.log(...)',
-    '- ctx.editor：isReady(), getScriptInfo(), getData(), getNodes(), getNode(id), getVariableMeta(), getIssues(), getSelection(), getValidation(), validate(), createNode(args), updateNode(args), deleteNode(id), renameNode(id,newId), setStartNode(id), updateVariable(name,patch), selectNode(id), fitView(), save(), reload(), listScripts(), createScript(opts), openScript(id), utils.conditionSyntaxError/splitPassageToLines/linesToPairs/combinedRawText/uniqueNodeId',
+    '- ctx.editor：isReady(), getScriptInfo(), getData(), getNodes(), getNode(id), getVariableMeta(), getIssues(), getSelection(), getValidation(), validate(), createNode(args), updateNode(args), deleteNode(id), renameNode(id,newId), setStartNode(id), updateVariable(name,patch), selectNode(id), fitView(), save(), reload(), listScripts(), createScript(opts), openScript(id), renameScript(id,name), utils.conditionSyntaxError/splitPassageToLines/linesToPairs/combinedRawText/uniqueNodeId',
     '- ctx.registerTool({ name, label, description, parameters, mutating, handler })? 注册工具：Agent 与统一工具注册表都能调用；handler(args, signal) 返回结果对象（或 { summary, result, focusNode, validation }）',
     '- ctx.tools.register(...) / get(name) / has(name) / list() / definitions() / call(name,args,signal)',
     '- ctx.registerPrompt({ id, order, content })? 追加系统提示词（content 可为字符串或函数）',
@@ -877,7 +930,7 @@
     'plugin/loaded, plugin/unloaded, plugin/error, plugin/removed, plugin/registered, service/provided, service/removed, tools/registered, tools/unregistered, tools/pre-execute（可设 payload.blocked / blockedReason）, tools/post-execute, prompts/changed, commands/changed, ui/panels-changed, mcp/updated, editor/collect-issues, agent/collect-script（payload.data / payload.summary，功能插件借此追加资源数据）, play/started, play/closed',
     '',
     '## 自定义 HTML 小游戏（builtin:minigames，需启用该插件）',
-    '剧情节点正文写 #(sgm,<游戏id>,<参数…>) 即可在网页游玩时打开玩家在顶栏「小游戏」里创建的 HTML 页面（保存在浏览器本地；也可在 static/games/manifest.json 声明）；页面通过 postMessage({ source: "plot-minigame", type: "ready" | "progress" | "cancel" | "result", session, result }) 与编辑器通信，结束后结果写入 is_game_<key>_win / minigame_<key>_score 等变量。',
+    '剧情节点正文写 #(sgm,<游戏id>,<参数…>) 即可在网页游玩时打开自定义 HTML 页面（保存在浏览器本地；也可在 static/games/manifest.json 声明）；页面通过 postMessage({ source: "plot-minigame", type: "ready" | "progress" | "cancel" | "result", session, result }) 与编辑器通信，结束后结果写入 is_game_<key>_win / minigame_<key>_score 等变量。Agent 可用 list_minigames / get_minigame / create_minigame / update_minigame / delete_minigame / insert_minigame_directive / reload_minigames 管理小游戏。',
     '自定义指令：ctx.play.registerDirectiveHandler("mycmd", async (ev, api) => ({ handled: true, variables: { ... } }))，并在 ctx.effect 里注销。',
     '',
     '## 最小示例',
@@ -895,6 +948,11 @@
     '});',
   ].join('\n');
 
+  function normalizePluginDependencies(value) {
+    const list = Array.isArray(value) ? value : String(value == null ? '' : value).split(/[,，\s]+/);
+    return [...new Set(list.map(v => String(v == null ? '' : v).trim()).filter(Boolean))];
+  }
+
   function pluginNormalizeRecord(raw) {
     const id = String((raw && raw.id) || '').trim();
     const name = String((raw && raw.name) || id).trim();
@@ -905,6 +963,8 @@
       version: String((raw && raw.version) || '1.0.0'),
       apiVersion: String((raw && raw.apiVersion) || '^1.0.0').trim() || '^1.0.0',
       permissions: Array.isArray(raw && raw.permissions) ? raw.permissions.map(String) : [],
+      dependencies: normalizePluginDependencies(raw && raw.dependencies),
+      pendingEnable: Boolean(raw && raw.pendingEnable),
       enabled: !raw || raw.enabled !== false,
       code: String((raw && raw.code) || ''),
       config: raw && raw.config && typeof raw.config === 'object' && !Array.isArray(raw.config) ? raw.config : {},
@@ -1089,6 +1149,7 @@
           version: info.version,
           apiVersion: info.apiVersion || '^1.0.0',
           permissions: info.permissions.slice(),
+          dependencies: (info.dependencies || []).slice(),
           config: cloneJson(info.config || {}) || {},
           code: info.code || '',
         },
@@ -1112,8 +1173,9 @@
       if (!list.length) throw new Error('无法识别的插件文件格式（需要导出的插件 JSON）');
       return list.map((raw, index) => {
         if (!raw || typeof raw !== 'object') throw new Error(`第 ${index + 1} 个插件记录不是对象`);
-        const rec = pluginNormalizeRecord({ ...raw, enabled: false });
+        const rec = pluginNormalizeRecord({ ...raw, enabled: false, pendingEnable: false });
         rec.enabled = false;
+        rec.pendingEnable = false;
         if (!PLUGIN_ID_RE.test(rec.id)) throw new Error(`第 ${index + 1} 个插件 id 不合法：${rec.id || '（空）'}`);
         if (!rec.code.trim()) throw new Error(`插件「${rec.id}」缺少代码`);
         kernel.evaluatePluginSource(rec.id, rec.code);
@@ -1136,7 +1198,7 @@
           continue;
         }
         try {
-          const res = await manager.save({ ...rec, enabled: false });
+          const res = await manager.save({ ...rec, enabled: false, pendingEnable: false });
           results.push({ id: rec.id, ok: res.ok, plugin: res.plugin, error: res.error || '' });
         } catch (err) {
           results.push({ id: rec.id, ok: false, error: err && err.message ? err.message : String(err) });
@@ -1181,6 +1243,8 @@
         version: input.version !== undefined ? input.version : ((prev && prev.version) || '1.0.0'),
         apiVersion: input.apiVersion !== undefined ? input.apiVersion : ((prev && prev.apiVersion) || '^1.0.0'),
         permissions: input.permissions !== undefined ? input.permissions : ((prev && prev.permissions) || []),
+        dependencies: input.dependencies !== undefined ? input.dependencies : ((prev && prev.dependencies) || []),
+        pendingEnable: input.pendingEnable !== undefined ? Boolean(input.pendingEnable) : Boolean(prev && prev.pendingEnable),
         enabled: input.enabled !== undefined ? Boolean(input.enabled) : (prev ? prev.enabled : true),
         code: input.code,
         config: input.config !== undefined ? input.config : ((prev && prev.config) || {}),
@@ -1197,6 +1261,8 @@
             version: rec.version,
             apiVersion: rec.apiVersion,
             permissions: rec.permissions,
+            dependencies: rec.dependencies,
+            pendingEnable: rec.pendingEnable,
             code: rec.code,
             enabled: rec.enabled,
             config: rec.config,
@@ -1254,6 +1320,7 @@
         const target = stored.find(p => p.id === id);
         if (target) {
           target.enabled = on;
+          target.pendingEnable = false;
           target.updatedAt = new Date().toISOString();
           await persistStoredPlugin(target);
         }
@@ -1289,6 +1356,19 @@
       }
       pluginNotifyChanged();
       return { ok: results.every(r => r.ok), results };
+    },
+
+    getLogs(id) {
+      const rec = kernel.getPluginRecord(id);
+      if (!rec) throw new Error(`插件「${id}」不存在`);
+      return kernel.getPluginLogs(id);
+    },
+
+    clearLogs(id) {
+      const rec = kernel.getPluginRecord(id);
+      if (!rec) throw new Error(`插件「${id}」不存在`);
+      kernel.clearPluginLogs(id);
+      return { ok: true, id };
     },
 
     async readApiDoc() {
@@ -1373,9 +1453,22 @@
       parameters: { type: 'object', properties: {}, required: [] },
     },
     {
+      name: 'get_plugin_logs',
+      label: '读取插件日志',
+      description: '读取指定插件在本次会话中通过 ctx.log / ctx.warn / ctx.error 输出以及加载失败记录（最多保留最近 200 条）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: '插件 id' },
+          limit: { type: 'integer', description: '最多返回最后多少条，默认 50' },
+        },
+        required: ['id'],
+      },
+    },
+    {
       name: 'create_plugin',
       label: '创建插件',
-      description: '创建并保存一个用户插件（不会立即执行）。插件是浏览器端 JS 代码，顶层直接调用 ctx.registerTool / ctx.registerPrompt / ctx.registerCommand / ctx.registerPanel / ctx.on / ctx.provide 等注册能力（无需 export）。保存前只做语法预检；插件默认处于禁用状态，必须由用户在插件管理面板审查并手动启用后才会加载。',
+      description: '创建并保存一个用户插件（不会立即执行）。插件是浏览器端 JS 代码，顶层直接调用 ctx.registerTool / ctx.registerPrompt / ctx.registerCommand / ctx.registerPanel / ctx.on / ctx.provide 等注册能力（无需 export）。保存前只做语法预检；插件默认处于禁用状态并向用户发出启用请求，必须由用户在插件管理面板审查并手动启用后才会加载。',
       parameters: {
         type: 'object',
         properties: {
@@ -1385,6 +1478,7 @@
           version: { type: 'string', description: '版本号，默认 1.0.0' },
           apiVersion: { type: 'string', description: '插件 API 版本范围（semver），默认 ^1.0.0' },
           permissions: { type: 'array', items: { type: 'string' }, description: '声明的权限列表，如 ["editor:read","editor:write","agent:tools"]' },
+          dependencies: { type: 'array', items: { type: 'string' }, description: '依赖的插件 id 列表，如 ["core:editor","core:play"]；被依赖的插件会先加载，加载失败会给出明确错误' },
           config: { type: 'object', description: '插件配置对象（ctx.config）' },
           code: { type: 'string', description: '完整插件代码（JS）' },
         },
@@ -1394,7 +1488,7 @@
     {
       name: 'update_plugin',
       label: '更新插件',
-      description: '更新已有用户插件的名称、说明、版本、API 版本、配置或代码。修改后的插件会保存为禁用状态且不会执行；必须由用户在插件管理面板审查并手动启用后才会加载。',
+      description: '更新已有用户插件的名称、说明、版本、API 版本、依赖、配置或代码。修改后的插件会保存为禁用状态且不会执行，同时向用户发出启用请求；必须由用户在插件管理面板审查并手动启用后才会加载。',
       parameters: {
         type: 'object',
         properties: {
@@ -1404,6 +1498,7 @@
           version: { type: 'string' },
           apiVersion: { type: 'string', description: '插件 API 版本范围（semver），省略则保留原值' },
           permissions: { type: 'array', items: { type: 'string' } },
+          dependencies: { type: 'array', items: { type: 'string' }, description: '依赖的插件 id 列表；省略则保留原值' },
           config: { type: 'object' },
           code: { type: 'string', description: '新的完整插件代码；省略则保留原代码' },
         },
@@ -1472,15 +1567,16 @@
           let text = '插件系统：编辑器采用 Cordis 风格的插件化架构——内核只负责加载 / 卸载 / 依赖 / 服务容器 / 事件总线，存储、界面、工具、提示词、命令、编辑器 API、MCP、内置编辑工具与插件管理器本身都是插件。你（内置 Agent）也可以编写和维护用户插件，可用工具：list_plugins、get_plugin、get_plugin_api、create_plugin、update_plugin、delete_plugin、enable_plugin、reload_plugins。';
           text += '\n- 写插件前先调用 get_plugin_api 读取完整 API 文档。插件代码是浏览器端 JS，顶层直接调用 ctx.registerTool({ name, label, description, parameters, mutating, handler })、ctx.registerPrompt({ id, order, content })、ctx.registerCommand({ id, title, description, run })、ctx.registerPanel({ id, title, description, render })、ctx.on(event, handler)、ctx.provide(name, value)、ctx.editor.*、ctx.storage.*、ctx.play.* 等（无需 export）。';
           if (kernel.hasService('minigames')) {
-            text += '\n- 小游戏插件 builtin:minigames 已启用，提供 ctx.minigames 服务与 ctx.play 指令扩展点：节点正文写 #(sgm,<小游戏id>,<参数…>) 进入玩家在顶栏「小游戏」里创建的自定义 HTML 页面（保存在浏览器本地；也可在 static/games/manifest.json 声明），结果通过 postMessage 返回并写入剧情变量；也可调用工具 list_minigames / insert_minigame_directive / reload_minigames。';
+            text += '\n- 小游戏插件 builtin:minigames 已启用，提供 ctx.minigames 服务与 ctx.play 指令扩展点：节点正文写 #(sgm,<小游戏id>,<参数…>) 进入自定义 HTML 页面（保存在浏览器本地；也可在 static/games/manifest.json 声明），结果通过 postMessage 返回并写入剧情变量；可用工具 list_minigames / get_minigame / create_minigame / update_minigame / delete_minigame / insert_minigame_directive / reload_minigames 查看、创建、修改、删除小游戏或插入指令。';
           } else {
             text += '\n- 小游戏插件 builtin:minigames 当前未启用：不要假设 #(sgm,…) 指令、ctx.minigames 或小游戏工具可用。';
           }
           text += '\n- 插件 id 用英文小写字母、数字、点、下划线或连字符（1–64 位，不能以符号开头）。注册工具名只能包含字母、数字、下划线且不能以数字开头；工具参数用 JSON Schema（type: "object", properties, required）。';
           text += '\n- 插件 handler 返回普通对象即可（例如 { ok: true, count: 3 }），会作为工具结果返回给模型；也可以返回 { summary, result, focusNode, validation } 控制展示。';
           text += '\n- 用户限制同样适用于插件：不要读写 API Key / localStorage 中的敏感配置，不要发起外部网络请求（除非用户明确要求并允许），不要执行删除脚本、批量清空等破坏性操作。创建 / 更新 / 删除插件前，如果用户没有明确要求，先向用户说明用途并征得同意。';
-          text += '\n- 插件记录可声明 apiVersion（semver 范围，默认 ^1.0.0），与当前内核 API 不兼容时加载失败。';
-          text += '\n- create_plugin / update_plugin 只保存并做语法预检，不会执行插件代码；新插件与更新后的插件默认禁用，必须由用户在插件管理面板审查后手动启用。你不能启用用户插件（enable_plugin 只能启用 / 禁用内置插件，或禁用用户插件）。';
+          text += '\n- 插件记录可声明 apiVersion（semver 范围，默认 ^1.0.0）与 dependencies（依赖的插件 id 数组，如 ["core:editor","core:play"]）；依赖不满足时加载失败。访问未就绪的服务会在插件日志中记录警告，可用 get_plugin_logs 查看 ctx.log / ctx.warn / ctx.error 与加载错误。';
+          text += '\n- 插件写入的运行时变量可用 ctx.editor.declareDynamicVars(["var_a","var_b"]) 声明，校验器就不会把它们误报为「只读未写」；插件自定义指令通过 ctx.play.registerDirectiveHandler(name, handler) 注册后会被校验器自动识别。';
+          text += '\n- create_plugin / update_plugin 只保存并做语法预检，不会执行插件代码；新插件与更新后的插件默认禁用，并带上 pendingEnable 请求，必须由用户在插件管理面板审查后手动启用。你不能启用用户插件（enable_plugin 只能启用 / 禁用内置插件，或禁用用户插件）。';
           if (userPlugins.length) {
             text += `\n- 当前用户插件：${userPlugins.map(p => `${p.id}（${p.status}${p.error ? `：${p.error}` : ''}）`).join('、')}。`;
           }
@@ -1513,6 +1609,9 @@
               status: p.status,
               error: p.error || '',
               description: p.description,
+              dependencies: p.dependencies || [],
+              pendingEnable: Boolean(p.pendingEnable),
+              logCount: p.logCount || 0,
               tools: p.stats.tools,
               commands: p.stats.commands,
               prompts: p.stats.prompts,
@@ -1531,6 +1630,19 @@
           return {
             summary: `读取插件 ${info.id}（${pluginStatusText(info)}）`,
             result: { ok: true, plugin: info },
+          };
+        },
+        async get_plugin_logs(args) {
+          const id = String(args.id || '').trim();
+          if (!id) throw new Error('缺少插件 id');
+          const info = findPlugin(id);
+          if (!info) throw new Error(`插件「${id}」不存在`);
+          const limit = Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(200, Number(args.limit))) : 50;
+          const all = manager.getLogs(id);
+          const logs = all.slice(-limit);
+          return {
+            summary: `插件 ${id} 的日志（${logs.length}/${all.length} 条）`,
+            result: { ok: true, id, total: all.length, logs },
           };
         },
         async get_plugin_api() {
@@ -1552,13 +1664,15 @@
             version: args.version,
             apiVersion: args.apiVersion,
             permissions: args.permissions,
+            dependencies: args.dependencies,
             config: args.config,
             enabled: false,
+            pendingEnable: true,
             code: args.code,
           });
           if (!res.ok) throw new Error(`插件「${id}」已保存但无法加载：${res.error || '未知错误'}`);
           return {
-            summary: `已保存插件 ${id}（未启用，需在插件管理面板手动启用）`,
+            summary: `已保存插件 ${id}（已向用户发送启用请求，需在插件管理面板手动启用）`,
             result: { ok: true, plugin: res.plugin, pendingEnable: true },
           };
         },
@@ -1575,13 +1689,15 @@
             version: args.version !== undefined ? args.version : existing.version,
             apiVersion: args.apiVersion !== undefined ? args.apiVersion : existing.apiVersion,
             permissions: args.permissions !== undefined ? args.permissions : existing.permissions,
+            dependencies: args.dependencies !== undefined ? args.dependencies : existing.dependencies,
             config: args.config !== undefined ? args.config : existing.config,
             enabled: false,
+            pendingEnable: true,
             code: args.code !== undefined ? args.code : existing.code,
           });
           if (!res.ok) throw new Error(`插件「${id}」已保存但无法加载：${res.error || '未知错误'}`);
           return {
-            summary: `已更新插件 ${id}（未启用，需在插件管理面板手动启用）`,
+            summary: `已更新插件 ${id}（已向用户发送启用请求，需在插件管理面板手动启用）`,
             result: { ok: true, plugin: res.plugin, pendingEnable: true },
           };
         },
@@ -1720,6 +1836,7 @@
     const descInput = el('input', { type: 'text', placeholder: '一句话说明插件做什么', value: isEdit ? existing.description || '' : '', spellcheck: 'false' });
     const versionInput = el('input', { type: 'text', placeholder: '1.0.0', value: isEdit ? existing.version || '1.0.0' : '1.0.0', spellcheck: 'false' });
     const apiVersionInput = el('input', { type: 'text', placeholder: '^1.0.0', value: isEdit ? existing.apiVersion || '^1.0.0' : '^1.0.0', spellcheck: 'false' });
+    const dependenciesInput = el('input', { type: 'text', placeholder: 'core:editor, core:play（可选，逗号分隔）', value: isEdit ? (existing.dependencies || []).join(', ') : '', spellcheck: 'false' });
     const enabledInput = el('input', { type: 'checkbox', checked: isEdit ? existing.enabled !== false : true });
     const codeInput = el('textarea', {
       class: 'plugin-code-input',
@@ -1744,6 +1861,8 @@
           description: descInput.value.trim(),
           version: versionInput.value.trim() || '1.0.0',
           apiVersion: apiVersionInput.value.trim() || '^1.0.0',
+          dependencies: normalizePluginDependencies(dependenciesInput.value),
+          pendingEnable: false,
           enabled: enabledInput.checked,
           code: codeInput.value,
         });
@@ -1772,6 +1891,7 @@
         el('label', { class: 'plugin-field' }, el('span', { class: 'field-label' }, '名称'), nameInput),
         el('label', { class: 'plugin-field' }, el('span', { class: 'field-label' }, '版本'), versionInput),
         el('label', { class: 'plugin-field' }, el('span', { class: 'field-label' }, 'API 版本'), apiVersionInput),
+        el('label', { class: 'plugin-field wide' }, el('span', { class: 'field-label' }, '依赖插件（逗号分隔）'), dependenciesInput),
         el('label', { class: 'plugin-field wide' }, el('span', { class: 'field-label' }, '说明'), descInput),
       ),
       el('label', { class: 'agent-check' }, enabledInput, ' 启用并立即加载'),
@@ -1828,6 +1948,36 @@
     });
   }
 
+  function openPluginLogs(id) {
+    const info = manager.get(id);
+    const pre = el('pre', { class: 'plugin-api-doc' }, '正在读取日志…');
+    const render = () => {
+      try {
+        const logs = manager.getLogs(id);
+        pre.textContent = logs.length
+          ? logs.map(l => `[${l.time || ''}] [${l.level || 'info'}] ${l.message || ''}`).join('\n')
+          : '（这个插件还没有输出日志）';
+      } catch (err) {
+        pre.textContent = `读取日志失败：${err && err.message ? err.message : err}`;
+      }
+    };
+    render();
+    const body = el('div', { class: 'plugin-api-wrap' },
+      el('p', { class: 'muted small' }, `插件「${info ? (info.name || info.id) : id}」的最近日志（ctx.log / ctx.warn / ctx.error 与加载错误，最多保留 200 条）。`),
+      pre,
+    );
+    openModal({
+      title: `插件日志 · ${id}`,
+      body,
+      wide: true,
+      buttons: [
+        el('button', { class: 'btn ghost', type: 'button', on: { click: () => { manager.clearLogs(id); render(); if (typeof pluginManagerRefresh === 'function') pluginManagerRefresh(); } } }, '清空'),
+        el('button', { class: 'btn', type: 'button', on: { click: render } }, '刷新'),
+        el('button', { class: 'btn primary', type: 'button', on: { click: closeModal } }, '关闭'),
+      ],
+    });
+  }
+
   function readTextFile(file) {
     if (file && typeof file.text === 'function') return file.text();
     return new Promise((resolve, reject) => {
@@ -1879,6 +2029,7 @@
           p.builtin
             ? el('span', { class: 'plugin-tag' }, p.protected ? '核心' : '内置')
             : el('span', { class: 'plugin-tag user' }, '用户'),
+          p.pendingEnable ? el('span', { class: 'plugin-tag user' }, '待启用（Agent 请求）') : null,
           el('span', { class: `plugin-status ${pluginStatusClass(p)}` }, pluginStatusText(p)),
         );
         const actions = el('div', { class: 'plugin-row-actions' });
@@ -1886,8 +2037,8 @@
           class: 'btn small',
           type: 'button',
           disabled: Boolean(p.protected && p.enabled),
-          title: p.protected ? '受保护的核心插件不能禁用' : (p.enabled ? '卸载并禁用' : '启用并加载'),
-        }, p.enabled ? '禁用' : '启用');
+          title: p.protected ? '受保护的核心插件不能禁用' : (p.enabled ? '卸载并禁用' : (p.pendingEnable ? 'Agent 请求启用这个插件；审查后点击启用' : '启用并加载')),
+        }, p.enabled ? '禁用' : (p.pendingEnable ? '启用（请求）' : '启用'));
         toggleBtn.addEventListener('click', async () => {
           setError('');
           try {
@@ -1904,6 +2055,9 @@
           renderList();
         });
         actions.append(toggleBtn);
+        const logsBtn = el('button', { class: 'btn ghost small', type: 'button', title: '查看插件日志' }, p.logCount ? `日志(${p.logCount})` : '日志');
+        logsBtn.addEventListener('click', () => openPluginLogs(p.id));
+        actions.append(logsBtn);
         if (!p.protected) {
           const reloadBtn = el('button', { class: 'btn ghost small', type: 'button', title: '回滚旧注册并重新执行插件代码' }, '重载');
           reloadBtn.addEventListener('click', async () => {
@@ -1965,6 +2119,9 @@
         }
         row.append(el('div', { class: 'plugin-row-head' }, title, actions));
         if (p.description) row.append(el('div', { class: 'plugin-desc' }, p.description));
+        if (Array.isArray(p.dependencies) && p.dependencies.length) {
+          row.append(el('div', { class: 'plugin-stats muted small' }, `依赖：${p.dependencies.join('、')}`));
+        }
         const stats = [];
         if (p.stats.services.length) stats.push(`服务 ${p.stats.services.join('、')}`);
         if (p.stats.tools.length) {

@@ -83,6 +83,19 @@
     return { services: [], tools: [], commands: [], prompts: [], panels: [] };
   }
 
+  function formatLogArgs(args) {
+    return (Array.isArray(args) ? args : [args]).map((arg) => {
+      if (typeof arg === 'string') return arg;
+      if (arg instanceof Error) return arg.message || String(arg);
+      try {
+        const text = JSON.stringify(arg);
+        return text === undefined ? String(arg) : text;
+      } catch (err) {
+        return String(arg);
+      }
+    }).join(' ');
+  }
+
   function addUnique(list, value) {
     if (value && !list.includes(value)) list.push(value);
   }
@@ -113,6 +126,26 @@
     getService(name) {
       const rec = this.services.get(name);
       return rec ? rec.value : undefined;
+    }
+
+    _appendPluginLog(pluginId, level, args) {
+      const rec = this.plugins.get(pluginId);
+      if (!rec) return;
+      if (!Array.isArray(rec.logs)) rec.logs = [];
+      const line = formatLogArgs(args);
+      rec.logs.push({ time: new Date().toISOString(), level: level || 'info', message: line });
+      if (rec.logs.length > 200) rec.logs.splice(0, rec.logs.length - 200);
+    }
+
+    getPluginLogs(pluginId) {
+      const rec = this.plugins.get(pluginId);
+      if (!rec) return [];
+      return (rec.logs || []).map(entry => ({ ...entry }));
+    }
+
+    clearPluginLogs(pluginId) {
+      const rec = this.plugins.get(pluginId);
+      if (rec) rec.logs = [];
     }
 
     requireService(name) {
@@ -233,7 +266,9 @@
         protected: Boolean(input.protected),
         code: builtin ? '' : String(input.code || ''),
         config: input.config && typeof input.config === 'object' && !Array.isArray(input.config) ? input.config : {},
-        dependencies: Array.isArray(input.dependencies) ? input.dependencies.slice() : [],
+        dependencies: Array.isArray(input.dependencies) ? input.dependencies.map(String).filter(Boolean) : [],
+        pendingEnable: Boolean(input.pendingEnable),
+        logs: [],
         createdAt: input.createdAt || '',
         updatedAt: input.updatedAt || '',
         status: 'registered',
@@ -294,6 +329,8 @@
         status: rec.status,
         error: rec.error,
         dependencies: (rec.dependencies || []).slice(),
+        pendingEnable: Boolean(rec.pendingEnable),
+        logCount: Array.isArray(rec.logs) ? rec.logs.length : 0,
         config: rec.config,
         stats: {
           services: rec.stats.services.slice(),
@@ -342,6 +379,14 @@
       const kernel = this;
       const pluginId = record.id;
       const scoped = new Map();
+      const warnedServices = new Set();
+      const warnMissingService = (name) => {
+        if (warnedServices.has(name)) return;
+        warnedServices.add(name);
+        const message = `访问服务「${name}」时服务尚未就绪；请确认已在 dependencies 中声明该依赖并等待依赖加载`;
+        kernel._appendPluginLog(pluginId, 'warn', [message]);
+        console.warn(`[plugin:${pluginId}] ${message}`);
+      };
 
       const track = (kind, key, off) => {
         let done = false;
@@ -388,7 +433,18 @@
         apiVersion: this.apiVersion,
         kernel,
         config: record.config && typeof record.config === 'object' ? record.config : {},
-        log: (...args) => console.log(`[plugin:${pluginId}]`, ...args),
+        log: (...args) => {
+          kernel._appendPluginLog(pluginId, 'info', args);
+          console.log(`[plugin:${pluginId}]`, ...args);
+        },
+        warn: (...args) => {
+          kernel._appendPluginLog(pluginId, 'warn', args);
+          console.warn(`[plugin:${pluginId}]`, ...args);
+        },
+        error: (...args) => {
+          kernel._appendPluginLog(pluginId, 'error', args);
+          console.error(`[plugin:${pluginId}]`, ...args);
+        },
         effect(fn) {
           if (typeof fn !== 'function') throw new Error('ctx.effect 需要传入函数');
           let done = false;
@@ -460,7 +516,41 @@
       for (const name of ['editor', 'mcp', 'agent', 'plugins', 'play', 'minigames', 'items', 'music', 'achievements']) {
         Object.defineProperty(ctx, name, {
           enumerable: true,
-          get() { return kernel.getService(name); },
+          get() {
+            if (name === 'editor') {
+              const raw = kernel.getService('editor');
+              if (!raw) { warnMissingService(name); return undefined; }
+              if (scoped.has('editor')) return scoped.get('editor');
+              const proxy = new Proxy(raw, {
+                get(target, prop) {
+                  if (prop === 'declareDynamicVars') {
+                    return (names) => {
+                      if (typeof target.declareDynamicVars !== 'function') return [];
+                      const added = target.declareDynamicVars(names, pluginId);
+                      if (!disposers.some((fn) => fn && fn._dynamicVarsOwner === pluginId)) {
+                        const disposer = () => {
+                          if (typeof target.releaseDynamicVars === 'function') target.releaseDynamicVars(pluginId);
+                        };
+                        disposer._dynamicVarsOwner = pluginId;
+                        disposers.push(disposer);
+                      }
+                      return added;
+                    };
+                  }
+                  if (prop === 'releaseDynamicVars') {
+                    return () => (typeof target.releaseDynamicVars === 'function' ? target.releaseDynamicVars(pluginId) : []);
+                  }
+                  const value = target[prop];
+                  return typeof value === 'function' ? value.bind(target) : value;
+                },
+              });
+              scoped.set('editor', proxy);
+              return proxy;
+            }
+            const svc = kernel.getService(name);
+            if (!svc) { warnMissingService(name); return undefined; }
+            return svc;
+          },
         });
       }
       Object.defineProperty(ctx, 'storage', {
@@ -490,6 +580,7 @@
         rec.status = 'error';
         rec.error = message;
         rec._promise = null;
+        this._appendPluginLog(id, 'error', [message]);
         this.emitSync('plugin/error', { id, error: err });
         return Promise.reject(err);
       };
@@ -552,6 +643,7 @@
         rec.status = 'error';
         rec.error = message;
         rec._promise = null;
+        kernel._appendPluginLog(rec.id, 'error', [message]);
         kernel.emitSync('plugin/error', { id: rec.id, error: err });
         return rec;
       };
@@ -624,6 +716,8 @@
         if (typeof patch.version === 'string' && patch.version.trim()) rec.version = patch.version.trim();
         if (typeof patch.apiVersion === 'string') rec.apiVersion = normalizePluginApiVersion(patch.apiVersion);
         if (Array.isArray(patch.permissions)) rec.permissions = patch.permissions.slice();
+        if (Array.isArray(patch.dependencies)) rec.dependencies = patch.dependencies.map(String).filter(Boolean);
+        if (typeof patch.pendingEnable === 'boolean') rec.pendingEnable = patch.pendingEnable;
         if (typeof patch.code === 'string' && !rec.builtin) rec.code = patch.code;
         if (patch.config && typeof patch.config === 'object' && !Array.isArray(patch.config)) rec.config = patch.config;
         if (typeof patch.enabled === 'boolean') rec.enabled = patch.enabled;
@@ -646,6 +740,7 @@
       const rec = this.plugins.get(id);
       if (!rec) throw new Error(`插件「${id}」不存在`);
       if (!enabled && rec.protected) throw new Error(`内置插件「${id}」受保护，不能禁用`);
+      rec.pendingEnable = false;
       if (enabled) {
         rec.enabled = true;
         if (rec.status === 'disabled') rec.status = 'registered';

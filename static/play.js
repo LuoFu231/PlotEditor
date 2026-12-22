@@ -445,6 +445,10 @@ function playApplyEffects(effects, ctx) {
       applied.push({ op, key: '', applied: false, reason: 'missing_key' });
       continue;
     }
+    if (op !== 'get' && !playIsValidVarName(key)) {
+      applied.push({ op, key, applied: false, reason: 'bad_key' });
+      continue;
+    }
     if (op === 'get') {
       if (!playFeatureEnabled('items')) {
         applied.push({ op: 'get', key, applied: false, reason: 'plugin_disabled' });
@@ -617,7 +621,12 @@ function playProcessText(textArr, ctx, opts = {}) {
           lineDoc = docMode;
           events.push({ type: 'doc', raw: full, mode: mode || '', lineIndex: lines.length });
         } else if (!KNOWN_DIRECTIVES.has(name)) {
-          events.push({ type: 'unknown_directive', raw: full, lineIndex: lines.length });
+          if (name) {
+            flushLine();
+            events.push({ type: 'directive', directive: name.toLowerCase(), raw: full, args: args.slice(1), lineIndex: lines.length });
+          } else {
+            events.push({ type: 'unknown_directive', raw: full, lineIndex: lines.length });
+          }
         }
         continue;
       }
@@ -626,8 +635,8 @@ function playProcessText(textArr, ctx, opts = {}) {
       if (!tokens.length) continue;
       for (const rawToken of tokens) {
         let text = rawToken;
-        if (parameterName && rawToken === 'parameter') {
-          const value = ctx.vars[parameterName];
+        if (rawToken === 'parameter') {
+          const value = parameterName ? ctx.vars[parameterName] : '';
           text = value === undefined || value === null ? '' : String(value);
         }
         if (!text || !text.trim()) continue;
@@ -725,6 +734,10 @@ function playHandleEvents(step, events) {
       if (!['b', 'begin', 'e', 'end', ''].includes(String(ev.mode || '').toLowerCase())) {
         playAddNote(step, 'warning', `文档指令 ${ev.raw || '#(doc,…)'} 的参数无法识别。`);
       }
+    } else if (ev.type === 'directive') {
+      if (!playHasDirectiveHandler(ev.directive)) {
+        playAddNote(step, 'warning', `指令 ${ev.raw || `#(${ev.directive || ''},…)`} 没有已启用的处理器，已忽略。`);
+      }
     } else if (ev.type === 'unknown_directive') {
       playAddNote(step, 'warning', `未知指令 ${ev.raw || ''} 已忽略。`);
     }
@@ -800,7 +813,7 @@ function playApplyDirectiveResult(play, step, result) {
   if (result.variables && typeof result.variables === 'object' && !Array.isArray(result.variables)) {
     for (const [key, value] of Object.entries(result.variables)) {
       const k = String(key || '').trim();
-      if (k) play.ctx.vars[k] = value;
+      if (k && playIsValidVarName(k)) play.ctx.vars[k] = value;
     }
   }
   if (result.note && typeof result.note === 'object' && result.note.message) {
@@ -808,6 +821,17 @@ function playApplyDirectiveResult(play, step, result) {
   } else if (typeof result.note === 'string' && result.note) {
     playAddNote(step, 'info', result.note);
   }
+}
+
+function playIsValidVarName(name) {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(String(name == null ? '' : name).trim());
+}
+
+function playCheckVarName(name) {
+  const k = String(name == null ? '' : name).trim();
+  if (!k) throw new Error('变量名不能为空');
+  if (!playIsValidVarName(k)) throw new Error(`变量名「${k}」不合法：只能包含字母、数字、下划线，且不能以数字开头`);
+  return k;
 }
 
 function playCreateDirectiveApi(play, step, cur, nodeKey) {
@@ -820,16 +844,14 @@ function playCreateDirectiveApi(play, step, cur, nodeKey) {
     getVar(key) { return play.ctx.vars[String(key)]; },
     setVar(key, value) {
       if (!ensureOpen()) return value;
-      const k = String(key || '').trim();
-      if (k) play.ctx.vars[k] = value;
+      play.ctx.vars[playCheckVarName(key)] = value;
       return value;
     },
     mergeVars(vars) {
       if (!ensureOpen()) return;
       if (!vars || typeof vars !== 'object' || Array.isArray(vars)) return;
       for (const [key, value] of Object.entries(vars)) {
-        const k = String(key || '').trim();
-        if (k) play.ctx.vars[k] = value;
+        play.ctx.vars[playCheckVarName(key)] = value;
       }
     },
     addNote(kind, message) { playAddNote(step, kind || 'info', String(message || '')); },
@@ -922,7 +944,7 @@ async function playRunNodeSequence(play, nodeKey, node, step, cur, lines, direct
   const isAlive = () => !session.cancelled && state.play === play && play.open && !play.finished;
   const runEvent = async (ev) => {
     if (!ev || !isAlive()) return false;
-    const handler = playDirectiveHandlers.get(ev.directive);
+    const handler = playDirectiveHandlers.get(String(ev.directive || '').trim().toLowerCase());
     if (!handler) return true;
     const api = playCreateDirectiveApi(play, step, cur, nodeKey);
     cur.pendingDirective = true;

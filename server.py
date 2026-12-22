@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -24,6 +25,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 TOOL_DIR = Path(__file__).resolve().parent
+if str(TOOL_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOL_DIR))
+import updater  # noqa: E402
 ROOT = TOOL_DIR
 STATIC_DIR = TOOL_DIR / "static"
 EXAMPLE_DIR = STATIC_DIR / "example"
@@ -38,6 +42,7 @@ ACHIEVEMENTS_PATH = DATA_DIR / "achievements.json"
 PLOT_PATH = DEFAULT_PLOT
 SINGLE_MODE = False
 LOCK = threading.Lock()
+UPDATE_LOCK = threading.Lock()
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -376,6 +381,9 @@ def normalize_plugin(raw: dict) -> dict:
     permissions = raw.get("permissions")
     if not isinstance(permissions, list):
         permissions = []
+    dependencies = raw.get("dependencies")
+    if not isinstance(dependencies, list):
+        dependencies = []
     config = raw.get("config")
     if not isinstance(config, dict):
         config = {}
@@ -386,6 +394,8 @@ def normalize_plugin(raw: dict) -> dict:
         "version": str(raw.get("version") or "1.0.0"),
         "apiVersion": str(raw.get("apiVersion") or "^1.0.0").strip() or "^1.0.0",
         "permissions": [str(p) for p in permissions],
+        "dependencies": [str(d).strip() for d in dependencies if str(d).strip()],
+        "pendingEnable": bool(raw.get("pendingEnable")),
         "enabled": raw.get("enabled") is not False,
         "code": code,
         "config": config,
@@ -547,19 +557,119 @@ def create_script_record(name: str, example: bool = False) -> dict:
     return entry
 
 
-def delete_script_record(script_id: str) -> dict:
+def rename_script_record(script_id: str, name: str) -> dict:
+    clean = (name or "").strip()
+    if not clean:
+        raise ValueError("脚本名称不能为空")
     index = read_scripts_index()
-    before = len(index["scripts"])
-    index["scripts"] = [e for e in index["scripts"] if e.get("id") != script_id]
-    if len(index["scripts"]) == before:
+    target = next((e for e in index["scripts"] if e.get("id") == script_id), None)
+    if not target:
         raise ValueError("脚本不存在")
+    target["name"] = clean
+    target["updatedAt"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    write_scripts_index(index)
+    return target
+
+
+def script_trash_dir() -> Path:
+    return scripts_dir() / ".trash"
+
+
+def delete_script_record(script_id: str, permanent: bool = False) -> dict:
+    index = read_scripts_index()
+    entry = next((e for e in index["scripts"] if e.get("id") == script_id), None)
+    if not entry:
+        raise ValueError("脚本不存在")
+    index["scripts"] = [e for e in index["scripts"] if e.get("id") != script_id]
     folder = script_dir(script_id)
-    if folder.is_dir():
+    if folder.is_dir() and permanent:
         shutil.rmtree(folder, ignore_errors=True)
+    elif folder.is_dir():
+        trash = script_trash_dir()
+        trash.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        target = trash / f"{script_id}-{stamp}"
+        n = 1
+        while target.exists():
+            target = trash / f"{script_id}-{stamp}-{n}"
+            n += 1
+        try:
+            shutil.move(str(folder), str(target))
+            write_plain_json(target / "_deleted.json", {
+                "entry": entry,
+                "deletedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+            })
+        except OSError:
+            shutil.rmtree(folder, ignore_errors=True)
     if index.get("active") == script_id:
         index["active"] = None
     write_scripts_index(index)
     return index
+
+
+def list_script_trash() -> list[dict]:
+    trash = script_trash_dir()
+    if not trash.is_dir():
+        return []
+    items: list[dict] = []
+    for folder in trash.iterdir():
+        if not folder.is_dir():
+            continue
+        meta_file = folder / "_deleted.json"
+        if not meta_file.is_file():
+            continue
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        entry = meta.get("entry") if isinstance(meta, dict) else None
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            continue
+        node_count = 0
+        try:
+            plot_file = folder / "plot.json"
+            if plot_file.is_file():
+                node_count = len(read_plot(plot_file).get("nodes", {}))
+        except Exception:
+            node_count = 0
+        items.append({
+            "trashName": folder.name,
+            "id": entry["id"],
+            "name": entry.get("name") or entry["id"],
+            "deletedAt": meta.get("deletedAt") or "",
+            "nodeCount": node_count,
+        })
+    items.sort(key=lambda it: it.get("deletedAt") or "", reverse=True)
+    return items
+
+
+def restore_script_record(trash_name: str) -> dict:
+    if not isinstance(trash_name, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", trash_name) or trash_name in (".", ".."):
+        raise ValueError("回收站条目名称不合法")
+    folder = script_trash_dir() / trash_name
+    if not folder.is_dir():
+        raise ValueError("回收站条目不存在")
+    meta_file = folder / "_deleted.json"
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8-sig"))
+    except Exception:
+        raise ValueError("回收站条目缺少元数据")
+    entry = meta.get("entry") if isinstance(meta, dict) else None
+    if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+        raise ValueError("回收站条目元数据不完整")
+    sid = entry["id"]
+    index = read_scripts_index()
+    if any(e.get("id") == sid for e in index["scripts"]) or script_dir(sid).exists():
+        raise ValueError("同名脚本已存在，无法恢复")
+    target = script_dir(sid)
+    shutil.move(str(folder), str(target))
+    try:
+        (target / "_deleted.json").unlink()
+    except OSError:
+        pass
+    index["scripts"].append(entry)
+    write_scripts_index(index)
+    return {"index": index, "entry": entry}
 
 
 def touch_active_script() -> None:
@@ -766,7 +876,26 @@ class Handler(BaseHTTPRequestHandler):
             _mcp_module().handle_http(self, "GET")
             return
         if route == "/api/health":
-            self._json(200, {"ok": True, "name": "plot-editor", "scriptMode": not SINGLE_MODE, "plugins": True})
+            self._json(200, {
+                "ok": True,
+                "name": "plot-editor",
+                "version": updater.read_version_info(ROOT)["version"],
+                "scriptMode": not SINGLE_MODE,
+                "plugins": True,
+            })
+            return
+        if route == "/api/update/check":
+            try:
+                info = updater.check_update(ROOT)
+            except updater.UpdateError as exc:
+                self._error(502, str(exc))
+                return
+            except Exception as exc:
+                self._error(500, f"检查更新失败：{exc}")
+                return
+            info["mode"] = "local"
+            info["canAutoUpdate"] = True
+            self._json(200, info)
             return
         if route == "/api/plugins":
             with LOCK:
@@ -789,6 +918,15 @@ class Handler(BaseHTTPRequestHandler):
                     "active": index.get("active"),
                     "scripts": [script_summary(e) for e in index["scripts"]],
                 })
+            return
+        if route == "/api/scripts/trash":
+            with LOCK:
+                try:
+                    items = [] if SINGLE_MODE else list_script_trash()
+                except Exception as exc:
+                    self._error(500, f"读取回收站失败：{exc}")
+                    return
+            self._json(200, {"ok": True, "items": items})
             return
         if route == "/api/plot":
             with LOCK:
@@ -871,6 +1009,60 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json()
         except Exception as exc:
             self._error(400, f"请求不是合法 JSON：{exc}")
+            return
+
+        if route == "/api/update/apply":
+            if not UPDATE_LOCK.acquire(blocking=False):
+                self._error(409, "已有更新正在进行，请稍候")
+                return
+            restart = False
+            try:
+                try:
+                    info = updater.check_update(ROOT)
+                except updater.UpdateError as exc:
+                    self._error(502, str(exc))
+                    return
+                if not info.get("updateAvailable"):
+                    self._json(200, {
+                        "ok": True,
+                        "updated": False,
+                        "upToDate": True,
+                        "version": info.get("currentVersion") or updater.read_version_info(ROOT)["version"],
+                    })
+                    return
+                tag = body.get("tag") if isinstance(body, dict) else None
+                version = body.get("version") if isinstance(body, dict) else None
+                if isinstance(tag, str) and tag.strip() and tag.strip() != info.get("tag"):
+                    self._error(409, "远端版本已变化，请重新检查更新")
+                    return
+                if isinstance(version, str) and version.strip() and updater.normalize_version(version) != info.get("latestVersion"):
+                    self._error(409, "请求的版本与最新版本不一致，请重新检查更新")
+                    return
+                try:
+                    result = updater.apply_update(
+                        ROOT,
+                        info=info,
+                        expected_tag=tag.strip() if isinstance(tag, str) and tag.strip() else None,
+                        expected_version=version.strip() if isinstance(version, str) and version.strip() else None,
+                    )
+                except updater.UpdateError as exc:
+                    self._error(502, str(exc))
+                    return
+                except Exception as exc:
+                    self._error(500, f"应用更新失败：{exc}")
+                    return
+                restart = bool(result.get("updated")) and os.environ.get("PLOT_EDITOR_NO_AUTO_RESTART") != "1"
+                result["restarting"] = restart
+                result["currentVersion"] = updater.read_version_info(ROOT)["version"]
+                self._json(200, result)
+            finally:
+                UPDATE_LOCK.release()
+            if restart:
+                threading.Thread(
+                    target=_schedule_restart,
+                    args=(self.server,),
+                    name="plot-editor-update-restart",
+                ).start()
             return
 
         if route == "/api/plugins":
@@ -956,6 +1148,33 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(400, f"打开脚本失败：{exc}")
             return
 
+        if route == "/api/scripts/rename":
+            if SINGLE_MODE:
+                self._error(400, "当前为单文件模式，不支持多脚本")
+                return
+            sid = body.get("id")
+            name = body.get("name")
+            if not isinstance(sid, str) or not sid:
+                self._error(400, "缺少脚本 id")
+                return
+            if not isinstance(name, str) or not name.strip():
+                self._error(400, "脚本名称不能为空")
+                return
+            with LOCK:
+                try:
+                    entry = rename_script_record(sid, name)
+                except Exception as exc:
+                    self._error(400, f"重命名脚本失败：{exc}")
+                    return
+                index = read_scripts_index()
+                self._json(200, {
+                    "ok": True,
+                    "script": script_summary(entry),
+                    "active": index.get("active"),
+                    "scripts": [script_summary(e) for e in index["scripts"]],
+                })
+            return
+
         if route == "/api/scripts/delete":
             if SINGLE_MODE:
                 self._error(400, "当前为单文件模式，不支持多脚本")
@@ -966,13 +1185,36 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with LOCK:
                 try:
-                    index = delete_script_record(sid)
+                    index = delete_script_record(sid, bool(body.get("permanent")))
                 except Exception as exc:
                     self._error(400, f"删除脚本失败：{exc}")
                     return
                 sync_active_script()
                 self._json(200, {
                     "ok": True,
+                    "active": index.get("active"),
+                    "scripts": [script_summary(e) for e in index["scripts"]],
+                })
+            return
+
+        if route == "/api/scripts/restore":
+            if SINGLE_MODE:
+                self._error(400, "当前为单文件模式，不支持多脚本")
+                return
+            trash_name = body.get("trashName")
+            if not isinstance(trash_name, str) or not trash_name:
+                self._error(400, "缺少回收站条目名称")
+                return
+            with LOCK:
+                try:
+                    restored = restore_script_record(trash_name)
+                except Exception as exc:
+                    self._error(400, f"恢复脚本失败：{exc}")
+                    return
+                index = restored["index"]
+                self._json(200, {
+                    "ok": True,
+                    "script": script_summary(restored["entry"]),
                     "active": index.get("active"),
                     "scripts": [script_summary(e) for e in index["scripts"]],
                 })
@@ -1120,6 +1362,41 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "not found")
 
 
+def _schedule_restart(server) -> None:
+    """更新完成后关闭当前服务，并用相同参数启动新进程。"""
+    try:
+        time.sleep(0.6)
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        time.sleep(0.3)
+        args = [sys.executable, str(Path(__file__).resolve())]
+        args.extend(sys.argv[1:])
+        if "--no-open" not in args:
+            args.append("--no-open")
+        env = os.environ.copy()
+        env["PLOT_EDITOR_RESTART"] = "1"
+        subprocess.Popen(args, cwd=str(TOOL_DIR), env=env)
+    except Exception as exc:
+        sys.stderr.write(f"[plot-editor] 自动重启失败：{exc}\n")
+
+
+def _bind_server(host: str, port: int, wait_seconds: float = 0.0) -> ThreadingHTTPServer:
+    deadline = time.time() + max(0.0, wait_seconds)
+    while True:
+        try:
+            return ThreadingHTTPServer((host, port), Handler)
+        except OSError:
+            if time.time() >= deadline:
+                raise
+            time.sleep(0.2)
+
+
 def find_free_port(start: int) -> int:
     import socket
 
@@ -1173,14 +1450,15 @@ def main() -> int:
         sync_active_script()
 
     port = args.port
+    restarting = os.environ.get("PLOT_EDITOR_RESTART") == "1"
     try:
-        server = ThreadingHTTPServer((args.host, port), Handler)
+        server = _bind_server(args.host, port, wait_seconds=5.0 if restarting else 0.0)
     except OSError:
         port = find_free_port(port + 1)
         server = ThreadingHTTPServer((args.host, port), Handler)
     server.quiet = args.quiet
     url = f"http://{args.host}:{port}/"
-    print(f"PlotEditor · 剧情编辑器已启动：{url}")
+    print(f"PlotEditor · 剧情编辑器已启动：{url}（v{updater.read_version_info(ROOT)['version']}）")
     if SINGLE_MODE:
         print(f"目标文件：{PLOT_PATH}")
     else:

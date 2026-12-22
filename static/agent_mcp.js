@@ -5,7 +5,16 @@
  * ========================================================================== */
 
 const AGENT_MCP_PROTOCOL_VERSION = '2025-06-18';
-const AGENT_MCP_CLIENT_INFO = { name: 'PlotEditor', version: '0.3.0' };
+const AGENT_MCP_CLIENT_INFO = { name: 'PlotEditor', version: '0.4.0' };
+function agentMcpClientInfo() {
+  const info = window.PlotUpdater && typeof window.PlotUpdater.getVersionInfo === 'function'
+    ? window.PlotUpdater.getVersionInfo()
+    : null;
+  return {
+    name: AGENT_MCP_CLIENT_INFO.name,
+    version: (info && info.version) || AGENT_MCP_CLIENT_INFO.version,
+  };
+}
 const AGENT_MCP_CONNECT_TIMEOUT_MS = 15000;
 const AGENT_MCP_CALL_TIMEOUT_MS = 60000;
 const AGENT_MCP_MAX_TOOLS = 200;
@@ -468,7 +477,7 @@ async function agentMcpConnectClient(client, signal) {
     init = await agentMcpHttpRequest(client, 'initialize', {
       protocolVersion: AGENT_MCP_PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: AGENT_MCP_CLIENT_INFO,
+      clientInfo: agentMcpClientInfo(),
     }, { timeoutMs: AGENT_MCP_CONNECT_TIMEOUT_MS, signal });
   } catch (err) {
     const status = err && err.status;
@@ -483,7 +492,7 @@ async function agentMcpConnectClient(client, signal) {
       init = await agentMcpLegacyRequest(client, 'initialize', {
         protocolVersion: AGENT_MCP_PROTOCOL_VERSION,
         capabilities: {},
-        clientInfo: AGENT_MCP_CLIENT_INFO,
+        clientInfo: agentMcpClientInfo(),
       }, { timeoutMs: AGENT_MCP_CONNECT_TIMEOUT_MS, signal });
     } catch (err2) {
       throw agentMcpError(`Streamable HTTP 失败（${httpMessage}），HTTP+SSE 也失败（${err2 && err2.message ? err2.message : err2}）`);

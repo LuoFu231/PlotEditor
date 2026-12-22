@@ -27,8 +27,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 import server as pe
+import updater
 
-MCP_SERVER_INFO = {"name": "plot-editor", "version": "0.3.0"}
+MCP_SERVER_INFO = {
+    "name": "plot-editor",
+    "version": updater.read_version_info(Path(__file__).resolve().parent)["version"],
+}
 MCP_SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MCP_DEFAULT_PROTOCOL = "2025-06-18"
 MCP_MAX_BODY = 64 * 1024 * 1024
@@ -37,6 +41,7 @@ SCRIPT_RESULT_BUDGET = 14000
 ITEM_TYPES = ["物品", "文档", "卡牌盒", "消耗品"]
 EFFECT_OPS = ["set", "add", "sub", "toggle", "get"]
 COND_OPS = ["==", "!=", ">=", "<=", ">", "<"]
+VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 KNOWN_DIRECTIVES = {
     "fcl", "bcl", "stc", "sts", "stl", "cls", "sgm",
     "doc", "get", "msc", "ach",
@@ -386,6 +391,8 @@ def condition_syntax_error_after_balance(s: str, depth: int) -> str | None:
             right = right_raw.strip()
             if not name:
                 return "缺少变量名"
+            if not VAR_NAME_RE.fullmatch(name):
+                return f'变量名 "{name}" 不合法（只能包含字母、数字、下划线，且不能以数字开头）'
             if not op:
                 return "缺少运算符（比较要写 ==，不是 =）"
             if op not in COND_OPS:
@@ -422,7 +429,7 @@ def condition_item_ids(expr: Any) -> list[str]:
 
 def extract_condition_vars(expr: Any) -> list[str]:
     return re.findall(
-        r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:==|!=|>=|<=|>|<)",
+        r"(?<![A-Za-z0-9_-])([A-Za-z_][A-Za-z0-9_]*)\s*(?:==|!=|>=|<=|>|<)",
         str(expr or ""),
     )
 
@@ -549,6 +556,8 @@ def normalize_effects(raw_list: Any, items_data: dict) -> list[dict]:
         key = str(raw.get("key") if raw.get("key") is not None else "").strip()
         if not key:
             raise ToolError(f"effects[{i}].key 不能为空")
+        if op != "get" and not VAR_NAME_RE.fullmatch(key):
+            raise ToolError(f"effects[{i}].key 变量名「{key}」不合法：只能包含字母、数字、下划线，且不能以数字开头")
         eff: dict[str, Any] = {"op": op, "key": key}
         if op == "get":
             if key not in ids:
@@ -601,7 +610,10 @@ def prepare_node_fields(args: dict, existing: dict | None, items_data: dict) -> 
     if "random_texts" in args:
         fields["random_texts"] = normalize_random_texts(args.get("random_texts"), items_data)
     if "parameter" in args:
-        fields["parameter"] = str(args.get("parameter") if args.get("parameter") is not None else "").strip()
+        parameter = str(args.get("parameter") if args.get("parameter") is not None else "").strip()
+        if parameter and not VAR_NAME_RE.fullmatch(parameter):
+            raise ToolError("parameter 变量名不合法：只能包含字母、数字、下划线，且不能以数字开头")
+        fields["parameter"] = parameter
     if "hide_bar" in args:
         fields["hide_bar"] = False if args.get("hide_bar") is None else bool(args.get("hide_bar"))
     return fields
@@ -741,15 +753,16 @@ def analyze_variables(data: dict, var_meta: dict | None = None) -> dict:
     return {"byName": by_name, "allNames": all_names}
 
 
-def directive_errors(raw: str, items_ids: set[str], music_ids: set[int], ach_ids: set[str]) -> list[dict]:
+def directive_errors(raw: str, items_ids: set[str], music_ids: set[int], ach_ids: set[str], extra_directives: set[str] | None = None) -> list[dict]:
     out: list[dict] = []
+    known = KNOWN_DIRECTIVES | (extra_directives or set())
     for m in re.finditer(r"[#@]\(([^)]*)\)", raw):
         full = m.group(0)
         inside = m.group(1)
         parts = [s.strip() for s in inside.split(",")]
         name = parts[0]
-        if name not in KNOWN_DIRECTIVES:
-            out.append({"severity": "warning", "message": f"未知指令 {full}（游戏不会识别，可能当成正文念出来）"})
+        if name not in known:
+            out.append({"severity": "warning", "message": f"未知指令 {full}（内置指令和 plugin_directives 都没有声明它，游戏可能当成正文念出来）"})
             continue
         next_idx = m.end()
         next_ch = raw[next_idx] if next_idx < len(raw) else ""
@@ -775,9 +788,9 @@ def directive_errors(raw: str, items_ids: set[str], music_ids: set[int], ach_ids
                 out.append({"severity": "warning", "message": f"指令 {full} 不需要参数"})
         elif name == "sgm":
             key = args[0] if args else ""
-            ok = bool(key) and re.fullmatch(r"[^\s,]+", key) is not None and all(re.search(r"\s", a) is None for a in args[1:])
+            ok = bool(key) and re.fullmatch(r"[^\s,]+", key) is not None and all(re.fullmatch(r"[A-Za-z0-9_]+", a) is not None for a in args[1:])
             if not ok:
-                out.append({"severity": "warning", "message": f"指令 {full} 参数不合法（应为 #(sgm,<小游戏id>,<参数…>)）"})
+                out.append({"severity": "warning", "message": f"指令 {full} 参数不合法（应为 #(sgm,<小游戏id>,<参数…>)；参数只能包含字母、数字、下划线）"})
         elif name == "doc":
             if len(args) != 1 or args[0] not in ("b", "e"):
                 out.append({"severity": "warning", "message": f"指令 {full} 需要 b 或 e（#(doc,b) / #(doc,e)）"})
@@ -800,7 +813,7 @@ def directive_errors(raw: str, items_ids: set[str], music_ids: set[int], ach_ids
     return out
 
 
-def validate_all(data: dict, items_data: dict, music_data: dict, ach_data: dict, var_meta: dict) -> list[dict]:
+def validate_all(data: dict, items_data: dict, music_data: dict, ach_data: dict, var_meta: dict, extra_directives: set[str] | None = None) -> list[dict]:
     issues: list[dict] = []
     nodes = data.get("nodes") if isinstance(data, dict) else {}
     if not isinstance(nodes, dict):
@@ -856,8 +869,8 @@ def validate_all(data: dict, items_data: dict, music_data: dict, ach_data: dict,
             if not isinstance(item, str):
                 push("error", node_id, section, f"{where}[{i}] 不是字符串，游戏读取时会崩。", **loc)
                 continue
-            for e in directive_errors(item, items_ids, music_ids, ach_ids):
-                push(e["severity"], node_id, section, f"{where}[{i}]：{e['message']}", **loc)
+            for e in directive_errors(item, items_ids, music_ids, ach_ids, extra_directives):
+                push(e["severity"], node_id, section, f"{where}[{i}]（原文「{item}」）：{e['message']}", **loc)
         if len(arr) % 2 == 1:
             loc = dict(loc_base)
             loc.update({"pairIndex": len(arr) // 2, "field": "raw"})
@@ -870,8 +883,10 @@ def validate_all(data: dict, items_data: dict, music_data: dict, ach_data: dict,
         node = node_raw
         parameter = node.get("parameter", _MISSING)
         if parameter is not _MISSING and not isinstance(parameter, str):
-            push("warning", node_id, "basic", "parameter 必须是字符串；游戏会忽略非字符串值。", field="parameter")
+            push("warning", node_id, "basic", "变量占位（parameter）必须是字符串；游戏会忽略非字符串值。", field="parameter")
         elif isinstance(parameter, str) and parameter.strip():
+            if not VAR_NAME_RE.fullmatch(parameter):
+                push("error", node_id, "basic", f"变量占位引用的变量名「{parameter}」不合法：只能包含字母、数字、下划线，且不能以数字开头。", field="parameter")
             texts: list[str] = []
             if isinstance(node.get("text"), list):
                 texts.extend(str(x) for x in node["text"])
@@ -882,10 +897,10 @@ def validate_all(data: dict, items_data: dict, music_data: dict, ach_data: dict,
                         texts.extend(str(x) for x in rt["text"])
             has_token = any("parameter" in s.split("'") for s in texts)
             if not has_token:
-                push("warning", node_id, "basic", f'设置了 parameter="{parameter}"，但没有任何段落包含单独的 parameter 占位块。', field="parameter")
+                push("warning", node_id, "basic", f'设置了变量占位="{parameter}"，但没有任何段落包含变量占位令牌。', field="parameter")
             p_info = all_vars.get(parameter)
             if p_info and not p_info["writes"]:
-                push("warning", node_id, "basic", f"parameter 引用的变量 {parameter} 没有被任何 effects 赋值。", field="parameter")
+                push("warning", node_id, "basic", f"变量占位引用的变量 {parameter} 没有被任何 effects 赋值。", field="parameter")
         hide_bar = node.get("hide_bar", _MISSING)
         if hide_bar is not _MISSING and not isinstance(hide_bar, bool):
             push("warning", node_id, "basic", "hide_bar 必须是 true / false。", field="hideBar")
@@ -944,6 +959,8 @@ def validate_all(data: dict, items_data: dict, music_data: dict, ach_data: dict,
                             push("error", node_id, "effects", f"effects[{ei}] 引用了不存在的道具编号「{key}」。", effectIndex=ei, field="key")
                     elif not isinstance(key, str) or not key.strip():
                         push("warning", node_id, "effects", f"effects[{ei}] 没有填写变量名 key，游戏里不会生效。", effectIndex=ei, field="key")
+                    elif not VAR_NAME_RE.fullmatch(key):
+                        push("error", node_id, "effects", f"effects[{ei}].key 变量名「{key}」不合法：只能包含字母、数字、下划线，且不能以数字开头。", effectIndex=ei, field="key")
                     check_condition(eff.get("condition"), node_id, f"effects[{ei}]", "effects", effectIndex=ei, field="condition")
                     if "condition" in eff and not isinstance(eff["condition"], str):
                         push("error", node_id, "effects", f"effects[{ei}].condition 必须是字符串。", effectIndex=ei, field="condition")
@@ -1137,8 +1154,8 @@ def validate_achievements_data(data: Any) -> dict:
     return data
 
 
-def validation_snapshot(data: dict, items_data: dict, music_data: dict, ach_data: dict, var_meta: dict, full: bool = False) -> dict:
-    issues = validate_all(data, items_data, music_data, ach_data, var_meta)
+def validation_snapshot(data: dict, items_data: dict, music_data: dict, ach_data: dict, var_meta: dict, full: bool = False, extra_directives: set[str] | None = None) -> dict:
+    issues = validate_all(data, items_data, music_data, ach_data, var_meta, extra_directives)
     errors: list[str] = []
     warnings: list[str] = []
     for it in issues:
@@ -1450,7 +1467,8 @@ def tool_get_script(args: dict) -> dict:
         all_nodes[nid] = out
 
     all_ids = list(all_nodes.keys())
-    issues = validation_snapshot(data, items_data, music_data, ach_data, var_meta, full=False)
+    extra_directives = _parse_extra_directives(args.get("plugin_directives"))
+    issues = validation_snapshot(data, items_data, music_data, ach_data, var_meta, full=False, extra_directives=extra_directives)
     script_name = ""
     script_id = None
     if not pe.SINGLE_MODE:
@@ -1464,6 +1482,8 @@ def tool_get_script(args: dict) -> dict:
     else:
         script_name = pe.PLOT_PATH.name
 
+    workspace = pe.workspace_entry() if hasattr(pe, "workspace_entry") else {}
+    layout = workspace.get("layout") if isinstance(workspace, dict) else None
     result: dict[str, Any] = {
         "ok": True,
         "script_id": script_id,
@@ -1472,6 +1492,7 @@ def tool_get_script(args: dict) -> dict:
         "node_count": len(all_ids),
         "node_ids": all_ids,
         "nodes": {},
+        "layout": layout if isinstance(layout, dict) else {},
         "items": item_list(items_data),
         "achievements": achievements_list(ach_data),
         "music": {
@@ -1518,6 +1539,14 @@ def tool_get_script(args: dict) -> dict:
     return result
 
 
+def _parse_extra_directives(raw: Any) -> set[str]:
+    if isinstance(raw, str):
+        raw = [s for s in raw.replace(" ", ",").split(",")]
+    if not isinstance(raw, list):
+        return set()
+    return {str(v).strip().lstrip("#@").strip() for v in raw if str(v).strip()}
+
+
 def tool_validate_script(args: dict) -> dict:
     _ensure_script_open()
     data = _read_plot_current()
@@ -1525,7 +1554,8 @@ def tool_validate_script(args: dict) -> dict:
     music_data = _read_music_current()
     ach_data = _read_achievements_current()
     var_meta = _read_var_meta()
-    v = validation_snapshot(data, items_data, music_data, ach_data, var_meta, full=True)
+    extra_directives = _parse_extra_directives(args.get("plugin_directives"))
+    v = validation_snapshot(data, items_data, music_data, ach_data, var_meta, full=True, extra_directives=extra_directives)
     if v["error_count"] == 0:
         summary = f"校验通过（{v['warning_count']} 个警告）"
     else:
@@ -1731,8 +1761,8 @@ def tool_update_variable(args: dict) -> dict:
     name = str(args.get("name") if args.get("name") is not None else "").strip()
     if not name:
         raise ToolError("变量名不能为空")
-    if re.search(r"\s", name):
-        raise ToolError("变量名不能包含空白字符")
+    if not VAR_NAME_RE.fullmatch(name):
+        raise ToolError("变量名只能包含字母、数字、下划线，且不能以数字开头")
     data = _read_plot_current()
     var_meta = _read_var_meta()
     analyze = analyze_variables(data, var_meta)
@@ -1756,7 +1786,7 @@ def tool_update_variable(args: dict) -> dict:
             next_meta["initial"] = initial
         else:
             next_meta.pop("initial", None)
-        changed.append("初始值" if initial else "清除初始值")
+        changed.append("初始值备注" if initial else "清除初始值备注")
     if not changed:
         raise ToolError("没有提供任何要修改的字段（description / initial）")
     _write_var_meta(name, next_meta)
@@ -2132,7 +2162,7 @@ EFFECT_SCHEMA = {
     "type": "object",
     "properties": {
         "op": {"type": "string", "enum": EFFECT_OPS, "description": "set 赋值 / add 增加（数字相加或字符串追加）/ sub 减少（数字相减）/ toggle 布尔取反 / get 发放道具"},
-        "key": {"type": "string", "description": "变量名；op=get 时填已创建的道具 id"},
+        "key": {"type": "string", "description": "变量名（只能包含字母、数字、下划线，且不能以数字开头）；op=get 时填已创建的道具 id"},
         "value": {"description": "set 必填（数字 / 布尔 / 字符串），add 填数字或字符串，sub 填数字；toggle 和 get 不需要 value"},
         "condition": {"type": "string", "description": "可选，满足条件才执行。语法同选项 condition（变量 比较符 值，或 has_item(道具id) / !has_item(道具id)）"},
     },
@@ -2201,11 +2231,12 @@ TOOL_DEFS = [
     },
     {
         "name": "get_script",
-        "description": "读取当前脚本：节点正文（纯文本）、parameter、hide_bar、随机正文、选项、效果、node_ids、变量列表、当前校验问题，以及道具、成就、音乐。编辑前或不确定现状时先调用；脚本很大时可用 node_ids 只读指定节点。",
+        "description": "读取当前脚本：节点正文（纯文本）、parameter、hide_bar、随机正文、选项、效果、node_ids、节点布局、变量列表、当前校验问题，以及道具、成就、音乐。编辑前或不确定现状时先调用；脚本很大时可用 node_ids 只读指定节点。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "node_ids": {"type": "array", "items": {"type": "string"}, "description": "可选，只返回这些节点 id 的内容（其余元数据仍会返回）"},
+                "plugin_directives": {"type": "array", "items": {"type": "string"}, "description": "可选，已启用插件注册的自定义指令名（如 mycmd），避免被当成未知指令"},
             },
             "required": [],
         },
@@ -2222,7 +2253,7 @@ TOOL_DEFS = [
                 "choices": {"type": "array", "items": CHOICE_SCHEMA, "description": "选项列表；没有可用出口的节点会被当作结局"},
                 "effects": {"type": "array", "items": EFFECT_SCHEMA, "description": "进入该节点时执行的效果"},
                 "random_texts": {"type": "array", "items": RANDOM_SCHEMA, "description": "随机正文候选（抽中后追加在主正文后面）"},
-                "parameter": {"type": "string", "description": "可选，节点 parameter 变量名（正文里单独写单词 parameter 占位，并在 effects 里给同名变量赋值）"},
+                "parameter": {"type": "string", "description": "可选，节点变量占位（parameter）变量名（只能包含字母、数字、下划线，且不能以数字开头；正文里写单词 parameter 作为占位，并在 effects 里给同名变量赋值）"},
                 "hide_bar": {"type": "boolean", "description": "可选，是否隐藏底栏"},
                 "set_start": {"type": "boolean", "description": "是否设为脚本起点"},
             },
@@ -2239,7 +2270,7 @@ TOOL_DEFS = [
                 "choices": {"type": "array", "items": CHOICE_SCHEMA, "description": "新的选项列表（整体替换；[] 清空）"},
                 "effects": {"type": "array", "items": EFFECT_SCHEMA, "description": "新的效果列表（整体替换；[] 清空）"},
                 "random_texts": {"type": "array", "items": RANDOM_SCHEMA, "description": "新的随机正文列表（整体替换；[] 清空）"},
-                "parameter": {"type": "string", "description": "节点 parameter 变量名；传空字符串清除"},
+                "parameter": {"type": "string", "description": "节点变量占位（parameter）变量名（只能包含字母、数字、下划线，且不能以数字开头）；传空字符串清除"},
                 "hide_bar": {"type": "boolean", "description": "是否隐藏底栏；传 false 清除"},
                 "set_start": {"type": "boolean", "description": "传 true 把该节点设为起点"},
             },
@@ -2279,13 +2310,13 @@ TOOL_DEFS = [
     },
     {
         "name": "update_variable",
-        "description": "更新变量管理里的变量说明与初始值（只保存在工作区，不写入 plot.json）。变量必须已经在节点的条件 / 效果 / parameter 中使用；传空字符串清除对应字段。",
+        "description": "更新变量管理里的变量说明与初始值备注（只保存在工作区，不写入 plot.json；initial 只是备注，不参与运行期赋值）。变量必须已经在节点的条件 / 效果 / parameter 中使用；传空字符串清除对应字段。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "变量名（必填）"},
+                "name": {"type": "string", "description": "变量名（必填，只能包含字母、数字、下划线，且不能以数字开头）"},
                 "description": {"type": "string", "description": "变量说明；传空字符串清除"},
-                "initial": {"type": "string", "description": "初始值 / 默认值备注；传空字符串清除"},
+                "initial": {"type": "string", "description": "初始值备注（只保存到工作区，不参与运行期赋值）；传空字符串清除"},
             },
             "required": ["name"],
         },
@@ -2415,8 +2446,8 @@ TOOL_DEFS = [
     },
     {
         "name": "validate_script",
-        "description": "对当前脚本运行完整校验，返回所有错误与警告（节点引用、条件语法、变量未赋值、不可达节点、指令参数等）。修改完成后用它自检。",
-        "inputSchema": {"type": "object", "properties": {}, "required": []},
+        "description": "对当前脚本运行完整校验，返回所有错误与警告（节点引用、条件语法、变量未赋值、不可达节点、指令参数等）。修改完成后用它自检。离线 MCP 无法读取编辑器里启用的插件，若脚本用了插件自定义指令，请通过 plugin_directives 传入这些指令名，避免被当成未知指令。",
+        "inputSchema": {"type": "object", "properties": {"plugin_directives": {"type": "array", "items": {"type": "string"}, "description": "可选，已启用插件注册的自定义指令名（如 mycmd）"}}, "required": []},
         "annotations": {"readOnlyHint": True},
     },
 ]
@@ -2451,9 +2482,9 @@ MCP_INSTRUCTIONS = "\n".join([
     "你是通过 MCP 连接 PlotEditor（剧情编辑器）的外部 Agent。工具直接读写磁盘上的当前脚本（plot.json / items.json / music.json / achievements.json），不需要浏览器，也不依赖内置 Agent。",
     "",
     "推荐工作流程：",
-    "1. 不知道现状时先调用 list_scripts 查看脚本列表；没有脚本或用户要求新建时调用 create_script（name 必填；example=false 创建空脚本，example=true 复制内置示例）；open_script 切换当前脚本。",
+    "1. 不知道现状时先调用 list_scripts 查看脚本列表；没有脚本或用户要求新建时调用 create_script（name 必填；example=false 创建空脚本，example=true 复制内置示例）；open_script 切换当前脚本；rename_script 修改脚本名称。",
     "2. 编辑前先调用 get_script 查看当前脚本（节点正文、选项、效果、道具、成就、音乐、变量、校验问题），不要臆造已有 id。",
-    "3. 用 create_node / update_node / delete_node / rename_node / set_start_node 管理节点；用 create_item / update_item / delete_item 管理道具；用 create_achievement / update_achievement / delete_achievement 管理成就；用 create_music_track / update_music_track / delete_music_track 管理曲目；用 update_variable 写变量说明与初始值。",
+    "3. 用 create_node / update_node / delete_node / rename_node / set_start_node 管理节点；用 create_item / update_item / delete_item 管理道具；用 create_achievement / update_achievement / delete_achievement 管理成就；用 create_music_track / update_music_track / delete_music_track 管理曲目；用 update_variable 写变量说明与初始值备注（initial 只是备注，不参与运行期赋值）。",
     "4. 每次修改后调用 validate_script，直到 error_count == 0；工具返回 ok:false 时阅读 error 并修正参数后重试。",
     "5. 如果用户要求「写一个故事 / 从零开始」，默认创作一个完整可玩的中文短篇：一个起点、2–4 个分支节点、至少两个结局，按需加入变量与道具，并确保 validate_script 无错误。",
     "",
@@ -2464,11 +2495,11 @@ MCP_INSTRUCTIONS = "\n".join([
     "- #(stc,毫秒) 逐字速度、#(sts,毫秒) 句间停顿、#(stl,l|m|r) 对齐",
     "- #(cls) 清屏、#(doc,b) / #(doc,e) 开始 / 结束文档显示模式",
     "- #(get,道具id) 获得道具、#(ach,成就id) 解锁成就、#(msc,曲目编号) 切换背景音乐（0 = 停止音乐）",
-    "- #(sgm,小游戏id,参数…) 进入玩家在浏览器「小游戏」里自定义的 HTML 小游戏（仅在玩家已创建对应 id 时使用）。",
+    "- #(sgm,小游戏id,参数…) 进入玩家在浏览器「小游戏」里自定义的 HTML 小游戏（仅在玩家已创建对应 id 时使用；参数值只能包含字母、数字、下划线）。",
     "",
     "条件 condition（选项、随机正文、效果上的可选条件；空条件恒真）：",
     "- 顶层可用 ||、&& 与括号组合；原子形式只有两种：",
-    "  a) 变量 比较符 值：比较符为 ==、!=、>=、<=、>、<，值写数字 / 布尔 true|false / 字符串；如 coins >= 2、flag == false、name == \"阿明\"。",
+    "  a) 变量 比较符 值：比较符为 ==、!=、>=、<=、>、<，值写数字 / 布尔 true|false / 字符串；如 coins >= 2、flag == false、name == \"阿明\"。变量名只能包含字母、数字、下划线，且不能以数字开头（如 is_game_my_game_win），不能使用连字符或空格。",
     "  b) has_item(道具id) 或 !has_item(道具id)。",
     "- 不支持 !flag 或单独变量名；否定布尔变量请写 flag == false 或 flag != true。",
     "- 条件里用到的道具 id 必须先用 create_item 创建。",
@@ -2479,7 +2510,7 @@ MCP_INSTRUCTIONS = "\n".join([
     "- get：发放道具，key 必须是已创建的道具 id（不需要 value）。",
     "- 每条效果可带 condition，满足条件才执行。",
     "",
-    "节点字段：text（主正文）、parameter（正文里单独写单词 parameter 占位，并在 effects 里给同名变量赋值）、hide_bar（隐藏底栏）、random_texts（{text, condition?}）、choices（{text, to_id, condition?}）、effects。",
+    "节点字段：text（主正文）、parameter（变量占位，正文里写单词 parameter 作为占位，并在 effects 里给同名变量赋值，也可以不设置变量）、hide_bar（隐藏底栏）、random_texts（{text, condition?}）、choices（{text, to_id, condition?}）、effects。变量名和变量占位名只能包含字母、数字、下划线，且不能以数字开头。",
     "choices 规则：text 非空 = 玩家可点的按钮；text 留空且 to_id 非空 = 自动出口；to_id 留空 = 占位空行；条件不成立的选项不会出现；如果没有任何可用出口，节点会被当作结局。",
     "",
     "节点 id 用英文小写字母、数字、下划线（如 station_start、bell_1、ending_leave）；道具 / 成就 id 只能用字母、数字、下划线、连字符。",

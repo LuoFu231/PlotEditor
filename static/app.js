@@ -23,6 +23,7 @@ const STATIC_MUSIC_KEY = 'plotEditorStaticMusic';
 const STATIC_ACH_KEY = 'plotEditorStaticAchievements';
 const STATIC_WORKSPACE_KEY = 'plotEditorStaticWorkspace';
 const SCRIPTS_KEY = 'plotEditorScripts';
+const SCRIPT_TRASH_KEY = 'plotEditorScriptsTrash';
 const OPEN_SCRIPTS_KEY = 'plotEditorOpenScripts';
 const PYODIDE_VERSION = '0.27.7';
 const PYODIDE_CDN = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
@@ -34,6 +35,34 @@ const PYODIDE_WHEELS = [
 const KNOWN_DIRECTIVES = new Set([
   'fcl', 'bcl', 'stc', 'sts', 'stl', 'cls', 'sgm', 'doc', 'get', 'msc', 'ach',
 ]);
+const VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+function isValidVarName(name) {
+  return VAR_NAME_RE.test(String(name == null ? '' : name).trim());
+}
+function isKnownDirective(name) {
+  const n = String(name == null ? '' : name).trim();
+  if (!n) return false;
+  if (KNOWN_DIRECTIVES.has(n)) return true;
+  try {
+    const play = window.PlotKernel && typeof window.PlotKernel.getService === 'function'
+      ? window.PlotKernel.getService('play')
+      : null;
+    return Boolean(play && typeof play.hasDirectiveHandler === 'function' && play.hasDirectiveHandler(n));
+  } catch (e) {
+    return false;
+  }
+}
+function getDynamicVarNames() {
+  try {
+    const editor = window.PlotKernel && typeof window.PlotKernel.getService === 'function'
+      ? window.PlotKernel.getService('editor')
+      : null;
+    const list = editor && typeof editor.getDynamicVars === 'function' ? editor.getDynamicVars() : [];
+    return new Set(Array.isArray(list) ? list.map(String) : []);
+  } catch (e) {
+    return new Set();
+  }
+}
 const ITEM_TYPES = ['物品', '文档', '卡牌盒', '消耗品'];
 const PANEL_FEATURE = { items: 'items', music: 'music', achievements: 'achievements' };
 
@@ -1158,6 +1187,7 @@ function conditionSyntaxErrorAfterBalance(s, depth) {
       const [, name, op, rightRaw] = m;
       const right = rightRaw.trim();
       if (!name) return '缺少变量名';
+      if (!isValidVarName(name)) return `变量名 "${name}" 不合法（只能包含字母、数字、下划线，且不能以数字开头）`;
       if (!op) return '缺少运算符（比较要写 ==，不是 =）';
       if (!COND_OPS.includes(op)) return `运算符 "${op}" 不认识（比较要写 ==，不是 =）`;
       if (!right) return `运算符 ${op} 后面没有值`;
@@ -1258,6 +1288,7 @@ function conditionBuilderExpression(rows) {
       const key = String(row.key || '').trim();
       const value = String(row.value ?? '').trim();
       if (!key) throw new Error('请填写变量名');
+      if (!isValidVarName(key)) throw new Error('变量名只能包含字母、数字、下划线，且不能以数字开头');
       if (!value) throw new Error('请填写比较值');
       const op = row.negate ? INVERSE_CONDITION_OP[row.op] : row.op;
       if (!op) throw new Error('请选择有效的比较方式');
@@ -1980,9 +2011,9 @@ function exportItems() {
 
 function extractConditionVars(expr) {
   const out = [];
-  const re = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:==|!=|>=|<=|>|<)/g;
+  const re = /(^|[^A-Za-z0-9_-])([A-Za-z_][A-Za-z0-9_]*)\s*(?:==|!=|>=|<=|>|<)/g;
   let m;
-  while ((m = re.exec(String(expr || '')))) out.push(m[1]);
+  while ((m = re.exec(String(expr || '')))) out.push(m[2]);
   return out;
 }
 
@@ -2145,6 +2176,48 @@ function readScriptStore() {
 
 function writeScriptStore(store) {
   localStorage.setItem(SCRIPTS_KEY, JSON.stringify(store));
+}
+
+function readScriptTrash() {
+  try {
+    const raw = localStorage.getItem(SCRIPT_TRASH_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.filter(it => it && typeof it === 'object' && it.record && typeof it.id === 'string') : [];
+  } catch (e) { return []; }
+}
+
+function writeScriptTrash(list) {
+  try { localStorage.setItem(SCRIPT_TRASH_KEY, JSON.stringify(list.slice(0, 10))); } catch (e) { /* ignore */ }
+}
+
+async function listScriptTrash() {
+  if (state.staticMode) {
+    return readScriptTrash().map(it => ({
+      trashName: it.id,
+      id: it.id,
+      name: it.name || it.id,
+      deletedAt: it.deletedAt || '',
+      nodeCount: Object.keys(it.record.plot && it.record.plot.nodes ? it.record.plot.nodes : {}).length,
+    }));
+  }
+  const res = await fetchJSON('/api/scripts/trash');
+  return Array.isArray(res.items) ? res.items : [];
+}
+
+async function restoreScript(trashName) {
+  if (state.staticMode) {
+    const trash = readScriptTrash();
+    const item = trash.find(it => it.id === trashName);
+    if (!item) throw new Error('回收站条目不存在');
+    const store = readScriptStore();
+    if (store.scripts[item.id]) throw new Error('同名脚本已存在，无法恢复');
+    store.scripts[item.id] = item.record;
+    writeScriptStore(store);
+    writeScriptTrash(trash.filter(it => it.id !== trashName));
+    return { id: item.id, name: item.name || item.record.name || item.id };
+  }
+  const res = await fetchJSON('/api/scripts/restore', { method: 'POST', body: { trashName } });
+  return { id: res.script?.id || '', name: res.script?.name || '' };
 }
 
 function staticScriptList(store = readScriptStore()) {
@@ -2885,7 +2958,7 @@ function buildCard(id, node) {
   const meta = el('div', { class: 'node-meta' });
   if (Array.isArray(node.effects) && node.effects.length) meta.append(el('span', { class: 'chip eff', dataset: { inspSection: 'effects' } }, `效果 ${node.effects.length}`));
   if (Array.isArray(node.random_texts) && node.random_texts.length) meta.append(el('span', { class: 'chip rand', dataset: { inspSection: 'random' } }, `随机 ${node.random_texts.length}`));
-  if (node.parameter) meta.append(el('span', { class: 'chip param', title: `parameter = ${node.parameter}`, dataset: { inspSection: 'basic' } }, `param: ${node.parameter}`));
+  if (node.parameter) meta.append(el('span', { class: 'chip param', title: `变量占位 = ${node.parameter}`, dataset: { inspSection: 'basic' } }, `占位: ${node.parameter}`));
   if (node.hide_bar) meta.append(el('span', { class: 'chip hide', dataset: { inspSection: 'basic' } }, '隐藏底栏'));
   if (meta.childNodes.length) card.append(meta);
 
@@ -3866,40 +3939,43 @@ function renderInspector(inspOpts = {}) {
   // ---- basic ----
   const basic = makeSection('基本设置', 'basic');
   const paramWrap = el('div', { class: 'field' });
-  paramWrap.append(el('label', null, 'parameter 变量名（占位替换）'));
+  paramWrap.append(el('label', null, '变量占位（parameter）'));
   const paramInput = el('input', {
     id: 'param-input',
     type: 'text',
     list: 'varNameList',
     value: node.parameter || '',
-    placeholder: '留空 = 不做参数替换；正文里单独一块 parameter 会替换成此变量的值',
+    placeholder: '留空 = 不使用变量；点击正文里的变量占位令牌也可选择变量',
   });
   const paramHint = el('div', { class: 'sec-hint', style: { marginTop: '4px' } });
   let varAnalysis = null;
-  const updateParamHint = () => {
-    const name = String(node.parameter || '').trim();
-    paramHint.textContent = '';
-    if (!name) {
-      paramHint.textContent = '未设置 parameter。';
-      paramHint.className = 'sec-hint';
-      return;
-    }
+  const nodeHasParameterToken = () => {
     const texts = [];
     if (Array.isArray(node.text)) texts.push(...node.text);
     for (const rt of (Array.isArray(node.random_texts) ? node.random_texts : [])) {
       if (rt && Array.isArray(rt.text)) texts.push(...rt.text);
     }
-    const hasPlaceholder = texts.some(s => String(s || '').split("'").includes('parameter'));
+    return texts.some(s => /(^|')parameter(?='|$)/.test(String(s || '')));
+  };
+  const updateParamHint = () => {
+    const name = String(node.parameter || '').trim();
+    const hasPlaceholder = nodeHasParameterToken();
+    paramHint.textContent = '';
+    if (!name) {
+      paramHint.textContent = hasPlaceholder ? '未选择变量：变量占位令牌不使用变量替换。' : '未使用变量占位。';
+      paramHint.className = 'sec-hint';
+      return;
+    }
     const info = (varAnalysis || (varAnalysis = analyzeVariables())).byName.get(name);
     const defined = info && info.writes.length;
     if (!hasPlaceholder) {
-      paramHint.textContent = `⚠ 这一节点没有任何段落包含单独的 parameter 占位块，parameter="${name}" 目前不会生效。`;
+      paramHint.textContent = `⚠ 这一节点没有任何段落包含变量占位令牌，变量占位="${name}" 目前不会生效。`;
       paramHint.className = 'sec-hint token-mismatch';
     } else if (!defined) {
       paramHint.textContent = `⚠ 变量 ${name} 还没有在任何 effects 中赋值。`;
       paramHint.className = 'sec-hint token-mismatch';
     } else {
-      paramHint.textContent = `✓ parameter 会替换为变量 ${name} 的运行期值。`;
+      paramHint.textContent = `✓ 变量占位会替换为变量 ${name} 的运行期值。`;
       paramHint.className = 'sec-hint muted';
     }
   };
@@ -3910,6 +3986,10 @@ function renderInspector(inspOpts = {}) {
     markDirty();
     scheduleTreeRender();
     scheduleValidate();
+    document.querySelectorAll('textarea').forEach(area => {
+      if (!area._richEditor || area._richEditor.nodeId !== id) return;
+      try { area._richEditor.refresh(); } catch (e) { /* ignore */ }
+    });
   });
   paramWrap.append(paramInput, paramHint);
   updateParamHint();
@@ -4638,23 +4718,43 @@ function directiveChipModel(raw, prefix, argsText) {
 function parseDirectiveSegments(raw) {
   const text = String(raw ?? '');
   const out = [];
-  const re = /([#@])\(([^)]*)\)/g;
+  const re = /([#@])\(([^)]*)\)|'parameter'|\bparameter\b/g;
   let last = 0;
   let match;
   while ((match = re.exec(text))) {
     if (match.index > last) out.push({ type: 'text', text: text.slice(last, match.index) });
-    const next = text[match.index + match[0].length];
-    out.push({
-      type: 'directive', raw: match[0], prefix: match[1], args: match[2],
-      noSpace: Boolean(next) && !/\s/.test(next),
-    });
+    if (match[0] === "'parameter'" || match[0] === 'parameter') {
+      out.push({ type: 'parameter', raw: match[0] });
+    } else {
+      const next = text[match.index + match[0].length];
+      out.push({
+        type: 'directive', raw: match[0], prefix: match[1], args: match[2],
+        noSpace: Boolean(next) && !/\s/.test(next),
+      });
+    }
     last = match.index + match[0].length;
   }
   if (last < text.length) out.push({ type: 'text', text: text.slice(last) });
   return out;
 }
 
-function createDirectiveChipNode(segment) {
+function createDirectiveChipNode(segment, opts = {}) {
+  if (segment.type === 'parameter') {
+    const name = String(segment.paramValue || '').trim();
+    const label = name ? `变量占位 · ${name}` : '变量占位';
+    return el('span', {
+      class: `dir-chip param-chip tone-param${name ? '' : ' is-unset'}`,
+      contenteditable: 'false',
+      tabindex: '0',
+      role: 'button',
+      title: name ? `变量占位：${name}（点击选择变量）` : '变量占位（未选择变量，点击选择）',
+      'aria-label': `变量占位：${name || '未选择'}`,
+      dataset: { directiveRaw: segment.raw, paramToken: '1' },
+    },
+      el('span', { class: 'dir-chip-icon' }, '{}'),
+      el('span', { class: 'dir-chip-label' }, label),
+    );
+  }
   const model = directiveChipModel(segment.raw, segment.prefix, segment.args);
   const children = [];
   if (model.swatch) children.push(el('span', { class: 'dir-chip-swatch', style: { background: model.swatch } }));
@@ -4732,13 +4832,20 @@ function appendRichText(editor, text) {
   });
 }
 
-function renderRichEditor(editor, raw) {
+function renderRichEditor(editor, raw, opts = {}) {
   if (activeInlineDirective && activeInlineDirective.editor === editor) abandonActiveInlineDirective();
   const text = String(raw ?? '');
+  const paramEnabled = typeof opts.getParam === 'function';
   editor.textContent = '';
   for (const segment of parseDirectiveSegments(text)) {
     if (segment.type === 'text') appendRichText(editor, segment.text);
-    else editor.append(createDirectiveChipNode(segment));
+    else if (segment.type === 'parameter') {
+      if (!paramEnabled) appendRichText(editor, segment.raw);
+      else {
+        segment.paramValue = opts.getParam() || '';
+        editor.append(createDirectiveChipNode(segment, opts));
+      }
+    } else editor.append(createDirectiveChipNode(segment, opts));
   }
   if (text.endsWith('\n')) {
     const br = document.createElement('br');
@@ -4746,6 +4853,18 @@ function renderRichEditor(editor, raw) {
     editor.append(br);
   }
   editor.classList.toggle('is-empty', !text);
+}
+
+function findRichChipAtRawOffset(editor, target) {
+  if (!editor) return null;
+  let pos = 0;
+  for (const node of editor.childNodes) {
+    const len = serializeRichNode(node).length;
+    if (node.nodeType === 1 && node.dataset && node.dataset.paramToken === '1'
+      && target >= pos && target < pos + len) return node;
+    pos += len;
+  }
+  return null;
 }
 
 function locateRichRawOffset(editor, target) {
@@ -4816,11 +4935,14 @@ function setRichSelectionByRawOffsets(editor, start, end = start) {
 }
 
 function containsEditableDirectiveText(editor) {
+  const paramEnabled = Boolean(editor.dataset && editor.dataset.paramEnabled === '1');
   const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
   let node;
   while ((node = walker.nextNode())) {
     if (node.parentElement && node.parentElement.closest('.dir-chip')) continue;
-    if (/[#@]\([^)]*\)/.test(node.nodeValue || '')) return true;
+    const value = node.nodeValue || '';
+    if (/[#@]\([^)]*\)/.test(value)) return true;
+    if (paramEnabled && /\bparameter\b/.test(value)) return true;
   }
   return false;
 }
@@ -4878,7 +5000,9 @@ function createRichTextarea(textarea, opts = {}) {
   textarea.classList.add('rich-source');
   textarea.setAttribute('aria-hidden', 'true');
   textarea.tabIndex = -1;
-  renderRichEditor(editor, textarea.value);
+  const renderOpts = { getParam: typeof opts.getParam === 'function' ? opts.getParam : null };
+  editor.dataset.paramEnabled = renderOpts.getParam ? '1' : '0';
+  renderRichEditor(editor, textarea.value, renderOpts);
   ensureRichSelectionTracker();
   let chipActivator = null;
   let hashHandler = null;
@@ -4916,7 +5040,7 @@ function createRichTextarea(textarea, opts = {}) {
   };
   const setRawAndCaret = (raw, caret) => {
     textarea.value = raw;
-    renderRichEditor(editor, raw);
+    renderRichEditor(editor, raw, renderOpts);
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
     editor.focus({ preventScroll: true });
     setRichSelectionByRawOffsets(editor, caret);
@@ -4935,7 +5059,7 @@ function createRichTextarea(textarea, opts = {}) {
     clearTimeout(convertTimer);
     convertTimer = 0;
     const preserved = rememberSelection() ? getRichSelectionOffsets(editor) : null;
-    renderRichEditor(editor, textarea.value);
+    renderRichEditor(editor, textarea.value, renderOpts);
     if (preserved) {
       try { editor.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
       setRichSelectionByRawOffsets(editor, preserved.start, preserved.end);
@@ -4951,7 +5075,7 @@ function createRichTextarea(textarea, opts = {}) {
       textarea.value = raw;
       textarea.dispatchEvent(new Event('input', { bubbles: true }));
     }
-    renderRichEditor(editor, textarea.value);
+    renderRichEditor(editor, textarea.value, renderOpts);
     editor.focus({ preventScroll: true });
     if (preserved) setRichSelectionByRawOffsets(editor, preserved.start, preserved.end);
   };
@@ -5038,7 +5162,7 @@ function createRichTextarea(textarea, opts = {}) {
       e.preventDefault();
       e.stopPropagation();
       if (chipActivator) {
-        const index = Array.from(editor.querySelectorAll('.dir-chip')).indexOf(chipTarget);
+        const index = Array.from(editor.querySelectorAll('.dir-chip')).filter(node => !node.dataset.paramToken).indexOf(chipTarget);
         chipActivator(index, chipTarget.dataset.directiveRaw, chipTarget);
       }
       return;
@@ -5073,7 +5197,7 @@ function createRichTextarea(textarea, opts = {}) {
     e.preventDefault();
     e.stopPropagation();
     if (chipActivator) {
-      const index = Array.from(editor.querySelectorAll('.dir-chip')).indexOf(chip);
+      const index = Array.from(editor.querySelectorAll('.dir-chip')).filter(node => !node.dataset.paramToken).indexOf(chip);
       chipActivator(index, chip.dataset.directiveRaw, chip);
     }
   });
@@ -5105,10 +5229,11 @@ function createRichTextarea(textarea, opts = {}) {
       return;
     }
     if (serializeRichEditor(editor) === raw) return;
-    renderRichEditor(editor, raw);
+    renderRichEditor(editor, raw, renderOpts);
   });
   textarea._richEditor = {
     editor,
+    nodeId: opts.nodeId || null,
     getSelectionOffsets: () => getRichSelectionOffsets(editor),
     setSelectionByRawOffsets: (start, end) => {
       editor.focus({ preventScroll: true });
@@ -5141,7 +5266,202 @@ function focusRawEditor(area) {
   else if (area) area.focus();
 }
 
-function buildDirectiveBar(rawArea, onChanged, nodeParam) {
+let activeHashMenu = null;
+let activeParamPicker = null;
+
+function closeHashMenu() {
+  if (!activeHashMenu) return;
+  const current = activeHashMenu;
+  activeHashMenu = null;
+  try { if (typeof current.cleanup === 'function') current.cleanup(); } catch (e) { /* ignore */ }
+  if (current.menu && current.menu.parentNode) current.menu.remove();
+}
+
+function closeParamPicker() {
+  if (!activeParamPicker) return;
+  const current = activeParamPicker;
+  activeParamPicker = null;
+  try { if (typeof current.cleanup === 'function') current.cleanup(); } catch (e) { /* ignore */ }
+  if (current.input && typeof vsPopup !== 'undefined' && vsPopup && vsPopup.anchor === current.input) {
+    try { vsClosePopup(); } catch (e) { /* ignore */ }
+  }
+  if (current.wrap && current.wrap.parentNode) current.wrap.remove();
+}
+
+function getCaretAnchorRect(rawArea) {
+  try {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount) {
+      const rect = sel.getRangeAt(0).getBoundingClientRect();
+      if (rect && (rect.top || rect.left || rect.width || rect.height)) {
+        return { left: rect.left, top: rect.top, bottom: rect.bottom || rect.top, width: 1 };
+      }
+    }
+  } catch (e) { /* ignore */ }
+  const editor = rawArea && rawArea._richEditor && rawArea._richEditor.editor;
+  const rect = (editor || rawArea).getBoundingClientRect();
+  return { left: rect.left + 8, top: rect.top + 8, bottom: rect.top + 8, width: 1 };
+}
+
+function applyNodeParameter(nodeId, value) {
+  const node = nodeId ? getNode(nodeId) : null;
+  if (!node) return;
+  const name = String(value ?? '').trim();
+  if (name) node.parameter = name; else delete node.parameter;
+  const input = document.getElementById('param-input');
+  if (input && state.selectedId === nodeId) {
+    input.value = name;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  } else {
+    markDirty();
+    scheduleTreeRender();
+    scheduleValidate();
+  }
+  document.querySelectorAll('textarea').forEach(area => {
+    if (!area._richEditor || area._richEditor.nodeId !== nodeId) return;
+    try { area._richEditor.refresh(); } catch (e) { /* ignore */ }
+  });
+}
+
+function openParamPicker(chip, rawArea, nodeId) {
+  closeHashMenu();
+  closeParamPicker();
+  const node = nodeId ? getNode(nodeId) : null;
+  if (!node) return;
+  const wrap = el('div', { class: 'vs-dropdown param-picker' });
+  wrap.append(el('div', { class: 'vs-dropdown-group' }, '变量占位'));
+  const input = el('input', {
+    class: 'param-picker-input',
+    type: 'text',
+    list: 'varNameList',
+    value: node.parameter || '',
+    placeholder: '搜索并选择变量…',
+    autocomplete: 'off',
+  });
+  const hint = el('div', { class: 'param-picker-hint' }, '选择要替换此占位的变量；不选择表示不使用变量。');
+  const clearBtn = el('button', { class: 'vs-dropdown-item param-picker-clear', type: 'button' }, '不使用变量');
+  wrap.append(input, hint, clearBtn);
+  document.body.append(wrap);
+  const rect = chip.getBoundingClientRect();
+  vsPositionPopup(wrap, { left: rect.left, top: rect.top, bottom: rect.bottom, width: Math.max(rect.width, 240) }, { minWidth: 240, maxHeight: 240 });
+  const comboOpen = () => typeof vsPopup !== 'undefined' && vsPopup && vsPopup.kind === 'combo' && vsPopup.anchor === input;
+  const apply = (value) => {
+    applyNodeParameter(nodeId, value);
+    closeParamPicker();
+  };
+  input.addEventListener('change', () => {
+    if (!activeParamPicker || activeParamPicker.input !== input) return;
+    apply(input.value);
+  });
+  input.addEventListener('keydown', (e) => {
+    if (!activeParamPicker || activeParamPicker.input !== input) return;
+    if (e.key === 'Escape') {
+      if (comboOpen()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeParamPicker();
+      return;
+    }
+    if (e.key === 'Enter') {
+      if (comboOpen()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      apply(input.value);
+    }
+  });
+  enhanceComboInput(input);
+  clearBtn.addEventListener('mousedown', (e) => e.preventDefault());
+  clearBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    apply('');
+  });
+  const onDocDown = (e) => {
+    if (wrap.contains(e.target)) return;
+    if (e.target && e.target.closest && e.target.closest('.vs-combo-menu')) return;
+    closeParamPicker();
+  };
+  document.addEventListener('pointerdown', onDocDown, true);
+  activeParamPicker = {
+    wrap,
+    input,
+    cleanup: () => document.removeEventListener('pointerdown', onDocDown, true),
+  };
+  requestAnimationFrame(() => {
+    if (!activeParamPicker || activeParamPicker.input !== input) return;
+    try { input.focus({ preventScroll: true }); input.select(); } catch (e) { /* ignore */ }
+    if (typeof vsOpenComboMenu === 'function') vsOpenComboMenu(input, false);
+  });
+}
+
+function openHashMenu(rawArea, actions) {
+  closeParamPicker();
+  closeHashMenu();
+  const menu = el('div', { class: 'vs-dropdown hash-menu', role: 'menu' });
+  const entries = [];
+  if (actions && typeof actions.param === 'function') {
+    entries.push({ label: '变量占位', hint: '插入变量占位令牌（可选择变量）', run: actions.param });
+  }
+  if (actions && typeof actions.directive === 'function') {
+    entries.push({ label: '剧情函数', hint: '插入 #(...) 剧情函数', run: actions.directive });
+  }
+  if (!entries.length) return;
+  let active = 0;
+  const buttons = [];
+  const setActive = (index) => {
+    active = ((index % buttons.length) + buttons.length) % buttons.length;
+    buttons.forEach((btn, i) => btn.classList.toggle('is-active', i === active));
+  };
+  entries.forEach((entry, index) => {
+    const btn = vsBuildMenuItem({
+      label: entry.label,
+      tooltip: entry.hint,
+      onHover: () => setActive(index),
+      onPick: () => {
+        closeHashMenu();
+        entry.run();
+      },
+    });
+    btn.classList.add('hash-menu-item');
+    buttons.push(btn);
+    menu.append(btn);
+  });
+  document.body.append(menu);
+  vsPositionPopup(menu, getCaretAnchorRect(rawArea), { minWidth: 180, maxHeight: 200 });
+  setActive(0);
+  const onKey = (e) => {
+    if (!activeHashMenu || activeHashMenu.menu !== menu) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      e.stopPropagation();
+      setActive(active + (e.key === 'ArrowDown' ? 1 : -1));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      const entry = entries[active];
+      closeHashMenu();
+      if (entry) entry.run();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeHashMenu();
+    }
+  };
+  const onDocDown = (e) => {
+    if (menu.contains(e.target)) return;
+    closeHashMenu();
+  };
+  document.addEventListener('keydown', onKey, true);
+  document.addEventListener('pointerdown', onDocDown, true);
+  activeHashMenu = {
+    menu,
+    cleanup: () => {
+      document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('pointerdown', onDocDown, true);
+    },
+  };
+}
+
+function buildDirectiveBar(rawArea, onChanged, nodeId) {
   const bar = el('div', { class: 'directive-bar' });
   const commandOptions = [
     { value: 'stc', label: '逐字速度' }, { value: 'sts', label: '句间停顿' },
@@ -5183,39 +5503,50 @@ function buildDirectiveBar(rawArea, onChanged, nodeParam) {
     if (!editor) return;
     const matches = [...rawArea.value.matchAll(/([#@])\(([^)]*)\)/g)];
     const newIndex = matches.findIndex(match => match.index === directiveOffset);
-    const chips = [...editor.querySelectorAll('.dir-chip')];
+    const chips = [...editor.querySelectorAll('.dir-chip')].filter(node => !node.dataset.paramToken);
     if (newIndex >= 0 && chips[newIndex]) {
       openInlineDirective(newIndex, chips[newIndex], { focusType: true, cancelRaw, cancelCaret: start });
     }
   };
+  const editableNode = nodeId ? getNode(nodeId) : null;
+  const insertParameterToken = () => {
+    const val = rawArea.value;
+    const richSel = rawArea._richEditor ? rawArea._richEditor.getSelectionOffsets() : null;
+    const start = richSel ? richSel.start : (rawArea.selectionStart ?? val.length);
+    const before = val.slice(0, start);
+    const after = val.slice(start);
+    const whole = Boolean(rawArea.closest && rawArea.closest('.whole-editor'));
+    let insert = 'parameter';
+    if (!whole) {
+      const prev = before.slice(-1);
+      const next = after.slice(0, 1);
+      if (!before && !after) insert = "'parameter'";
+      else if (!before) insert = next === "'" ? 'parameter' : "parameter'";
+      else if (!after) insert = prev === "'" ? 'parameter' : "'parameter";
+      else if (prev === "'" && next === "'") insert = 'parameter';
+      else if (prev === "'") insert = "parameter'";
+      else if (next === "'") insert = "'parameter";
+      else insert = "'parameter'";
+    }
+    insertAtCursor(rawArea, insert);
+    onChanged();
+    focusRawEditor(rawArea);
+    requestAnimationFrame(() => {
+      const editor = rawArea._richEditor && rawArea._richEditor.editor;
+      if (!editor) return;
+      const chip = findRichChipAtRawOffset(editor, start + insert.indexOf('parameter'));
+      if (chip) openParamPicker(chip, rawArea, nodeId);
+    });
+  };
   addDirective.addEventListener('click', addDirectiveAtCursor);
   if (rawArea._richEditor && rawArea._richEditor.setHashHandler) {
-    rawArea._richEditor.setHashHandler(addDirectiveAtCursor);
+    if (editableNode) {
+      rawArea._richEditor.setHashHandler(() => openHashMenu(rawArea, { param: insertParameterToken, directive: addDirectiveAtCursor }));
+    } else {
+      rawArea._richEditor.setHashHandler(addDirectiveAtCursor);
+    }
   }
   bar.append(addDirective);
-  if (nodeParam) {
-    const pbtn = el('button', {
-      class: 'btn small',
-      title: '在光标处插入一个 parameter 占位词（它和前后块用单引号分隔）',
-    }, '插入 parameter');
-    pbtn.addEventListener('click', () => {
-      const val = rawArea.value;
-      const richSel = rawArea._richEditor ? rawArea._richEditor.getSelectionOffsets() : null;
-      const start = richSel ? richSel.start : (rawArea.selectionStart ?? val.length);
-      const before = val.slice(0, start);
-      const after = val.slice(start);
-      let insert = 'parameter';
-      const prevCh = before.slice(-1);
-      const nextCh = after.slice(0, 1);
-      if (before && prevCh !== "'" && prevCh !== ' ') insert = "'parameter";
-      if (after && nextCh !== "'" && nextCh !== ' ') insert = insert + "'";
-      if (before && prevCh === "'" && after && nextCh === "'") insert = "parameter'";
-      insertAtCursor(rawArea, insert);
-      onChanged();
-      focusRawEditor(rawArea);
-    });
-    bar.append(pbtn);
-  }
   const tools = el('div', { class: 'directive-tools' }, bar);
   const arg = (parts, index, fallback = '') => parts[index] ?? fallback;
   const numeric = (value, { min = 0, max = 100000, step = 1 } = {}) =>
@@ -5372,7 +5703,7 @@ function buildDirectiveBar(rawArea, onChanged, nodeParam) {
       session.flushes = [];
       commit(directiveDefaultArgs(nextName));
       finishInline(false);
-      const nextChips = [...editor.querySelectorAll('.dir-chip')];
+      const nextChips = [...editor.querySelectorAll('.dir-chip')].filter(node => !node.dataset.paramToken);
       if (nextChips[index]) {
         openInlineDirective(index, nextChips[index], { cancelRaw: session.cancelRaw, cancelCaret: session.cancelCaret });
       }
@@ -5609,7 +5940,13 @@ function buildDirectiveBar(rawArea, onChanged, nodeParam) {
           });
         };
         if (rawArea._richEditor) {
-          rawArea._richEditor.setChipActivator((index, raw, chip) => openInlineDirective(index, chip));
+          rawArea._richEditor.setChipActivator((index, raw, chip) => {
+            if (chip && chip.dataset && chip.dataset.paramToken === '1') {
+              openParamPicker(chip, rawArea, nodeId);
+              return;
+            }
+            openInlineDirective(index, chip);
+          });
         }
         return tools;
       }
@@ -5863,7 +6200,7 @@ function openBulkTextModal(opts) {
   panel.append(el('p', { class: 'bulk-tip' },
     '把整段文字粘贴进来，编辑器会按「单句 / 整段」自动分行，并可逐行生成分词与拼音（写成 text 的「正文, code」成对数组）。指令如 ',
     el('code', null, '#(sts,0)'),
-    ' 与 parameter 占位词会原样保留。',
+    ' 与变量占位令牌会原样保留。',
   ));
   const modeRow = el('div', { class: 'bulk-row' });
   const modeSeg = el('div', { class: 'seg', title: '选择分行方式' });
@@ -6069,8 +6406,13 @@ function buildWholeTextView(container, opts) {
     updateChrome();
   });
   updateMeta();
-  const richWrap = createRichTextarea(area, { className: 'whole-rich', placeholder: area.placeholder });
-  wrap.append(richWrap, buildDirectiveBar(area, () => {}, getNode(nodeId)?.parameter), meta);
+  const richWrap = createRichTextarea(area, {
+    className: 'whole-rich',
+    placeholder: area.placeholder,
+    nodeId,
+    getParam: () => getNode(nodeId)?.parameter || '',
+  });
+  wrap.append(richWrap, buildDirectiveBar(area, () => {}, nodeId), meta);
   wrap.append(el('div', { class: 'whole-warn' },
     '提示：应用会重新生成 raw 的单引号分词与 code 拼音；如需保留手工分词，请切回「单句视图」逐段编辑。'));
 
@@ -6351,7 +6693,7 @@ function analyzeVariables() {
     }
     if (node.parameter) {
       const v = ensure(node.parameter);
-      v.reads.push({ nodeId: nid, where: 'parameter', detail: `parameter = ${node.parameter}`, section: 'basic', field: 'parameter' });
+      v.reads.push({ nodeId: nid, where: 'parameter', detail: `变量占位 = ${node.parameter}`, section: 'basic', field: 'parameter' });
       const paramInfo = state.varMeta[node.parameter];
       if (paramInfo && paramInfo.type) v.types.add(paramInfo.type);
     }
@@ -6437,7 +6779,7 @@ function renderVarsMain() {
   main.textContent = '';
   const name = state.varsSelected;
   if (!name) {
-    main.append(el('div', { class: 'empty-panel' }, '在左侧选择一个变量查看类型、初始值、说明和所有引用位置。'));
+    main.append(el('div', { class: 'empty-panel' }, '在左侧选择一个变量查看类型、初始值备注、说明和所有引用位置。'));
     return;
   }
   const { byName } = analyzeVariables();
@@ -6468,20 +6810,20 @@ function renderVarsMain() {
     scheduleWorkspaceSave();
   });
   metaSection.append(el('div', { class: 'field' }, el('label', null, '说明'), descInput));
-  const initInput = el('input', { type: 'text', value: meta.initial ?? '', placeholder: '初始值' });
+  const initInput = el('input', { type: 'text', value: meta.initial ?? '', placeholder: '备注，非初值' });
   initInput.addEventListener('input', () => {
     state.varMeta[name] = { ...(state.varMeta[name] || {}), initial: initInput.value };
-    recordHistory('修改变量初始值', { mergeKey: `var-init:${name}` });
+    recordHistory('修改变量初始值备注', { mergeKey: `var-init:${name}` });
     scheduleWorkspaceSave();
   });
-  metaSection.append(el('div', { class: 'field' }, el('label', null, '初始值 / 默认值（备注，不一定在剧本开头赋值）'), initInput));
+  metaSection.append(el('div', { class: 'field' }, el('label', null, '初始值备注（不参与运行期赋值）'), initInput));
   main.append(metaSection);
 
   const renderRefs = (title, refs, kind) => {
     const sec = el('div', { class: 'var-section' });
     sec.append(el('h4', null, `${title}（${refs.length}）`));
     if (!refs.length) {
-      sec.append(el('div', { class: 'empty-list' }, kind === 'write' ? '没有任何 effects 写这个变量。' : '没有任何条件 / parameter 读取这个变量。'));
+      sec.append(el('div', { class: 'empty-list' }, kind === 'write' ? '没有任何 effects 写这个变量。' : '没有任何条件 / 变量占位读取这个变量。'));
       main.append(sec);
       return;
     }
@@ -6503,7 +6845,7 @@ function renderVarsMain() {
     main.append(sec);
   };
   renderRefs('effects 写入位置', v.writes, 'write');
-  renderRefs('条件 / parameter 读取位置', v.reads, 'read');
+  renderRefs('条件 / 变量占位读取位置', v.reads, 'read');
 
   const extra = el('div', { class: 'var-section' });
   extra.append(el('h4', null, '快速在选中节点添加 effect'));
@@ -6539,8 +6881,8 @@ function directiveErrors(raw) {
     const inside = m[1];
     const parts = inside.split(',').map(s => s.trim());
     const name = parts[0];
-    if (!KNOWN_DIRECTIVES.has(name)) {
-      out.push({ severity: 'warning', message: `未知指令 ${full}（游戏不会识别，可能当成正文念出来）` });
+    if (!isKnownDirective(name)) {
+      out.push({ severity: 'warning', message: `未知指令 ${full}（内置指令和已启用插件都没有注册它，游戏可能当成正文念出来）` });
       continue;
     }
     const nextIdx = m.index + full.length;
@@ -6567,8 +6909,8 @@ function directiveErrors(raw) {
     } else if (name === 'sgm') {
       if (!featureEnabled('minigames')) continue;
       const key = args[0] || '';
-      const customOk = Boolean(key) && /^[^\s,]+$/.test(key) && args.slice(1).every(value => !/\s/.test(value));
-      if (!customOk) out.push({ severity: 'warning', message: `指令 ${full} 参数不合法（应为 #(sgm,<小游戏id>,<参数…>)）` });
+      const customOk = Boolean(key) && /^[^\s,]+$/.test(key) && args.slice(1).every(value => /^[A-Za-z0-9_]+$/.test(value));
+      if (!customOk) out.push({ severity: 'warning', message: `指令 ${full} 参数不合法（应为 #(sgm,<小游戏id>,<参数…>)；参数只能包含字母、数字、下划线）` });
     } else if (name === 'doc') {
       if (args.length !== 1 || !['b', 'e'].includes(args[0]))
         out.push({ severity: 'warning', message: `指令 ${full} 需要 b 或 e（#(doc,b) / #(doc,e)）` });
@@ -6620,6 +6962,7 @@ function validateAll() {
   }
   const analyze = analyzeVariables();
   const allVars = analyze.byName;
+  const dynamicVars = getDynamicVarNames();
 
   const checkCondition = (cond, nodeId, where, section, extra = {}) => {
     if (!cond || !String(cond).trim()) return;
@@ -6649,11 +6992,14 @@ function validateAll() {
         field: i % 2 === 0 ? 'raw' : 'code',
       };
       if (typeof item !== 'string') {
-        push('error', nodeId, section, `${where}[${i}] 不是字符串，游戏读取时会崩。`, loc);
+        push('error', nodeId, section, `${where}[${i}]（切句后的第 ${i} 项）不是字符串，游戏读取时会崩。`, loc);
         return;
       }
+      const compact = item.replace(/\s+/g, ' ').trim();
+      const excerpt = compact.length > 60 ? `${compact.slice(0, 60)}…` : compact;
+      const whereLabel = `${where}[${i}]（切句后的第 ${i} 项${excerpt ? `，原文「${excerpt}」` : ''}）`;
       const errs = directiveErrors(item);
-      for (const e of errs) push(e.severity, nodeId, section, `${where}[${i}]：${e.message}`, loc);
+      for (const e of errs) push(e.severity, nodeId, section, `${whereLabel}：${e.message}`, { ...loc, rawText: item });
     });
     if (arr.length % 2 === 1) {
       push('warning', nodeId, section, `${where} 数组长度是奇数（${arr.length}），最后一项会被游戏忽略。`, {
@@ -6681,18 +7027,21 @@ function validateAll() {
     }
     const node = nodeRaw;
     if (node.parameter !== undefined && typeof node.parameter !== 'string') {
-      push('warning', id, 'basic', 'parameter 必须是字符串；游戏会忽略非字符串值。', { field: 'parameter' });
+      push('warning', id, 'basic', '变量占位（parameter）必须是字符串；游戏会忽略非字符串值。', { field: 'parameter' });
     } else if (typeof node.parameter === 'string' && node.parameter.trim()) {
+      if (!isValidVarName(node.parameter)) {
+        push('error', id, 'basic', `变量占位引用的变量名「${node.parameter}」不合法：只能包含字母、数字、下划线，且不能以数字开头。`, { field: 'parameter' });
+      }
       const texts = [];
       if (Array.isArray(node.text)) texts.push(...node.text.map(String));
       if (Array.isArray(node.random_texts)) {
         for (const rt of node.random_texts) if (rt && Array.isArray(rt.text)) texts.push(...rt.text.map(String));
       }
-      const hasToken = texts.some(s => s.split("'").includes('parameter'));
-      if (!hasToken) push('warning', id, 'basic', `设置了 parameter="${node.parameter}"，但没有任何段落包含单独的 parameter 占位块。`, { field: 'parameter' });
+      const hasToken = texts.some(s => /(^|')parameter(?='|$)/.test(s));
+      if (!hasToken) push('warning', id, 'basic', `设置了变量占位="${node.parameter}"，但没有任何段落包含变量占位令牌。`, { field: 'parameter' });
       const pInfo = allVars.get(node.parameter);
-      if (pInfo && !pInfo.writes.length) {
-        push('warning', id, 'basic', `parameter 引用的变量 ${node.parameter} 没有被任何 effects 赋值。`, { field: 'parameter' });
+      if (pInfo && !pInfo.writes.length && !dynamicVars.has(node.parameter)) {
+        push('warning', id, 'basic', `变量占位引用的变量 ${node.parameter} 没有被任何 effects 赋值。`, { field: 'parameter' });
       }
     }
     if (node.hide_bar !== undefined && typeof node.hide_bar !== 'boolean') {
@@ -6756,6 +7105,8 @@ function validateAll() {
             }
           } else if (typeof eff.key !== 'string' || !eff.key.trim()) {
             push('warning', id, 'effects', `effects[${ei}] 没有填写变量名 key，游戏里不会生效。`, { effectIndex: ei, field: 'key' });
+          } else if (!isValidVarName(eff.key)) {
+            push('error', id, 'effects', `effects[${ei}].key 变量名「${eff.key}」不合法：只能包含字母、数字、下划线，且不能以数字开头。`, { effectIndex: ei, field: 'key' });
           }
           checkCondition(eff.condition, id, `effects[${ei}]`, 'effects', { effectIndex: ei, field: 'condition' });
           if (eff.condition !== undefined && typeof eff.condition !== 'string') {
@@ -6783,9 +7134,9 @@ function validateAll() {
   }
   // 未赋值变量（按变量聚合，提示一次）
   for (const v of allVars.values()) {
-    if (v.reads.length && !v.writes.length) {
+    if (v.reads.length && !v.writes.length && !dynamicVars.has(v.name)) {
       const first = v.reads[0];
-      push('warning', first.nodeId, first.section || 'basic', `变量 ${v.name} 只在条件/parameter 中被读取，从未被任何 effects 赋值，运行期会取默认值 / 条件不成立。`, refExtra(first));
+      push('warning', first.nodeId, first.section || 'basic', `变量 ${v.name} 只在条件/变量占位中被读取，从未被任何 effects 赋值，运行期会取默认值 / 条件不成立。`, refExtra(first));
     }
     if (v.types.size > 1) {
       const first = (v.writes[0] || v.reads[0]);
@@ -6803,8 +7154,19 @@ function validateAll() {
       }
     }
   }
+  const suppress = (predicate) => {
+    if (typeof predicate !== 'function') return 0;
+    let removed = 0;
+    for (let i = issues.length - 1; i >= 0; i -= 1) {
+      if (predicate(issues[i])) {
+        issues.splice(i, 1);
+        removed += 1;
+      }
+    }
+    return removed;
+  };
   if (typeof window !== 'undefined' && window.PlotKernel && typeof window.PlotKernel.emitSync === 'function') {
-    window.PlotKernel.emitSync('editor/collect-issues', { issues, push });
+    window.PlotKernel.emitSync('editor/collect-issues', { issues, push, suppress, remove: suppress });
   }
   const order = { error: 0, warning: 1, info: 2 };
   const locNum = (v) => (typeof v === 'number' ? v : 9999);
@@ -7075,8 +7437,8 @@ function openHelpModal() {
       ['#(get,id)', '获得道具'],
       ['#(msc,N)', '切换背景音乐（0 = 停止）'],
       ['#(ach,id)', '解锁成就（id 见「成就」标签页；重演 / 回想重放不会重复解锁）'],
-      ['图形指令', '正文里的 #(…) / @(…) 自动显示为紧凑图形令牌；点击令牌可在原地切换类型并编辑参数（✓ / Enter / Esc / 点击别处完成），工具栏 ＋ 或正文里手动输入半角 #（包括中文输入法）都会在光标处插入指令并立刻打开类型与参数选择，指令后缺少空格会显示警告；手动输入或粘贴完整指令会自动转换，光标紧邻令牌时按 Backspace / Delete 删除。函数编辑时按 Backspace 会放弃并恢复原文；条件文字表达式在图形编辑上方并双向同步，图形编辑采用 Scratch 式拼接，支持分组 / 拆组；剧情 effects 与消耗品效果均使用 Scratch 风格积木编辑，无值操作不显示值控件。'],
-      ['parameter', '单独的 parameter 块会被替换成节点 parameter 变量值'],
+      ['图形指令', '正文里的 #(…) / @(…) 自动显示为紧凑图形令牌；点击令牌可在原地切换类型并编辑参数（✓ / Enter / Esc / 点击别处完成），工具栏 ＋ 或正文里手动输入半角 #（包括中文输入法）都会弹出选择窗口（变量占位 / 剧情函数），指令后缺少空格会显示警告；手动输入或粘贴完整指令会自动转换，光标紧邻令牌时按 Backspace / Delete 删除。函数编辑时按 Backspace 会放弃并恢复原文；条件文字表达式在图形编辑上方并双向同步，图形编辑采用 Scratch 式拼接，支持分组 / 拆组；剧情 effects 与消耗品效果均使用 Scratch 风格积木编辑，无值操作不显示值控件。'],
+      ['变量占位', '正文里的 parameter 块显示为图形令牌（变量占位），点击令牌用搜索框选择要替换的变量；每个变量占位都可以不选择变量（不使用）。'],
     ]),
     card('整段输入 / 自动分行', [
       ['整段输入…', '粘贴一段文字，自动切句 / 拆行，实时预览后写入 text'],
@@ -7383,8 +7745,12 @@ function renderTokenSegmentCard(seg, isEditing, opts = {}) {
     rawField.append(el('label', null, '原文 raw（含指令与单引号分词）'));
     rawArea = el('textarea', { class: 'raw-input', rows: 4, spellcheck: 'false', style: { width: '100%' } });
     rawArea.value = getRaw();
-    const rawEditor = createRichTextarea(rawArea, { className: 'token-rich' });
-    rawField.append(rawEditor, buildDirectiveBar(rawArea, () => {}, getNode(seg.nodeId)?.parameter));
+    const rawEditor = createRichTextarea(rawArea, {
+      className: 'token-rich',
+      nodeId: seg.nodeId,
+      getParam: () => getNode(seg.nodeId)?.parameter || '',
+    });
+    rawField.append(rawEditor, buildDirectiveBar(rawArea, () => {}, seg.nodeId));
     editor.append(rawField);
 
     const codeField = el('div', { class: 'field' });
@@ -9185,8 +9551,44 @@ async function openOpenScriptModal() {
       endActivity();
     }
   };
+  const doRename = (item) => {
+    const body = el('div');
+    body.append(el('p', null, '修改脚本名称（脚本 id 不变）。'));
+    body.append(el('label', { class: 'field-label' }, '脚本名称'));
+    const input = el('input', { type: 'text', value: item.name || '' });
+    body.append(input);
+    let busy = false;
+    const saveBtn = el('button', { class: 'btn primary' }, '保存');
+    saveBtn.addEventListener('click', async () => {
+      if (busy) return;
+      const name = input.value.trim();
+      if (!name) { toast('请输入脚本名称', 'err'); input.focus(); return; }
+      if (name === item.name) { closeModal(); await openOpenScriptModal(); return; }
+      busy = true;
+      saveBtn.disabled = true;
+      try {
+        await renameScript(item.id, name);
+        closeModal();
+        toast(`已重命名脚本「${name}」`, 'ok');
+        await openOpenScriptModal();
+      } catch (err) {
+        toast(`重命名脚本失败：${err.message}`, 'err');
+        saveBtn.disabled = false;
+        busy = false;
+      }
+    });
+    openModal({
+      title: '重命名脚本',
+      body,
+      buttons: [
+        el('button', { class: 'btn ghost', on: { click: () => { closeModal(); openOpenScriptModal(); } } }, '取消'),
+        saveBtn,
+      ],
+    });
+    setTimeout(() => { input.focus(); input.select(); }, 0);
+  };
   const doDelete = async (item) => {
-    const ok = await askConfirm('删除脚本', `确定要删除脚本「${item.name}」吗？此操作不可撤销。`, '删除', true);
+    const ok = await askConfirm('删除脚本', `确定要删除脚本「${item.name}」吗？脚本目录里的道具、音乐、成就数据也会一起被移除；删除后会进入「最近删除」，可以在打开脚本面板里恢复（浏览器模式最多保留 10 条）。`, '删除', true);
     if (!ok) return;
     try {
       const wasActive = state.currentScriptId === item.id;
@@ -9215,13 +9617,54 @@ async function openOpenScriptModal() {
     const actions = el('div', { class: 'script-actions' });
     const openBtn = el('button', { class: 'btn small' + (active ? '' : ' primary') }, active ? '当前' : (opened ? '切换' : '打开'));
     openBtn.addEventListener('click', () => doOpen(item.id, item.name));
+    const renameBtn = el('button', { class: 'btn small' }, '重命名');
+    renameBtn.addEventListener('click', () => doRename(item));
     const delBtn = el('button', { class: 'btn small danger' }, '删除');
     delBtn.addEventListener('click', () => doDelete(item));
-    actions.append(openBtn, delBtn);
+    actions.append(openBtn, renameBtn, delBtn);
     row.append(infoCol, actions);
     list.append(row);
   }
   body.append(list);
+  let trashItems = [];
+  try { trashItems = await listScriptTrash(); } catch (err) { trashItems = []; }
+  if (trashItems.length) {
+    body.append(el('label', { class: 'field-label' }, '最近删除'));
+    const trashList = el('div', { class: 'script-list' });
+    const doRestore = async (item) => {
+      const endActivity = beginActivity('正在恢复脚本…');
+      try {
+        const restored = await restoreScript(item.trashName);
+        closeModal();
+        toast(`已恢复脚本「${restored.name || item.name}」`, 'ok');
+        if (restored.id) {
+          await openScriptTab(restored.id, { name: restored.name || item.name });
+          closeModal();
+        } else {
+          await openOpenScriptModal();
+        }
+      } catch (err) {
+        toast(`恢复脚本失败：${err.message}`, 'err');
+      } finally {
+        endActivity();
+      }
+    };
+    for (const item of trashItems) {
+      const row = el('div', { class: 'script-row' });
+      const infoCol = el('div', { class: 'script-info' });
+      infoCol.append(
+        el('div', { class: 'script-name' }, item.name || item.id),
+        el('div', { class: 'script-meta' }, `${item.nodeCount ?? 0} 节点` + (item.deletedAt ? ` · 删除于 ${String(item.deletedAt).replace('T', ' ').slice(0, 19)}` : '')),
+      );
+      const actions = el('div', { class: 'script-actions' });
+      const restoreBtn = el('button', { class: 'btn small' }, '恢复');
+      restoreBtn.addEventListener('click', () => doRestore(item));
+      actions.append(restoreBtn);
+      row.append(infoCol, actions);
+      trashList.append(row);
+    }
+    body.append(trashList);
+  }
   body.append(el('label', { class: 'field-label' }, '从脚本文件夹导入为新脚本'));
   const fileInput = el('input', {
     class: 'file-picker-input',
@@ -9300,7 +9743,7 @@ function buildPreviewTokens(raw, code, replaceParam) {
   return contentTokens.map((content, i) => {
     let ch = content;
     const py = codeTokens[i] ?? ' ';
-    if (replaceParam && content === 'parameter') ch = replaceParam;
+    if (replaceParam !== null && replaceParam !== undefined && content === 'parameter') ch = replaceParam;
     return { ch, py };
   });
 }
@@ -9333,7 +9776,7 @@ function openPreviewModal() {
   body.append(el('div', { class: 'preview-meta' },
     el('span', null, `节点：${id}`),
     Array.isArray(node.choices) && node.choices.length ? el('span', null, `选项 ${node.choices.length} 条`) : el('span', null, '结局节点（无选项）'),
-    node.parameter ? el('span', null, `parameter = ${node.parameter}`) : null,
+    node.parameter ? el('span', null, `变量占位 = ${node.parameter}`) : null,
     node.hide_bar ? el('span', null, 'hide_bar') : null,
   ));
   if (!segments.length) {
@@ -9350,7 +9793,7 @@ function openPreviewModal() {
   segments.forEach((s, i) => segSelect.append(el('option', { value: String(i) }, s.label)));
   const firstVisible = segments.findIndex(s => flattenRawTokens(s.raw).some(t => String(t).trim()));
   if (firstVisible > 0) segSelect.value = String(firstVisible);
-  const paramInput = el('input', { type: 'text', value: node.parameter ? (state.varMeta[node.parameter]?.initial || '（parameter）') : '', placeholder: 'parameter 替换值' });
+  const paramInput = el('input', { type: 'text', value: node.parameter ? (state.varMeta[node.parameter]?.initial || '（变量值）') : '', placeholder: '变量占位替换值' });
   const alignSel = opts([
     { value: 'left', label: '左对齐' },
     { value: 'center', label: '居中' },
@@ -9360,7 +9803,7 @@ function openPreviewModal() {
   const controls = el('div', { class: 'preview-controls' });
   controls.append(
     el('label', { class: 'muted small' }, '段落 ', segSelect),
-    node.parameter ? el('label', { class: 'muted small' }, ' parameter 值 ', paramInput) : '',
+    node.parameter ? el('label', { class: 'muted small' }, ' 变量占位值 ', paramInput) : '',
     el('label', { class: 'muted small' }, '速度(ms) ', speedInput),
     el('button', { class: 'btn small', id: 'btnPrevPlay' }, '▶ 重新播放'),
     el('button', { class: 'btn small', id: 'btnPrevAll' }, '全部显示'),
@@ -9386,7 +9829,7 @@ function openPreviewModal() {
     stopPreviewTimer();
     const seg = segments[Number(segSelect.value || 0)];
     const info = extractDirectiveInfo(seg.raw);
-    tokens = buildPreviewTokens(seg.raw, seg.code, node.parameter ? (paramInput.value || '') : null);
+    tokens = buildPreviewTokens(seg.raw, seg.code, node.parameter ? (paramInput.value || '') : '');
     if (info.align) alignSel.value = info.align;
     speedInput.value = String(info.stc || 0);
     line.style.color = info.fg || '#f7f7f7';
@@ -9408,7 +9851,7 @@ function openPreviewModal() {
   paramInput.addEventListener('input', () => {
     const seg = segments[Number(segSelect.value || 0)];
     const info = extractDirectiveInfo(seg.raw);
-    tokens = buildPreviewTokens(seg.raw, seg.code, node.parameter ? (paramInput.value || '') : null);
+    tokens = buildPreviewTokens(seg.raw, seg.code, node.parameter ? (paramInput.value || '') : '');
     renderLine();
   });
   alignSel.addEventListener('change', () => { line.style.textAlign = alignSel.value; });
@@ -10175,7 +10618,7 @@ async function createScript({ name, example = false, plotData = null, bundle = n
       await fetchJSON('/api/plot', { method: 'POST', body: { data: normalizePlotData(plotData) } });
     }
   } catch (err) {
-    try { await deleteScript(id); } catch (e) { /* ignore */ }
+    try { await deleteScript(id, { permanent: true }); } catch (e) { /* ignore */ }
     if (prevActive) { try { await openScript(prevActive); } catch (e) { /* ignore */ } }
     throw err;
   }
@@ -10193,15 +10636,48 @@ async function openScript(id) {
   await fetchJSON('/api/scripts/open', { method: 'POST', body: { id } });
 }
 
-async function deleteScript(id) {
+async function deleteScript(id, opts = {}) {
+  const keepInTrash = opts.permanent !== true;
   if (state.staticMode) {
     const store = readScriptStore();
+    const record = store.scripts[id];
+    if (record && keepInTrash) {
+      const trash = readScriptTrash();
+      trash.unshift({ id, name: record.name || id, deletedAt: new Date().toISOString(), record });
+      writeScriptTrash(trash);
+    }
     delete store.scripts[id];
     if (store.activeId === id) store.activeId = null;
     writeScriptStore(store);
     return;
   }
-  await fetchJSON('/api/scripts/delete', { method: 'POST', body: { id } });
+  await fetchJSON('/api/scripts/delete', { method: 'POST', body: { id, permanent: !keepInTrash } });
+}
+
+async function renameScript(id, name) {
+  const sid = String(id || '').trim();
+  const nextName = String(name || '').trim();
+  if (!sid) throw new Error('缺少脚本 id');
+  if (!nextName) throw new Error('脚本名称不能为空');
+  if (state.staticMode) {
+    const store = readScriptStore();
+    const rec = store.scripts[sid];
+    if (!rec) throw new Error('脚本不存在');
+    rec.name = nextName;
+    rec.updatedAt = new Date().toISOString();
+    writeScriptStore(store);
+  } else {
+    await fetchJSON('/api/scripts/rename', { method: 'POST', body: { id: sid, name: nextName } });
+  }
+  const meta = (state.scripts || []).find(s => s.id === sid);
+  if (meta) meta.name = nextName;
+  const tab = (state.openScripts || []).find(t => t.id === sid);
+  if (tab) tab.name = nextName;
+  if (state.currentScriptId === sid) state.scriptName = nextName;
+  if (typeof refreshScriptsMeta === 'function') await refreshScriptsMeta();
+  else { renderScriptTabs(); updatePathUI(); }
+  writeOpenScriptsStore();
+  return { id: sid, name: nextName };
 }
 
 /* --------------------------------------------------------- script tabs */
@@ -11492,6 +11968,9 @@ async function init() {
     try { await window.PlotPluginUI.init(); } catch (err) { console.warn('[plugins] 初始化插件系统失败：', err); }
   }
   await loadPlot();
+  if (window.PlotUpdater && typeof window.PlotUpdater.init === 'function') {
+    try { window.PlotUpdater.init(); } catch (err) { console.warn('[updater] 初始化更新检查失败：', err); }
+  }
 }
 
 document.addEventListener('DOMContentLoaded', init);

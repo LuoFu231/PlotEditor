@@ -46,10 +46,6 @@ function el(tag, props, ...children) {
   return node;
 }
 
-const KNOWN_DIRECTIVES = new Set([
-  'fcl', 'bcl', 'stc', 'sts', 'stl', 'cls', 'sgm', 'doc', 'get', 'msc', 'ach',
-]);
-
 const state = {
   modalOpen: false,
   modalOnClose: null,
@@ -147,8 +143,22 @@ window.PlotEditorFeatures = {
 
 const MINIGAME_CHANNEL = 'plot-minigame';
 
+const MINIGAME_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 function sanitizeVarName(value) {
-  return String(value == null ? '' : value).trim().replace(/[^A-Za-z0-9_]/g, '_') || 'minigame';
+  let name = String(value == null ? '' : value).trim().replace(/[^A-Za-z0-9_]/g, '_') || 'minigame';
+  if (/^[0-9]/.test(name)) name = `_${name}`;
+  return name;
+}
+
+function isValidMinigameVarName(value) {
+  return MINIGAME_VAR_NAME_RE.test(String(value == null ? '' : value).trim());
+}
+
+function normalizeResultVarName(value) {
+  const name = String(value == null ? '' : value).trim();
+  if (!name) return '';
+  return isValidMinigameVarName(name) ? name : sanitizeVarName(name);
 }
 
 function expandTemplate(tpl, vars) {
@@ -204,27 +214,33 @@ function buildResultVariables(game, sgmArgs, result) {
   const params = list.slice(1);
   const argVars = { id: sanitizeVarName(game.id), key: keyVar, sgm: keyVar };
   params.forEach((v, i) => { argVars[`arg${i}`] = v; });
+  (Array.isArray(game.params) ? game.params : []).forEach((name, i) => {
+    const paramName = String(name == null ? '' : name).trim();
+    if (isValidMinigameVarName(paramName) && !Object.prototype.hasOwnProperty.call(argVars, paramName)) {
+      argVars[paramName] = params[i] === undefined ? '' : params[i];
+    }
+  });
   const vars = {};
   const win = Boolean(result && result.win);
-  const winVar = game.winVar ? expandTemplate(game.winVar, argVars) : `is_game_${keyVar}_win`;
+  const winVar = normalizeResultVarName(game.winVar ? expandTemplate(game.winVar, argVars) : `is_game_${keyVar}_win`);
   if (winVar) vars[winVar] = win;
   if (game.argWinVar && params.length && params[0] !== '') {
-    const argWinVar = expandTemplate(game.argWinVar, argVars);
+    const argWinVar = normalizeResultVarName(expandTemplate(game.argWinVar, argVars));
     if (argWinVar) vars[argWinVar] = win;
   }
   if (game.scoreVar && result && result.score !== undefined && result.score !== null && result.score !== '') {
-    const scoreVar = expandTemplate(game.scoreVar, argVars);
+    const scoreVar = normalizeResultVarName(expandTemplate(game.scoreVar, argVars));
     if (scoreVar) vars[scoreVar] = result.score;
   }
   for (const [rawKey, path] of Object.entries(game.variables || {})) {
-    const keyName = expandTemplate(rawKey, argVars);
+    const keyName = normalizeResultVarName(expandTemplate(rawKey, argVars));
     if (!keyName) continue;
     const value = getPath(result, path);
     if (value !== undefined) vars[keyName] = value;
   }
   if (result && result.variables && typeof result.variables === 'object' && !Array.isArray(result.variables)) {
     for (const [k, v] of Object.entries(result.variables)) {
-      const name = String(k || '').trim();
+      const name = normalizeResultVarName(k);
       if (name) vars[name] = v;
     }
   }
