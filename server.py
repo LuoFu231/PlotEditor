@@ -21,7 +21,7 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 TOOL_DIR = Path(__file__).resolve().parent
 ROOT = TOOL_DIR
@@ -41,6 +41,31 @@ LOCK = threading.Lock()
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+AUDIO_MIME = {
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".webm": "audio/webm",
+}
+
+
+def is_music_file_ref(file: str) -> bool:
+    text = (file or "").strip()
+    if not text:
+        return False
+    if re.match(r"^https?://", text, re.I):
+        return True
+    if re.match(r"^data:audio/", text, re.I):
+        return True
+    if re.match(r"^(?:[a-z]+:|[\\/])", text, re.I) or ".." in re.split(r"[\\/]", text):
+        return False
+    return True
 
 # 分词 / 拼音逻辑放在 static/py/tokenizer.py，本地服务与 Pyodide 静态版共用同一份实现。
 sys.path.insert(0, str(TOOL_DIR / "static" / "py"))
@@ -186,9 +211,8 @@ def write_music(data: dict) -> None:
         for field in ("name", "file"):
             if not isinstance(track.get(field), str) or not track[field].strip():
                 raise ValueError(f"tracks[{index}].{field} 不能为空")
-        file_path = track["file"].replace("\\", "/")
-        if file_path.startswith("/") or re.match(r"^[A-Za-z]:", file_path) or ".." in file_path.split("/"):
-            raise ValueError(f"tracks[{index}].file 必须是仓库内相对路径，不能包含 ..")
+        if not is_music_file_ref(track["file"]):
+            raise ValueError(f"tracks[{index}].file 必须是相对路径（不能包含 ..）或 http(s) / data 音频地址")
     default_track = data.get("default_track", data["tracks"][0]["id"] if data["tracks"] else 0)
     if isinstance(default_track, bool) or not isinstance(default_track, int) or (default_track != 0 and default_track not in ids):
         raise ValueError("default_track 必须是 0 或曲目表中存在的编号")
@@ -360,6 +384,7 @@ def normalize_plugin(raw: dict) -> dict:
         "name": str(raw.get("name") or pid).strip() or pid,
         "description": str(raw.get("description") or ""),
         "version": str(raw.get("version") or "1.0.0"),
+        "apiVersion": str(raw.get("apiVersion") or "^1.0.0").strip() or "^1.0.0",
         "permissions": [str(p) for p in permissions],
         "enabled": raw.get("enabled") is not False,
         "code": code,
@@ -644,8 +669,94 @@ class Handler(BaseHTTPRequestHandler):
             ".png": "image/png",
             ".woff2": "font/woff2",
             ".md": "text/markdown; charset=utf-8",
-        }.get(suffix, "application/octet-stream")
+        }.get(suffix) or AUDIO_MIME.get(suffix, "application/octet-stream")
         self._send(200, candidate.read_bytes(), ctype)
+
+    def _serve_music_file(self, query: str) -> None:
+        params = parse_qs(query)
+        raw = (params.get("path") or [""])[0]
+        rel = unquote(raw).strip().replace("\\", "/")
+        if not rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel) or ".." in rel.split("/"):
+            self._error(400, "invalid audio path")
+            return
+        suffix = Path(rel).suffix.lower()
+        ctype = AUDIO_MIME.get(suffix)
+        if not ctype:
+            self._error(400, "unsupported audio type")
+            return
+        bases = [ROOT, MUSIC_PATH.parent, DATA_DIR, STATIC_DIR]
+        candidate = None
+        seen = set()
+        for base in bases:
+            try:
+                base_resolved = base.resolve()
+            except OSError:
+                continue
+            key = str(base_resolved)
+            if key in seen:
+                continue
+            seen.add(key)
+            target = (base_resolved / rel).resolve()
+            try:
+                target.relative_to(base_resolved)
+            except ValueError:
+                continue
+            if target.is_file():
+                candidate = target
+                break
+        if candidate is None:
+            self._error(404, "audio file not found")
+            return
+        try:
+            data = candidate.read_bytes()
+        except OSError as exc:
+            self._error(500, f"读取音频失败：{exc}")
+            return
+        start = 0
+        end = len(data) - 1
+        status = 200
+        range_header = self.headers.get("Range")
+        if range_header and range_header.startswith("bytes=") and data:
+            spec = range_header[6:].split(",")[0].strip()
+            if "-" in spec:
+                left, right = spec.split("-", 1)
+                try:
+                    if left == "":
+                        length = int(right)
+                        if length <= 0:
+                            raise ValueError
+                        start = max(0, len(data) - length)
+                    else:
+                        start = int(left)
+                        if right:
+                            end = min(end, int(right))
+                except ValueError:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{len(data)}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if start > end or start >= len(data):
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{len(data)}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                end = min(end, len(data) - 1)
+                status = 206
+        body = data[start:end + 1] if data else b""
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     # ---------- routes ----------
     def do_GET(self) -> None:  # noqa: N802
@@ -739,6 +850,11 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(500, f"读取工作区失败：{exc}")
                     return
             self._json(200, {"ok": True, **entry, "path": plot_key(PLOT_PATH)})
+            return
+        if route == "/api/music-file":
+            with LOCK:
+                sync_active_script()
+            self._serve_music_file(parsed.query)
             return
         if route == "/" or route.startswith("/static/"):
             self._serve_static(route[len("/static/"):] if route.startswith("/static/") else "")

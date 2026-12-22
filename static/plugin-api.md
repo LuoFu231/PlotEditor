@@ -2,7 +2,7 @@
 
 PlotEditor 采用 Cordis 风格的插件化架构：内核只负责**插件加载 / 卸载 / 依赖解析 / 服务容器 / 事件总线**；编辑器里的存储、界面、工具注册表、提示词、命令、编辑器 API、MCP 客户端、内置脚本编辑工具、插件管理器本身，全部是注册在内核上的插件。
 
-内置 Agent 也可以读写本编辑器插件：通过 `get_plugin_api` 读取本文档，用 `create_plugin` / `update_plugin` 创建、修改、调试插件，插件注册的新工具会在下一次模型调用时自动出现在 Agent 的工具列表里。
+内置 Agent 也可以读写本编辑器插件：通过 `get_plugin_api` 读取本文档，用 `create_plugin` / `update_plugin` 创建、修改插件。出于安全考虑，Agent 创建或更新的插件以及导入的插件**默认禁用且不会执行**，需要用户在插件管理面板审查代码后手动点击「启用」才会加载；插件加载成功后，它注册的新工具会在下一次模型调用时自动出现在 Agent 的工具列表里。
 
 ---
 
@@ -34,7 +34,7 @@ ctx.registerPrompt({
 });
 ```
 
-保存后插件立即加载：`count_words` 出现在 Agent 工具列表和统一工具注册表 `PlotKernel.getService('tools')` 里；禁用或删除插件时，内核会按注册的逆序自动回滚它注册的所有服务、工具、命令、提示词与面板。
+在插件管理面板勾选「启用并立即加载」并保存后，插件立即加载：`count_words` 出现在 Agent 工具列表和统一工具注册表 `PlotKernel.getService('tools')` 里；禁用或删除插件时，内核会按注册的逆序自动回滚它注册的所有服务、工具、命令、提示词与面板。
 
 也可以导出 `apply` 函数（可选）：
 
@@ -56,6 +56,7 @@ function apply(ctx, config) {
   "name": "字数统计",
   "description": "统计脚本字数",
   "version": "1.0.0",
+  "apiVersion": "^1.0.0",
   "permissions": ["editor:read", "agent:tools"],
   "enabled": true,
   "config": {},
@@ -70,6 +71,8 @@ function apply(ctx, config) {
 - **静态 / 在线版**（GitHub Pages）：存放在浏览器 `localStorage` 的 `plotEditorPlugins` 键（`{"version":1,"plugins":[...]}`）。
 - **内置插件禁用列表**：保存在 `localStorage` 的 `plotEditorPluginDisabledBuiltins`（JSON 数组）。
 - **插件私有存储**：`ctx.storage` 使用 `localStorage`，键前缀为 `plotEditorPluginData:<插件id>:`。
+- **API 版本兼容**：`apiVersion` 声明插件要求的插件 API 版本范围（semver，默认 `^1.0.0`），支持 `^`、`~`、`>=`、`>`、`<=`、`<`、`=`、空格表示 AND、`||` 表示 OR、`*` 表示任意版本。加载时会与内核当前 API 版本（当前 `1.0.0`）比对，不兼容时加载失败并在 `error` 中给出明确提示。
+- **导出 / 导入**：插件管理面板支持把用户插件导出为 `{"format":"plot-editor-plugin","formatVersion":1,"plugin":{...}}` JSON 文件，也支持导入导出的 JSON（单个对象、数组或 `{"plugins":[...]}` 均可）。导入的插件一律保存为禁用状态，不执行代码，需用户在面板中审查后手动启用；同名用户插件默认跳过，确认覆盖后才替换。
 
 ### 插件状态
 
@@ -225,13 +228,14 @@ ctx.registerCommand({
 
 编辑器服务把当前脚本暴露为稳定 API：
 
-- **只读**：`isReady()`、`getScriptInfo()`、`getData()`、`getNodes()`、`getNode(id)`、`getItems()`、`getMusic()`、`getAchievements()`、`getVariableMeta()`、`getIssues()`、`getSelection()`、`getScripts()`、`getValidation()`、`validate()`
-- **节点**：`createNode(args)`、`updateNode(args)`、`deleteNode(id)`、`renameNode(id, newId)`、`setStartNode(id)`
-- **变量 / 道具 / 成就 / 曲目**：`updateVariable(name, patch)`、`createItem/updateItem/deleteItem`、`createAchievement/updateAchievement/deleteAchievement`、`createMusicTrack/updateMusicTrack/deleteMusicTrack`
+- **只读**：`isReady()`、`getScriptInfo()`、`getData()`、`getNodes()`、`getNode(id)`、`getVariableMeta()`、`getIssues()`、`getSelection()`、`getScripts()`、`getValidation()`、`validate()`
+- **节点与变量**：`createNode(args)`、`updateNode(args)`、`deleteNode(id)`、`renameNode(id, newId)`、`setStartNode(id)`、`updateVariable(name, patch)`
 - **界面与脚本**：`selectNode(id)`、`fitView()`、`save()`、`reload()`、`listScripts()`、`createScript(opts)`、`openScript(id)`
 - **工具函数 `ctx.editor.utils`**：`conditionSyntaxError(expr)`、`splitPassageToLines(text, mode, maxLen)`、`linesToPairs(lines, tokenize)`、`combinedRawText(textArray)`、`uniqueNodeId(base)`
 
-节点 / 道具等写操作与内置 Agent 工具共用同一套实现（会记录撤销历史并触发校验）。编辑器尚未加载完成时调用会抛 `编辑器尚未初始化`。
+`getScriptInfo().dirty` 只反映脚本数据本身是否修改；道具 / 音乐 / 成就的脏状态由对应功能插件的 `dirty()` 提供。节点 / 变量写操作与内置 Agent 工具共用同一套实现（会记录撤销历史并触发校验）。编辑器尚未加载完成时调用会抛 `编辑器尚未初始化`。
+
+道具、音乐、成就的读取与修改接口不在 `core:editor` 里，而是由可禁用的功能插件分别通过 `ctx.items` / `ctx.music` / `ctx.achievements` 暴露（见 4.11）。
 
 ### 4.7 `mcp`（`core:mcp`）
 
@@ -267,8 +271,11 @@ MCP 工具会被 `core:mcp` 自动注册到统一 `tools` 注册表（`source` �
 | `get(id)` | 获取单个插件完整记录（用户插件包含 `code`） |
 | `commands()` / `panels()` | 列出全部命令 / 面板 |
 | `runCommand(id, args)` | 执行命令 |
-| `save(record)` | 校验语法、保存并立即加载；返回 `{ ok, plugin, error }`，加载失败不抛异常 |
+| `save(record)` | 校验语法、保存；`enabled` 为真时立即加载，为假时保存为禁用状态；返回 `{ ok, plugin, error }`，加载失败不抛异常 |
 | `remove(id)` | 删除用户插件并回滚 |
+| `exportPlugin(id)` | 导出用户插件为可分享的 JSON 对象（内置插件不能导出） |
+| `parseImportPayload(payload)` | 解析并校验导入的插件 JSON（字符串或对象），返回默认禁用的插件记录数组 |
+| `importPlugins(payload, { overwrite? })` | 导入插件并保存为禁用状态，不执行代码；返回 `{ ok, results }` |
 | `setEnabled(id, enabled)` | 启用 / 禁用插件；返回 `{ ok, plugin, error }` |
 | `reload(id, patch?)` / `reloadAll()` | 重载指定插件 / 全部可重载插件 |
 | `readApiDoc()` | 读取本文档（失败时返回内嵌摘要） |
@@ -280,10 +287,9 @@ MCP 工具会被 `core:mcp` 自动注册到统一 `tools` 注册表（`source` �
 | 方法 | 说明 |
 | --- | --- |
 | `isOpen()` / `isFinished()` | 当前是否有进行中的游玩 / 是否已结束 |
-| `getInfo()` | `{ open, finished, nodeId, steps, visited, pendingDirective, vars, items, achievements, music, scriptMeta }` |
-| `getScript()` / `getMeta()` / `getContext()` / `getCurrent()` / `getCurrentNodeId()` / `getSteps()` | 读取当前游玩脚本、上下文与节点 |
+| `getInfo()` | `{ open, finished, nodeId, steps, visited, pendingDirective, vars, scriptMeta }`；资源状态由对应功能插件的 `held` / `unlocked` / `current` 读取 |
+| `getScript()` / `getMeta()` / `getContext()` / `getCurrent()` / `getCurrentNodeId()` / `getSteps()` | 读取当前游玩脚本、底层上下文与节点（`getContext()` 返回运行时原始 `play.ctx`，含 `vars` 与功能插件维护的字段） |
 | `getVars()` / `getVar(key)` / `setVar(key, value)` / `mergeVars(vars)` | 读写剧情变量 |
-| `grantItem(id, count)` / `unlockAchievement(id)` / `setMusic(id)` | 发放道具、解锁成就、切换音乐 |
 | `addNote(kind, message)` / `notify(message, kind)` | 写入游玩事件日志 / 弹出通知 |
 | `render(opts)` | 重新渲染游玩界面 |
 | `registerDirectiveHandler(name, handler)` | 注册指令处理器，返回注销函数；`name` 如 `'sgm'` |
@@ -292,22 +298,22 @@ MCP 工具会被 `core:mcp` 自动注册到统一 `tools` 注册表（`source` �
 指令处理器签名为 `async (event, api) => result`：
 
 - `event`：`{ type, directive, raw, args }`，例如 `#(sgm,my-game,0)` → `{ directive: 'sgm', raw: '#(sgm,my-game,0)', args: ['my-game', '0'] }`。
-- `api`：`play`、`step`、`nodeId`、`getVars()`、`getVar()`、`setVar()`、`mergeVars()`、`grantItem()`、`unlockAchievement()`、`setMusic()`、`addNote()`、`notify()`、`render()`、`isCancelled()`。
-- 返回 `{ handled: true, variables?, items?, achievements?, music?, note?, message? }`；指令按在正文中的位置执行，`event.lineIndex` 表示它前面已经排好的正文行数，运行时会先把该行正文逐词输出完再调用处理器（例如 `#(sgm,…)` 会在前文输出完成后才弹出小游戏），并等待 `Promise` 完成后再计算当前节点的选项并继续。
+- `api`：`play`、`step`、`nodeId`、`getVars()`、`getVar()`、`setVar()`、`mergeVars()`、`addNote()`、`notify()`、`render()`、`isCancelled()`。道具 / 成就 / 音乐操作由对应功能插件提供：在处理器里用 `api.play.ctx` 传给 `ctx.items.grant(api.play.ctx, id)` / `ctx.achievements.unlock(api.play.ctx, id)` / `ctx.music.set(api.play.ctx, id)`。
+- 返回 `{ handled: true, variables?, note?, message? }`；指令按在正文中的位置执行，`event.lineIndex` 表示它前面已经排好的正文行数，运行时会先把该行正文逐词输出完再调用处理器（例如 `#(sgm,…)` 会在前文输出完成后才弹出小游戏），并等待 `Promise` 完成后再计算当前节点的选项并继续。道具 / 成就 / 音乐状态请直接通过功能插件服务修改 `api.play.ctx`，不要依赖核心运行时解析资源字段。
 - 处理器返回前应把 `event.handled = true`（或返回 `handled: true`），否则未处理的指令仍会走原来的 warning 提示。
 - 插件卸载时必须在 `ctx.effect(() => unregister())` 里注销处理器。
 
 ### 4.11 `items` / `music` / `achievements`（可禁用功能插件）
 
-这三个服务分别由 `builtin:items`、`builtin:music`、`builtin:achievements` 提供，只在对应插件启用时存在；禁用后 `ctx.items` / `ctx.music` / `ctx.achievements` 为 `undefined`，相关页签、校验、Agent 工具与游玩指令一并停用。
+这三个服务分别由 `builtin:items`、`builtin:music`、`builtin:achievements` 提供，只在对应插件启用时存在；禁用后 `ctx.items` / `ctx.music` / `ctx.achievements` 为 `undefined`，相关页签、校验、Agent 工具与提示词、`get_script` 资源数据与游玩指令一并停用。它们自己负责资源读写，不再经由 `core:editor` / `core:play` 暴露：
 
 | 服务 | 方法 | 说明 |
 | --- | --- | --- |
-| `items` | `list()` / `get(id)` / `exists(id)` / `grant(playCtx, id)` | 读取道具定义、查询存在性、在游玩上下文中发放道具 |
-| `music` | `list()` / `get(id)` / `defaultTrack()` | 读取曲目列表、查询曲目、读取开局默认曲目编号 |
-| `achievements` | `list()` / `get(id)` / `exists(id)` | 读取成就定义与查询存在性 |
+| `items` | `list()` / `get(id)` / `exists(id)` / `dirty()` / `create(args)` / `update(args)` / `delete(id)` / `grant(playCtx, id, count?)` / `held(playCtx)` | 读取与 CRUD 道具定义、在游玩上下文中发放或查询道具 |
+| `music` | `list()` / `get(id)` / `defaultTrack()` / `dirty()` / `create(args)` / `update(args)` / `delete(id)` / `set(playCtx, id)` / `current(playCtx)` | 读取与 CRUD 曲目、读取默认曲目、切换 / 读取游玩音乐 |
+| `achievements` | `list()` / `get(id)` / `exists(id)` / `dirty()` / `create(args)` / `update(args)` / `delete(id)` / `unlock(playCtx, id)` / `unlocked(playCtx)` | 读取与 CRUD 成就、在游玩上下文中解锁或查询成就 |
 
-这三个插件同时接管了 `get` / `msc` / `ach` 三个游玩指令处理器：通过 `ctx.play.registerDirectiveHandler` 注册，在 `ctx.effect` 里注销；禁用后游玩运行时会跳过对应指令并在事件日志里记录 warning。
+每个功能插件同时负责自己的 Agent 工具、提示词段（`items` / `music` / `achievements`）、监听 `agent/collect-script` 为 `get_script` 追加资源数据，并接管 `get` / `msc` / `ach` 三个游玩指令处理器（通过 `ctx.play.registerDirectiveHandler` 注册，在 `ctx.effect` 里注销）；禁用后游玩运行时会跳过对应指令并在事件日志里记录 warning。
 
 ---
 
@@ -332,6 +338,7 @@ MCP 工具会被 `core:mcp` 自动注册到统一 `tools` 注册表（`source` �
 | `mcp/updated` | MCP 工具列表变化 | `{}` |
 | `editor/collect-issues` | 编辑器校验中，插件可追加自定义问题 | `{ issues, push(severity, nodeId, section, message, extra?) }` |
 | `editor/validated` | 编辑器校验完成 | `{ issues }` |
+| `agent/collect-script` | Agent 读取脚本（`get_script`）时，功能插件向结果追加资源数据 | `{ data, summary }`，可写 `data.items` 等并 `summary.push('N 个…')` |
 | `play/started` | 网页游玩开始 | `{ play }` |
 | `play/closed` | 网页游玩关闭 / 重开 | `{ reason, play }` |
 
@@ -353,10 +360,11 @@ ctx.on('editor/collect-issues', ({ push }) => {
 ## 6. 权限与安全约定
 
 - 插件代码运行在编辑器页面内，拥有与页面相同的权限；`permissions` 是**声明性**字段，用于说明用途与审查，当前不强制隔离。
+- 因此插件执行必须由用户显式授权：Agent 创建 / 更新的插件和导入的插件默认 `enabled: false`，只做语法与 API 版本预检，不会执行代码；用户在插件管理面板审查代码并手动点击「启用」后才会加载。Agent 工具 `enable_plugin` 不能启用用户插件。
 - 不要读写 Agent 配置 / API Key / 其他敏感 localStorage 键（`plotEditorAgentConfig` 等）。
 - 不要发起外部网络请求，除非用户明确要求并允许。
 - 不要执行删除脚本、清空数据等破坏性操作，除非用户明确要求。
-- 写操作优先走 `ctx.editor.*`，这样会记录撤销历史并触发校验。
+- 脚本与节点写操作优先走 `ctx.editor.*`；道具 / 音乐 / 成就写操作走 `ctx.items` / `ctx.music` / `ctx.achievements` 的 `create` / `update` / `delete`，这样会记录撤销历史并触发校验。
 - 插件加载失败会自动回滚；修改插件代码后检查返回的 `status` / `error`。
 - 内置 Agent 写插件时同样受用户限制（Agent 设置里的「用户限制」）约束。
 
@@ -371,14 +379,14 @@ ctx.on('editor/collect-issues', ({ push }) => {
 | `core:tools` | 工具注册表 | 统一工具注册、调用、前 / 后置事件 |
 | `core:prompts` | 提示词片段 | 按 order 拼接系统提示词 |
 | `core:commands` | 命令注册表 | 具名命令注册与执行 |
-| `core:editor` | 编辑器服务 | 脚本、节点、道具、音乐、成就、变量、校验、保存、脚本管理 |
+| `core:editor` | 编辑器服务 | 脚本、节点、变量、校验、保存、脚本管理 |
 | `core:mcp` | MCP 客户端 | 把 MCP 工具同步进工具注册表并追加 MCP 提示词 |
 | `core:agent` | Agent 服务 | 内置 AI 助手的配置 / 状态 / 通知 / 设置入口 |
-| `core:play` | 游玩运行时服务 | 暴露游玩状态、变量、道具、成就与指令扩展点 `ctx.play` |
-| `builtin:items` | 道具（可禁用） | 道具页、道具校验、Agent 工具与 `#(get,id)` / `get` 效果 / `has_item` 条件 |
-| `builtin:music` | 音乐（可禁用） | 音乐页、曲目校验、Agent 工具与 `#(msc,编号)` / 默认曲目 |
-| `builtin:achievements` | 成就（可禁用） | 成就页、成就校验、Agent 工具与 `#(ach,id)` / 自动解锁 |
-| `builtin:minigames` | HTML 小游戏（可禁用） | `#(sgm,<id>,<参数…>)` 进入玩家自定义的 HTML 小游戏页面并写回结果变量 |
+| `core:play` | 游玩运行时服务 | 暴露游玩状态、变量、底层上下文与指令扩展点 `ctx.play` |
+| `builtin:items` | 道具（可禁用） | 道具页、`ctx.items`、Agent 工具 / 提示词 / `get_script` 数据与 `#(get,id)` / `get` 效果 / `has_item` 条件 |
+| `builtin:music` | 音乐（可禁用） | 音乐页、`ctx.music`、Agent 工具 / 提示词 / `get_script` 数据与 `#(msc,编号)` / 默认曲目 |
+| `builtin:achievements` | 成就（可禁用） | 成就页、`ctx.achievements`、Agent 工具 / 提示词 / `get_script` 数据与 `#(ach,id)` / 自动解锁 |
+| `builtin:minigames` | HTML 小游戏（可禁用） | `ctx.minigames`、`#(sgm,<id>,<参数…>)`、Agent 工具 / 提示词与玩家自定义 HTML 小游戏页面 |
 | `builtin:editor-tools` | 脚本编辑工具 | 8 个基础脚本 / 节点 / 变量编辑工具与基础系统提示词 `base` |
 | `builtin:plugin-manager` | 插件管理器 | 用户插件存储、启用 / 禁用、热重载与插件管理界面 |
 | `builtin:plugin-tools` | 插件自写工具 | 给 Agent 的 8 个插件管理工具与 `plugins` 提示词段 |
@@ -396,19 +404,21 @@ ctx.on('editor/collect-issues', ({ push }) => {
 | `list_plugins` | 列出全部插件及状态、统计；`include_builtin: false` 只看用户插件 |
 | `get_plugin` | 读取插件完整记录（含 `code`、`config`、`error`） |
 | `get_plugin_api` | 读取本 API 文档 |
-| `create_plugin` | 创建并立即加载用户插件（语法预检 + 执行） |
-| `update_plugin` | 更新插件字段 / 代码并立即重载；失败返回错误供继续修复 |
+| `create_plugin` | 创建并保存用户插件（只做语法预检，不执行；默认禁用） |
+| `update_plugin` | 更新插件字段 / 代码并保存为禁用状态（不执行）；失败返回错误供继续修复 |
 | `delete_plugin` | 删除用户插件并回滚 |
-| `enable_plugin` | 启用 / 禁用插件 |
+| `enable_plugin` | 启用 / 禁用内置插件，或禁用用户插件；不能启用用户插件 |
 | `reload_plugins` | 重载指定插件或全部可重载插件 |
 
 Agent 工作流建议：
 
 1. `get_plugin_api` 读接口文档；
 2. `list_plugins` 看已有插件与工具名，避免重名；
-3. `create_plugin` / `update_plugin` 提交代码；
-4. 若返回 `status: error`，按 `error` 修正后再次 `update_plugin`；
-5. 插件加载成功后，其工具立即出现在 Agent 工具列表，可直接调用验证。
+3. `create_plugin` / `update_plugin` 提交代码（只保存、不执行，插件保持禁用）；
+4. 若语法或 API 版本预检失败，按 `error` 修正后再次 `update_plugin`；
+5. 告知用户在插件管理面板审查代码并点击「启用」；启用成功后插件注册的工具会出现在 Agent 工具列表。
+
+用户也可以在插件管理面板把用户插件「导出」为 JSON 文件分享给他人，或通过「导入插件」导入 JSON；导入的插件同样默认禁用。
 
 外部 Agent 也可以通过 MCP（`mcp_server.py`）连接编辑器来管理剧情；插件系统与 MCP 互不依赖，但插件可以调用 `ctx.mcp.callTool(...)` 复用 MCP 工具。
 
@@ -532,7 +542,9 @@ ctx.registerCommand({
 - **提示词段 / 命令 / 面板 id 重复**：id 在整个注册表内唯一；卸载插件会自动清理。
 - **编辑器尚未初始化**：插件在编辑器 `loadPlot()` 之前加载时调用 `ctx.editor.getNodes()` 会抛错；请用 `ctx.editor.isReady()` 判断，或监听事件后延迟调用。
 - **语法错误**：`manager.save()` 保存前会用 `evaluatePluginSource` 做语法预检并抛出 `插件代码语法错误：…`。
-- **加载失败**：`create_plugin` / `update_plugin` 返回错误，插件记录仍保留（`status: error`），修正代码后再次 `update_plugin` 即可。
+- **插件创建后没生效**：Agent 创建 / 更新的插件和导入的插件默认禁用（`status: disabled`），需要用户在插件管理面板审查后手动点击「启用」。
+- **API 版本不兼容**：加载失败提示 `要求插件 API「…」，当前内核 API 为 1.0.0，不兼容`；按当前 API 版本修改插件记录的 `apiVersion` 或调整代码后重新保存 / 启用。
+- **加载失败**：启用后加载失败会进入 `status: error`，插件记录仍保留；在插件管理面板查看错误，或让 Agent 用 `get_plugin` 读取后用 `update_plugin` 修正，再由用户重新启用。
 - **修改不生效**：Agent 的工具列表在插件增删 / 重载后由内核自动刷新（`kernel.toolEpoch` + `agentToolsTokensCache` 清空）；如界面未刷新可调用 `ctx.agent.refreshTools()`。
 - **插件存储数据**：禁用插件不会删除 `ctx.storage` 数据；删除插件也不会自动清除，可在删除前用 `ctx.storage.clear()` 或手动清理 `localStorage`。
 - **API 文档 404**：在线版路径为 `<站点>/static/plugin-api.md`；本地版 `server.py` 已为 `.md` 配置 `text/markdown`。

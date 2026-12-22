@@ -70,7 +70,7 @@ const AGENT_CHOICE_SCHEMA = {
   properties: {
     text: { type: 'string', description: '选项文字；留空且 to_id 非空 = 自动出口（有正文时显示「继续」，没有正文时自动跳转）' },
     to_id: { type: 'string', description: '跳转到的节点 id；留空 = 占位空行（不显示）' },
-    condition: { type: 'string', description: '可选，显示条件。语法：变量 比较符 值（如 coins >= 2、flag == false、name == "阿明"），或 has_item(道具id) / !has_item(道具id)，可用 && || 与括号；不支持 !flag 这种写法' },
+    condition: { type: 'string', description: '可选，显示条件。语法：变量 比较符 值（如 coins >= 2、flag == false、name == "阿明"），或当前启用的功能插件提供的条件函数（见对应插件提示词），可用 && || 与括号；不支持 !flag 这种写法' },
   },
   required: ['text', 'to_id'],
 };
@@ -78,10 +78,10 @@ const AGENT_CHOICE_SCHEMA = {
 const AGENT_EFFECT_SCHEMA = {
   type: 'object',
   properties: {
-    op: { type: 'string', enum: AGENT_EFFECT_OPS, description: 'set 赋值 / add 增加（数字相加或字符串追加）/ sub 减少（数字相减）/ toggle 布尔取反 / get 发放道具' },
-    key: { type: 'string', description: '变量名；op=get 时填已创建的道具 id' },
+    op: { type: 'string', enum: AGENT_EFFECT_OPS, description: 'set 赋值 / add 增加（数字相加或字符串追加）/ sub 减少（数字相减）/ toggle 布尔取反；额外 op（如道具插件的 get）见对应功能插件提示词' },
+    key: { type: 'string', description: '变量名；功能插件扩展 op 时填对应资源 id' },
     value: { description: 'set 必填（数字 / 布尔 / 字符串），add 填数字或字符串，sub 填数字；toggle 和 get 不需要 value' },
-    condition: { type: 'string', description: '可选，满足条件才执行。语法同选项 condition（变量 比较符 值，或 has_item(道具id) / !has_item(道具id)）' },
+    condition: { type: 'string', description: '可选，满足条件才执行。语法同选项 condition' },
   },
   required: ['op', 'key'],
 };
@@ -100,7 +100,7 @@ const AGENT_TOOLS = [
     type: 'function',
     function: {
       name: 'get_script',
-      description: '读取当前脚本：节点正文（纯文本）、parameter、hide_bar、随机正文、选项、效果、node_ids、变量列表、当前校验问题，以及道具、成就、音乐。编辑前或不确定现状时先调用；脚本很大时可用 node_ids 只读指定节点。',
+      description: '读取当前脚本：节点正文（纯文本）、parameter、hide_bar、随机正文、选项、效果、node_ids、变量列表、当前校验问题；当前启用的功能插件会附带各自资源数据（如道具、成就、音乐）。编辑前或不确定现状时先调用；脚本很大时可用 node_ids 只读指定节点。',
       parameters: {
         type: 'object',
         properties: {
@@ -119,7 +119,7 @@ const AGENT_TOOLS = [
         type: 'object',
         properties: {
           id: { type: 'string', description: '节点 id，建议英文小写字母/数字/下划线，如 station_start；省略则自动生成' },
-          text: { type: 'string', description: '节点正文（纯文本，不要写拼音或单引号分词；可包含指令，如 #(bcl,8,8,8)、#(msc,1)、#(doc,b)；指令后面接正文时要加一个空格）' },
+          text: { type: 'string', description: '节点正文（纯文本，不要写拼音或单引号分词；可包含指令，如 #(bcl,8,8,8)、#(stc,31)、#(doc,b)；指令后面接正文时要加一个空格）' },
           choices: { type: 'array', items: AGENT_CHOICE_SCHEMA, description: '选项列表；没有可用出口的节点会被当作结局' },
           effects: { type: 'array', items: AGENT_EFFECT_SCHEMA, description: '进入该节点时执行的效果' },
           random_texts: { type: 'array', items: AGENT_RANDOM_SCHEMA, description: '随机正文候选（抽中后追加在主正文后面）' },
@@ -270,7 +270,7 @@ const AGENT_TOOLS = [
           name: { type: 'string', description: '成就名称' },
           desc: { type: 'string', description: '成就描述' },
           icon: { type: 'string', description: '可选，仓库内相对路径图标' },
-          condition: { type: 'string', description: '可选，解锁条件表达式（变量 比较符 值，或 has_item(道具id) / !has_item(道具id)）' },
+          condition: { type: 'string', description: '可选，解锁条件表达式（语法同选项 condition）' },
           ending: { type: 'boolean', description: '是否为结局成就' },
         },
         required: ['id', 'name'],
@@ -318,7 +318,7 @@ const AGENT_TOOLS = [
         properties: {
           id: { type: 'integer', description: '曲目编号（正整数），省略则自动取最小可用编号' },
           name: { type: 'string', description: '曲目名称' },
-          file: { type: 'string', description: '仓库内相对路径，如 assets/sounds/theme.ogg' },
+          file: { type: 'string', description: '相对路径或 http(s) / data 音频地址，如 assets/sounds/theme.ogg' },
         },
         required: ['name', 'file'],
       },
@@ -334,7 +334,7 @@ const AGENT_TOOLS = [
         properties: {
           id: { type: 'integer', description: '要修改的曲目编号（必填，正整数）' },
           name: { type: 'string', description: '曲目名称' },
-          file: { type: 'string', description: '仓库内相对路径，如 assets/sounds/theme.ogg' },
+          file: { type: 'string', description: '相对路径或 http(s) / data 音频地址，如 assets/sounds/theme.ogg' },
           default: { type: 'boolean', description: '传 true 设为开局默认曲目；传 false 取消默认（default_track=0）' },
         },
         required: ['id'],
@@ -368,36 +368,32 @@ const AGENT_SYSTEM_PROMPT = [
   '',
   '工作方式：',
   '1. 用户限制优先级最高：用户在本对话中提出的限制，以及「设置 → 用户限制 / 自定义规则」里填写的内容，必须全程严格遵守（例如限定节点 id 前缀、禁止删除或改动某些内容、只改指定部分、字数 / 语言 / 风格要求等）。若限制与默认做法冲突，以用户限制为准；若无法在限制内完成，先说明冲突并询问用户，不得擅自绕过。',
-  '2. 你可以管理整个编辑器的全部内容：节点（创建 / 更新 / 删除 / 重命名 / 设为起点）、变量说明与初始值、道具、成就、曲目，以及运行校验；所有修改都必须通过工具完成。',
-  '3. 开始编辑前先调用 get_script 查看当前脚本（节点、道具、成就、音乐、变量、校验问题），不要臆造已有 id。若脚本为空，直接从 create_node 开始。',
+  '2. 你可以管理整个编辑器的全部内容：节点（创建 / 更新 / 删除 / 重命名 / 设为起点）、变量说明与初始值，以及运行校验；当前启用的功能插件还会提供道具、成就、曲目等资源工具，请按当前工具列表和对应插件的提示词使用；所有修改都必须通过工具完成。',
+  '3. 开始编辑前先调用 get_script 查看当前脚本（节点、变量、校验问题，以及已启用功能插件提供的资源数据），不要臆造已有 id。若脚本为空，直接从 create_node 开始。',
   '4. 通过工具完成编辑，不要输出 JSON 代码块或工具调用文本；完成后用简短的中文总结你做了什么（可用 Markdown 列表 / 加粗 / 代码块）。玩家只是聊天或提问时直接回答，不必调用工具。',
-  '5. 节点 id 用英文小写字母、数字、下划线（如 station_start、bell_1、ending_leave），不要重复使用已有 id；道具 / 成就 id 只能用字母、数字、下划线、连字符。',
+  '5. 节点 id 用英文小写字母、数字、下划线（如 station_start、bell_1、ending_leave），不要重复使用已有 id；功能插件资源的 id 规则见对应插件提示词。',
   '6. 正文 text 只写纯文本（不要写拼音、单引号分词或成对数组），程序会自动分词并生成拼音。每段 1–3 句，自然、有画面感。',
   '7. 新建用 create_*，修改已有内容用 update_*，删除用 delete_*，改节点 id 用 rename_node；只改用户要求的部分，保留其余设定。',
   '8. 每个工具调用完成一个明确的小步骤；能并行创建多个节点时就一次返回多个工具调用，减少来回。',
   '9. 工具返回的 validation / issues 是脚本校验结果。只要出现 errors，必须继续用工具修复，直到 validate_script 返回 0 个错误；修复后简短说明改了什么。',
   '10. 如果工具返回 ok:false，阅读 error 并修正参数后重试，不要原样重复失败调用。',
-  '11. 如果用户要求「写一个故事 / 从零开始」，默认创作一个完整可玩的中文短篇：一个起点、2–4 个分支节点、至少两个结局，按需加入变量与道具。',
+  '11. 如果用户要求「写一个故事 / 从零开始」，默认创作一个完整可玩的中文短篇：一个起点、2–4 个分支节点、至少两个结局，按需加入变量与当前启用功能插件提供的资源。',
   '',
-  '正文指令（写在 text 行首或单独成行；指令后面接正文时要加一个空格，如 #(msc,1) 夜色渐深。；整行只有指令时不用加空格，也不会作为正文播放）：',
+  '正文指令（写在 text 行首或单独成行；指令后面接正文时要加一个空格，如 #(bcl,8,8,8) 夜色渐深。；整行只有指令时不用加空格，也不会作为正文播放）：',
   '- #(fcl,r,g,b) 文字色（0–255 三个整数，如 #(fcl,255,255,255) 白色）；#(bcl,r,g,b) 背景色（如 #(bcl,8,8,8) 近黑）',
   '- #(stc,毫秒) 逐字速度（默认 31）、#(sts,毫秒) 句间停顿（默认 186）、#(stl,l|m|r) 对齐',
-  '- #(cls) 清屏、#(fbk) 回溯、#(doc,b) / #(doc,e) 开始 / 结束文档显示模式（把接下来的行标成文档段落；参数是 b 或 e，不是道具 id）',
-  '- #(get,道具id) 获得道具、#(ach,成就id) 解锁成就、#(msc,曲目编号) 切换背景音乐（0 = 停止音乐）',
-  '- #(clk,整数) 轮回表盘转动（正数顺时针、负数逆时针、0 直接显示）或 #(clk,c) 收起表盘',
-  '- #(sgm,小游戏id,参数…) 进入玩家在顶栏「小游戏」里自定义的 HTML 小游戏（仅在玩家已创建对应 id 时使用）。',
+  '- #(cls) 清屏、#(doc,b) / #(doc,e) 开始 / 结束文档显示模式（把接下来的行标成文档段落；参数是 b 或 e）',
+  '- 其他指令由当前启用的功能插件提供，见对应插件的提示词段。',
   '',
   '条件 condition（选项、随机正文、效果上的可选条件；空条件恒真）：',
-  '- 顶层可用 ||、&& 与括号组合；原子形式只有两种：',
+  '- 顶层可用 ||、&& 与括号组合；原子形式默认是：',
   '  a) 变量 比较符 值：比较符为 ==、!=、>=、<=、>、<，值写数字 / 布尔 true|false / 字符串；如 coins >= 2、flag == false、name == "阿明"。',
-  '  b) has_item(道具id) 或 !has_item(道具id)。',
+  '  b) 当前启用的功能插件可能提供额外条件函数（见对应插件的提示词段）。',
   '- 不支持 !flag 或单独变量名；否定布尔变量请写 flag == false 或 flag != true。',
-  '- 条件里用到的道具 id 必须先用 create_item 创建。',
   '',
-  '效果 effects（进入节点时或使用消耗品时执行；op 只能是 set / add / sub / toggle / get）：',
+  '效果 effects（进入节点时或使用消耗品时执行；基础 op 为 set / add / sub / toggle，功能插件可能提供额外 op）：',
   '- set：赋值，必须带 value（布尔 / 数字 / 字符串）；变量第一次出现建议用 set 初始化。',
   '- add：数字相加或字符串追加（value 为数字或字符串）；sub：数字相减（value 必须是数字）；toggle：布尔取反（不需要 value）。',
-  '- get：发放道具，key 必须是已创建的道具 id（不需要 value）。',
   '- 每条效果可带 condition，满足条件才执行。',
   '',
   '节点字段：',
@@ -408,11 +404,6 @@ const AGENT_SYSTEM_PROMPT = [
   '',
   '变量：',
   '- 变量由节点条件 / 效果 / parameter 自动推导，不能单独新增或删除；用 update_variable 设置变量管理里的说明与初始值（只保存在工作区，不写入 plot.json）。',
-  '',
-  '道具 / 成就 / 曲目：',
-  '- 道具（create_item / update_item）：id 创建后固定；type 为 物品 / 文档 / 卡牌盒 / 消耗品；文档用 doc 数组（每行一段）；消耗品必须至少有一条 effects；卡牌盒设 box=true（type=卡牌盒 会自动设）。剧情里用 #(get,id)、effects 的 get、has_item(id) 引用它。',
-  '- 成就（create_achievement / update_achievement）：id、name、desc、icon（仓库内相对路径）、condition（条件表达式，留空表示不自动解锁，只能用 #(ach,id) 解锁）、ending（达成任意结局自动解锁）。',
-  '- 音乐（create_music_track / update_music_track）：id 为正整数（0 保留为停止音乐）、name、file（仓库内相对路径，如 assets/sounds/theme.ogg）；剧情里用 #(msc,id) 切换，default_track 是开局默认曲目。',
 ].join('\n');
 
 const agentState = {
@@ -497,6 +488,15 @@ function agentSystemPrompt(cfg = agentLoadConfig()) {
   const rules = String((cfg && cfg.rules) || '').trim();
   if (!rules) return base;
   return `${base}\n\n用户限制（必须严格遵守；优先级高于以上所有默认工作方式。若与用户当前要求冲突，以用户限制为准；无法在限制内完成时先说明冲突并询问用户，不得擅自绕过）：\n${rules}`;
+}
+
+function agentFeatureEnabled(name) {
+  try {
+    if (typeof window !== 'undefined' && window.PlotEditorFeatures && typeof window.PlotEditorFeatures.isEnabled === 'function') {
+      return window.PlotEditorFeatures.isEnabled(name) !== false;
+    }
+  } catch (err) { /* ignore */ }
+  return true;
 }
 
 let agentToolsTokensCache = null;
@@ -832,8 +832,15 @@ function agentBuildWelcome(configured) {
   } else {
     wrap.append(el('div', { class: 'agent-welcome-model' }, `当前模型：${agentLoadConfig().model}`));
   }
+  const featureNames = [];
+  if (agentFeatureEnabled('items')) featureNames.push('道具');
+  if (agentFeatureEnabled('music')) featureNames.push('音乐');
+  if (agentFeatureEnabled('achievements')) featureNames.push('成就');
+  if (agentFeatureEnabled('minigames')) featureNames.push('小游戏');
+  const featureSuffix = featureNames.length ? `；已启用插件还提供${featureNames.join('、')}工具` : '';
+  const toolCount = agentAllTools().length;
   const features = [
-    ['全权管理编辑器', '17 个工具覆盖节点、正文、选项、变量、道具、音乐与成就，修改实时反映在剧情树与检查器'],
+    ['全权管理编辑器', `${toolCount} 个工具覆盖节点、正文、选项、变量与校验${featureSuffix}，修改实时反映在剧情树与检查器`],
     ['遵循你的限制', '在设置里填写「用户限制 / 自定义规则」，作为最高优先级约束 Agent 的所有操作'],
     ['思考过程可见', '实时展示思考、工具调用与校验；思考结束自动折叠，手动展开后标题吸顶，折叠后仍停在折叠键处'],
     ['上下文看得见', '圆环 + 百分比显示占用，上限可调（2k–256k），超出后自动裁剪最早的消息'],
@@ -1575,8 +1582,10 @@ function agentCheckCondition(cond, where) {
   const trimmed = cond.trim();
   const err = conditionSyntaxError(trimmed);
   if (err) throw new Error(`${where} 条件语法错误：${err}`);
-  for (const itemId of conditionItemIds(trimmed)) {
-    if (!hasItemDefinition(itemId)) throw new Error(`${where} 引用了不存在的道具「${itemId}」，请先用 create_item 创建道具`);
+  if (agentFeatureEnabled('items')) {
+    for (const itemId of conditionItemIds(trimmed)) {
+      if (!hasItemDefinition(itemId)) throw new Error(`${where} 引用了不存在的道具「${itemId}」，请先用 create_item 创建道具`);
+    }
   }
   return trimmed;
 }
@@ -1623,7 +1632,9 @@ function agentNormalizeEffects(list) {
     if (!key) throw new Error(`effects[${i}].key 不能为空`);
     const eff = { op, key };
     if (op === 'get') {
-      if (!hasItemDefinition(key)) throw new Error(`effects[${i}] 获得道具引用了不存在的道具「${key}」，请先用 create_item 创建道具`);
+      if (agentFeatureEnabled('items') && !hasItemDefinition(key)) {
+        throw new Error(`effects[${i}] 获得道具引用了不存在的道具「${key}」，请先用 create_item 创建道具`);
+      }
     } else if (op !== 'toggle') {
       let value = raw.value;
       if (typeof value === 'string' && /^-?\d+(?:\.\d+)?$/.test(value.trim())) value = Number(value);
@@ -1939,8 +1950,8 @@ function agentToolCreateMusicTrack(args) {
   const file = String(args.file ?? '').trim();
   if (!name) throw new Error('曲目名称不能为空');
   if (!file) throw new Error('曲目文件不能为空（例如 assets/sounds/theme.ogg）');
-  if (/^(?:[a-z]+:|[\\/])/i.test(file) || file.split(/[\\/]/).includes('..')) {
-    throw new Error('曲目文件必须是仓库内相对路径，不能以 / 开头或包含 ..');
+  if (typeof isMusicFileRef === 'function' ? !isMusicFileRef(file) : (/^(?:[a-z]+:|[\\/])/i.test(file) || file.split(/[\\/]/).includes('..'))) {
+    throw new Error('曲目文件必须是相对路径（不能以 / 开头或包含 ..）或 http(s) / data 音频地址');
   }
   const prevDefault = state.musicData.default_track;
   const track = { id, name, file };
@@ -2095,8 +2106,8 @@ function agentToolUpdateMusicTrack(args) {
   if (args.file !== undefined) {
     const file = String(args.file ?? '').trim();
     if (!file) throw new Error('曲目文件不能为空（例如 assets/sounds/theme.ogg）');
-    if (/^(?:[a-z]+:|[\\/])/i.test(file) || file.split(/[\\/]/).includes('..')) {
-      throw new Error('曲目文件必须是仓库内相对路径，不能以 / 开头或包含 ..');
+    if (typeof isMusicFileRef === 'function' ? !isMusicFileRef(file) : (/^(?:[a-z]+:|[\\/])/i.test(file) || file.split(/[\\/]/).includes('..'))) {
+      throw new Error('曲目文件必须是相对路径（不能以 / 开头或包含 ..）或 http(s) / data 音频地址');
     }
     next.file = file;
     changed.push('文件');
@@ -2229,12 +2240,13 @@ function agentToolGetScript(args = {}) {
     node_count: allIds.length,
     node_ids: allIds,
     nodes: {},
-    items: itemList(),
-    achievements: achievementsList(),
-    music: { default_track: state.musicData ? state.musicData.default_track : 0, tracks: musicTracks() },
     variables: agentVariableSummary(),
     issues,
   };
+  const collectPayload = { data: result, summary: [] };
+  if (typeof window !== 'undefined' && window.PlotKernel && typeof window.PlotKernel.emitSync === 'function') {
+    window.PlotKernel.emitSync('agent/collect-script', collectPayload);
+  }
   const filter = Array.isArray(args.node_ids) ? args.node_ids.map(v => String(v ?? '').trim()).filter(Boolean) : [];
   let selectedIds = allIds;
   if (filter.length) {
@@ -2256,9 +2268,7 @@ function agentToolGetScript(args = {}) {
   }
   const parts = [
     `${result.node_count} 个节点`,
-    `${itemList().length} 个道具`,
-    `${achievementsList().length} 个成就`,
-    `${musicTracks().length} 首曲目`,
+    ...collectPayload.summary,
     `${result.variables.length} 个变量`,
   ];
   if (issues.error_count) parts.push(`${issues.error_count} 个错误`);
@@ -2305,6 +2315,7 @@ async function agentExecuteTool(name, args, signal) {
     if (tools && typeof tools.has === 'function' && tools.has(name)) {
       return await tools.call(name, a, signal);
     }
+    throw new Error(`工具不可用：${name}（对应插件可能已禁用）`);
   }
   const mcp = agentMcpState.toolByName.get(name);
   if (mcp) {

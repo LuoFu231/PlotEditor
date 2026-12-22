@@ -145,7 +145,7 @@
     "platform": {
       "parameter": "destination",
       "text": [
-        "#(clk,1) #(stl,m) '",
+        "#(stl,m) '",
         "",
         "列车'缓缓'进站'，'广播'里念出'了'parameter'。",
         "lieche'huanhuan'jinzhan'，'guangbo'linianchu'le''。",
@@ -175,9 +175,7 @@
         "#(ach,first_ending) #(msc,2) '",
         "",
         "晨光'穿过'薄雾'，'你'终于'看清'了'目的地'。",
-        "chenguang'chuanguo'bowu'，'ni'zhongyu'kanqing'le'mudidi'。",
-        "#(clk,c) '",
-        ""
+        "chenguang'chuanguo'bowu'，'ni'zhongyu'kanqing'le'mudidi'。"
       ],
       "effects": [
         {

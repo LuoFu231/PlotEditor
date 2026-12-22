@@ -9,8 +9,75 @@
   'use strict';
 
   const KERNEL_API_VERSION = '1.0.0';
+  const DEFAULT_PLUGIN_API_VERSION = '^1.0.0';
   const PLUGIN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
   const BUILTIN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+  function parseSemver(value) {
+    const m = String(value == null ? '' : value).trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/);
+    if (!m) return null;
+    return [Number(m[1]), Number(m[2]), Number(m[3])];
+  }
+
+  function compareSemver(a, b) {
+    for (let i = 0; i < 3; i++) {
+      if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+    }
+    return 0;
+  }
+
+  function satisfiesApiRange(range, version) {
+    const rawRange = String(range == null ? '' : range).trim();
+    const current = parseSemver(version);
+    if (!current) return false;
+    if (!rawRange || rawRange === '*' || rawRange === 'x' || rawRange === 'X') return true;
+    const branches = rawRange.split('||');
+    for (const branchRaw of branches) {
+      const branch = branchRaw.trim();
+      if (!branch) continue;
+      const tokens = branch.replace(/(>=|<=|>|<|=|\^|~)\s+/g, '$1').split(/\s+/).filter(Boolean);
+      let ok = true;
+      for (const token of tokens) {
+        if (token === '*' || token === 'x' || token === 'X') continue;
+        const m = token.match(/^(>=|<=|>|<|=|\^|~)?(.*)$/);
+        const op = (m && m[1]) || '';
+        const ver = parseSemver(m ? m[2] : token);
+        if (!ver) { ok = false; break; }
+        const cmp = compareSemver(current, ver);
+        if (op === '' || op === '=') {
+          if (cmp !== 0) { ok = false; break; }
+        } else if (op === '>') {
+          if (cmp <= 0) { ok = false; break; }
+        } else if (op === '>=') {
+          if (cmp < 0) { ok = false; break; }
+        } else if (op === '<') {
+          if (cmp >= 0) { ok = false; break; }
+        } else if (op === '<=') {
+          if (cmp > 0) { ok = false; break; }
+        } else if (op === '^') {
+          if (cmp < 0) { ok = false; break; }
+          if (ver[0] > 0) {
+            if (current[0] !== ver[0]) { ok = false; break; }
+          } else if (ver[1] > 0) {
+            if (current[0] !== 0 || current[1] !== ver[1]) { ok = false; break; }
+          } else if (current[0] !== 0 || current[1] !== 0 || current[2] !== ver[2]) {
+            ok = false; break;
+          }
+        } else if (op === '~') {
+          if (cmp < 0 || current[0] !== ver[0] || current[1] !== ver[1]) { ok = false; break; }
+        } else {
+          ok = false; break;
+        }
+      }
+      if (ok) return true;
+    }
+    return false;
+  }
+
+  function normalizePluginApiVersion(value) {
+    const text = String(value == null ? '' : value).trim();
+    return text || DEFAULT_PLUGIN_API_VERSION;
+  }
 
   function emptyStats() {
     return { services: [], tools: [], commands: [], prompts: [], panels: [] };
@@ -56,6 +123,9 @@
     has(name) { return this.hasService(name); }
     get(name) { return this.getService(name); }
     require(name) { return this.requireService(name); }
+    isApiVersionCompatible(required) {
+      return satisfiesApiRange(normalizePluginApiVersion(required), this.apiVersion);
+    }
 
     _provideOwned(owner, name, value, opts = {}) {
       if (!name || typeof name !== 'string') throw new Error('服务名必须是非空字符串');
@@ -156,6 +226,7 @@
         name: input.name || input.id,
         description: input.description || '',
         version: input.version || '1.0.0',
+        apiVersion: builtin && !input.apiVersion ? '*' : normalizePluginApiVersion(input.apiVersion),
         permissions: Array.isArray(input.permissions) ? input.permissions.slice() : [],
         enabled: input.enabled !== false,
         builtin: Boolean(builtin),
@@ -215,6 +286,7 @@
         name: rec.name,
         description: rec.description,
         version: rec.version,
+        apiVersion: rec.apiVersion || DEFAULT_PLUGIN_API_VERSION,
         permissions: rec.permissions.slice(),
         enabled: rec.enabled,
         builtin: rec.builtin,
@@ -424,6 +496,10 @@
       if (stack.includes(id)) {
         return fail(`插件依赖成环：${[...stack, id].join(' → ')}`);
       }
+      const requiredApi = normalizePluginApiVersion(rec.apiVersion);
+      if (!satisfiesApiRange(requiredApi, this.apiVersion)) {
+        return fail(`插件「${id}」要求插件 API「${requiredApi}」，当前内核 API 为 ${this.apiVersion}，不兼容`);
+      }
       const deps = Array.isArray(rec.dependencies) ? rec.dependencies : [];
       const pending = [];
       for (const depId of deps) {
@@ -546,6 +622,7 @@
         if (typeof patch.name === 'string' && patch.name.trim()) rec.name = patch.name.trim();
         if (typeof patch.description === 'string') rec.description = patch.description;
         if (typeof patch.version === 'string' && patch.version.trim()) rec.version = patch.version.trim();
+        if (typeof patch.apiVersion === 'string') rec.apiVersion = normalizePluginApiVersion(patch.apiVersion);
         if (Array.isArray(patch.permissions)) rec.permissions = patch.permissions.slice();
         if (typeof patch.code === 'string' && !rec.builtin) rec.code = patch.code;
         if (patch.config && typeof patch.config === 'object' && !Array.isArray(patch.config)) rec.config = patch.config;

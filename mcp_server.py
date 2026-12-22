@@ -38,8 +38,8 @@ ITEM_TYPES = ["物品", "文档", "卡牌盒", "消耗品"]
 EFFECT_OPS = ["set", "add", "sub", "toggle", "get"]
 COND_OPS = ["==", "!=", ">=", "<=", ">", "<"]
 KNOWN_DIRECTIVES = {
-    "fcl", "bcl", "stc", "sts", "stl", "cls", "sgm", "fbk",
-    "doc", "get", "msc", "ach", "clk",
+    "fcl", "bcl", "stc", "sts", "stl", "cls", "sgm",
+    "doc", "get", "msc", "ach",
 }
 SENTENCE_ENDERS = set("。！？!?…；;｡")
 SENTENCE_CLOSERS = set("”’」』）)】》\"'…")
@@ -770,7 +770,7 @@ def directive_errors(raw: str, items_ids: set[str], music_ids: set[int], ach_ids
         elif name == "stl":
             if len(args) != 1 or args[0] not in ("l", "m", "r"):
                 out.append({"severity": "warning", "message": f"指令 {full} 的对齐只能是 l / m / r"})
-        elif name in ("cls", "fbk"):
+        elif name == "cls":
             if len(args) != 0 and not (len(args) == 1 and args[0] == ""):
                 out.append({"severity": "warning", "message": f"指令 {full} 不需要参数"})
         elif name == "sgm":
@@ -794,9 +794,6 @@ def directive_errors(raw: str, items_ids: set[str], music_ids: set[int], ach_ids
                 out.append({"severity": "warning", "message": f"指令 {full} 需要一个成就编号，如 #(ach,first_ending)"})
             elif args[0] not in ach_ids:
                 out.append({"severity": "warning", "message": f"指令 {full} 引用了 achievements.json 中不存在的成就编号"})
-        elif name == "clk":
-            if len(args) != 1 or not (args[0] in ("c", "C") or int_arg(args[0])):
-                out.append({"severity": "warning", "message": f"指令 {full} 需要整数 x（表盘转动）或 c（收起表盘），如 #(clk,1) / #(clk,-2) / #(clk,c)"})
     without_valid = re.sub(r"[#@]\([^)]*\)", "", raw)
     if re.search(r"[#@]\([^)]*$", without_valid):
         out.append({"severity": "error", "message": '指令括号没有闭合（缺少右括号 ")"）'})
@@ -1064,6 +1061,19 @@ def validate_items_data(data: Any) -> dict:
     return data
 
 
+def is_music_file_ref(file: str) -> bool:
+    text = (file or "").strip()
+    if not text:
+        return False
+    if re.match(r"^https?://", text, re.I):
+        return True
+    if re.match(r"^data:audio/", text, re.I):
+        return True
+    if re.match(r"^(?:[a-z]+:|[\\/])", text, re.I) or ".." in re.split(r"[\\/]", text):
+        return False
+    return True
+
+
 def validate_music_data(data: Any) -> dict:
     if not isinstance(data, dict) or not isinstance(data.get("tracks"), list):
         raise ToolError("music.json 顶层需要包含 tracks 数组")
@@ -1081,8 +1091,8 @@ def validate_music_data(data: Any) -> dict:
             if not isinstance(track.get(field), str) or not track[field].strip():
                 raise ToolError(f"tracks[{index}].{field} 不能为空")
         file = track["file"]
-        if re.match(r"^(?:[a-z]+:|[\\/])", file, re.I) or ".." in re.split(r"[\\/]", file):
-            raise ToolError(f"tracks[{index}].file 必须是仓库内的相对路径，不能包含 ..")
+        if not is_music_file_ref(file):
+            raise ToolError(f"tracks[{index}].file 必须是相对路径（不能包含 ..）或 http(s) / data 音频地址")
     if "default_track" not in data:
         data["default_track"] = tracks_default(music_tracks(data))
     default_track = data.get("default_track")
@@ -1984,8 +1994,8 @@ def tool_delete_achievement(args: dict) -> dict:
 def _check_track_file(file: str) -> None:
     if not file:
         raise ToolError("曲目文件不能为空（例如 assets/sounds/theme.ogg）")
-    if re.match(r"^(?:[a-z]+:|[\\/])", file, re.I) or ".." in re.split(r"[\\/]", file):
-        raise ToolError("曲目文件必须是仓库内相对路径，不能以 / 开头或包含 ..")
+    if not is_music_file_ref(file):
+        raise ToolError("曲目文件必须是相对路径（不能以 / 开头或包含 ..）或 http(s) / data 音频地址")
 
 
 def tool_create_music_track(args: dict) -> dict:
@@ -2203,7 +2213,7 @@ TOOL_DEFS = [
     },
     {
         "name": "create_node",
-        "description": "创建新的剧情节点。正文会自动切句、分词并生成拼音；choices 可以指向稍后才创建的节点（返回的 missing_targets 会列出还没建的节点 id）。正文里可写指令： #(fcl,r,g,b) 文字色、#(bcl,r,g,b) 背景色、#(stc,毫秒) 逐字速度、#(sts,毫秒) 句间停顿、#(stl,l|m|r) 对齐、#(cls) 清屏、#(fbk) 回溯、#(doc,b|e) 文档显示、#(get,道具id) 获得道具、#(ach,成就id) 解锁成就、#(msc,曲目编号) 切换音乐（0=停止）、#(clk,整数|c) 表盘、#(sgm,小游戏id,参数…) 进入玩家自定义 HTML 小游戏（仅在玩家已创建对应 id 时使用）；指令后面接正文时要加一个空格。",
+        "description": "创建新的剧情节点。正文会自动切句、分词并生成拼音；choices 可以指向稍后才创建的节点（返回的 missing_targets 会列出还没建的节点 id）。正文里可写指令： #(fcl,r,g,b) 文字色、#(bcl,r,g,b) 背景色、#(stc,毫秒) 逐字速度、#(sts,毫秒) 句间停顿、#(stl,l|m|r) 对齐、#(cls) 清屏、#(doc,b|e) 文档显示、#(get,道具id) 获得道具、#(ach,成就id) 解锁成就、#(msc,曲目编号) 切换音乐（0=停止）、#(sgm,小游戏id,参数…) 进入玩家自定义 HTML 小游戏（仅在玩家已创建对应 id 时使用）；指令后面接正文时要加一个空格。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2374,7 +2384,7 @@ TOOL_DEFS = [
             "properties": {
                 "id": {"type": "integer", "description": "曲目编号（正整数），省略则自动取最小可用编号"},
                 "name": {"type": "string", "description": "曲目名称"},
-                "file": {"type": "string", "description": "仓库内相对路径，如 assets/sounds/theme.ogg"},
+                "file": {"type": "string", "description": "相对路径或 http(s) / data 音频地址，如 assets/sounds/theme.ogg"},
             },
             "required": ["name", "file"],
         },
@@ -2387,7 +2397,7 @@ TOOL_DEFS = [
             "properties": {
                 "id": {"type": "integer", "description": "要修改的曲目编号（必填，正整数）"},
                 "name": {"type": "string", "description": "曲目名称"},
-                "file": {"type": "string", "description": "仓库内相对路径，如 assets/sounds/theme.ogg"},
+                "file": {"type": "string", "description": "相对路径或 http(s) / data 音频地址，如 assets/sounds/theme.ogg"},
                 "default": {"type": "boolean", "description": "传 true 设为开局默认曲目；传 false 取消默认（default_track=0）"},
             },
             "required": ["id"],
@@ -2452,9 +2462,8 @@ MCP_INSTRUCTIONS = "\n".join([
     "正文指令（写在 text 行首或单独成行；指令后面接正文时要加一个空格，如 #(msc,1) 夜色渐深。；整行只有指令时不用加空格）：",
     "- #(fcl,r,g,b) 文字色（0–255 三个整数）；#(bcl,r,g,b) 背景色",
     "- #(stc,毫秒) 逐字速度、#(sts,毫秒) 句间停顿、#(stl,l|m|r) 对齐",
-    "- #(cls) 清屏、#(fbk) 回溯、#(doc,b) / #(doc,e) 开始 / 结束文档显示模式",
+    "- #(cls) 清屏、#(doc,b) / #(doc,e) 开始 / 结束文档显示模式",
     "- #(get,道具id) 获得道具、#(ach,成就id) 解锁成就、#(msc,曲目编号) 切换背景音乐（0 = 停止音乐）",
-    "- #(clk,整数) 轮回表盘转动（正数顺时针、负数逆时针、0 直接显示）或 #(clk,c) 收起表盘",
     "- #(sgm,小游戏id,参数…) 进入玩家在浏览器「小游戏」里自定义的 HTML 小游戏（仅在玩家已创建对应 id 时使用）。",
     "",
     "条件 condition（选项、随机正文、效果上的可选条件；空条件恒真）：",

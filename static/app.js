@@ -32,7 +32,7 @@ const PYODIDE_WHEELS = [
 ];
 
 const KNOWN_DIRECTIVES = new Set([
-  'fcl', 'bcl', 'stc', 'sts', 'stl', 'cls', 'sgm', 'fbk', 'doc', 'get', 'msc', 'ach', 'clk',
+  'fcl', 'bcl', 'stc', 'sts', 'stl', 'cls', 'sgm', 'doc', 'get', 'msc', 'ach',
 ]);
 const ITEM_TYPES = ['物品', '文档', '卡牌盒', '消耗品'];
 const PANEL_FEATURE = { items: 'items', music: 'music', achievements: 'achievements' };
@@ -641,6 +641,8 @@ function updateChrome() {
   updateScriptTabDirtyUI();
   const btnPlay = $('#btnPlay');
   if (btnPlay) btnPlay.disabled = !state.loaded || !Object.keys(state.data?.nodes || {}).length;
+  const btnPublish = $('#btnPublish');
+  if (btnPublish) btnPublish.disabled = !state.loaded || !Object.keys(state.data?.nodes || {}).length;
 }
 
 function updateSelInfo() {
@@ -710,6 +712,20 @@ function musicTrackExists(id) {
   return Number.isInteger(Number(id)) && Number(id) > 0 && musicTracks().some(track => track.id === Number(id));
 }
 
+function isMusicFileRef(file) {
+  const text = String(file || '').trim();
+  if (!text) return false;
+  if (/^https?:\/\//i.test(text)) {
+    try {
+      const url = new URL(text);
+      return url.protocol === 'http:' || url.protocol === 'https:';
+    } catch (_) { return false; }
+  }
+  if (/^data:audio\//i.test(text)) return true;
+  if (/^(?:[a-z]+:|[\\/])/i.test(text) || text.split(/[\\/]/).includes('..')) return false;
+  return true;
+}
+
 function validateMusicData(data) {
   if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.tracks)) {
     throw new Error('music.json 顶层需要包含 tracks 数组');
@@ -723,8 +739,8 @@ function validateMusicData(data) {
     for (const field of ['name', 'file']) {
       if (typeof track[field] !== 'string' || !track[field].trim()) throw new Error(`tracks[${index}].${field} 不能为空`);
     }
-    if (/^(?:[a-z]+:|[\\/])/i.test(track.file) || track.file.split(/[\\/]/).includes('..')) {
-      throw new Error(`tracks[${index}].file 必须是仓库内的相对路径，不能包含 ..`);
+    if (!isMusicFileRef(track.file)) {
+      throw new Error(`tracks[${index}].file 必须是相对路径（不能包含 ..）或 http(s) / data 音频地址`);
     }
   }
   if (data.default_track === undefined) data.default_track = data.tracks[0]?.id || 0;
@@ -769,7 +785,7 @@ function renderMusicView() {
   main.textContent = '';
   const selected = tracks[state.selectedMusicIndex];
   if (!selected) {
-    main.append(el('div', { class: 'empty-panel' }, '选择曲目查看和编辑属性，或新增曲目。曲目文件需位于游戏目录内。'));
+    main.append(el('div', { class: 'empty-panel' }, '选择曲目查看和编辑属性，或新增曲目。曲目文件需位于游戏目录内，或填写可直接访问的音频地址。'));
     return;
   }
   const head = el('div', { class: 'item-edit-head' },
@@ -808,7 +824,7 @@ function renderMusicView() {
   };
   addInput('曲目编号（固定；剧情指令使用 #(msc,编号)）', 'id', String(selected.id), { readOnly: true });
   addInput('曲名', 'name', selected.name);
-  addInput('音频文件相对路径', 'file', selected.file);
+  addInput('音频文件（相对路径或 http(s) / data 音频地址）', 'file', selected.file);
   const defaultCheck = el('input', { type: 'checkbox', checked: state.musicData.default_track === selected.id });
   defaultCheck.addEventListener('change', () => {
     state.musicData.default_track = defaultCheck.checked ? selected.id : 0;
@@ -4585,8 +4601,6 @@ function directiveChipModel(raw, prefix, argsText) {
     }
     case 'cls':
       return { tone: 'cls', icon: '✦', label: '清屏', title: '清除当前剧情画面' };
-    case 'fbk':
-      return { tone: 'fbk', icon: '↺', label: '回溯', title: '时间回溯' };
     case 'sgm': {
       const key = parts[1] || '';
       const label = key || '小游戏';
@@ -4614,15 +4628,6 @@ function directiveChipModel(raw, prefix, argsText) {
       const ach = achievementsList().find(entry => entry && entry.id === id);
       const label = ach?.name || id || '未选择';
       return { tone: 'ach', icon: '★', label, title: `解锁成就：${label}${ach ? `（${id}）` : ''}` };
-    }
-    case 'clk': {
-      const arg = parts[1] ?? '';
-      if (arg === 'c' || arg === 'C') return { tone: 'clk', icon: '◔', label: '收表盘', title: '去掉轮回表盘的显示' };
-      if (!/^-?\d+$/.test(arg)) return { tone: 'clk', icon: '◔', label: '表盘', title: '轮回表盘（参数应为整数 x 或 c）' };
-      const steps = Number(arg);
-      if (steps > 0) return { tone: 'clk', icon: '◔', label: `顺转${steps}`, title: `轮回表盘：从（当前轮回-${steps}）顺时针转到当前轮回` };
-      if (steps < 0) return { tone: 'clk', icon: '◔', label: `逆转${-steps}`, title: `轮回表盘：从（当前轮回+${-steps}）逆时针转到当前轮回` };
-      return { tone: 'clk', icon: '◔', label: '表盘', title: '轮回表盘：直接显示，不转动' };
     }
     default:
       if (prefix === '@') return { tone: 'event', icon: '@', label: name || '事件', title: '事件指令' };
@@ -5142,10 +5147,9 @@ function buildDirectiveBar(rawArea, onChanged, nodeParam) {
     { value: 'stc', label: '逐字速度' }, { value: 'sts', label: '句间停顿' },
     { value: 'fcl', label: '文字颜色' }, { value: 'bcl', label: '背景颜色' },
     { value: 'stl', label: '文字对齐' }, { value: 'cls', label: '清屏' },
-    { value: 'fbk', label: '时间回溯' }, { value: 'sgm', label: '小游戏' },
+    { value: 'sgm', label: '小游戏' },
     { value: 'doc', label: '文档显示' }, { value: 'get', label: '获得道具' },
     { value: 'msc', label: '切换音乐' }, { value: 'ach', label: '解锁成就' },
-    { value: 'clk', label: '轮回表盘' },
   ].filter(option => {
     const feature = { get: 'items', msc: 'music', ach: 'achievements', sgm: 'minigames' }[option.value];
     return !feature || featureEnabled(feature);
@@ -5153,9 +5157,8 @@ function buildDirectiveBar(rawArea, onChanged, nodeParam) {
   const directiveDefaultArgs = (name) => {
     const defaults = {
       stc: ['stc', '31'], sts: ['sts', '186'], fcl: ['fcl', '255', '255', '255'], bcl: ['bcl', '8', '8', '8'],
-      stl: ['stl', 'l'], cls: ['cls'], fbk: ['fbk'], sgm: ['sgm', ''], doc: ['doc', 'b'],
+      stl: ['stl', 'l'], cls: ['cls'], sgm: ['sgm', ''], doc: ['doc', 'b'],
       get: ['get', itemList()[0]?.id ?? ''], msc: ['msc', '0'], ach: ['ach', achievementsList()[0]?.id ?? ''],
-      clk: ['clk', '1'],
     };
     return defaults[name] ? [...defaults[name]] : [name];
   };
@@ -5267,8 +5270,7 @@ function buildDirectiveBar(rawArea, onChanged, nodeParam) {
     const name = parts[0];
     const labels = {
       stc: '逐字速度', sts: '句间停顿', fcl: '文字颜色', bcl: '背景颜色', stl: '文字对齐',
-      cls: '清屏', fbk: '时间回溯', sgm: '小游戏', doc: '文档显示', get: '获得道具', msc: '切换音乐', ach: '解锁成就',
-      clk: '轮回表盘',
+      cls: '清屏', sgm: '小游戏', doc: '文档显示', get: '获得道具', msc: '切换音乐', ach: '解锁成就',
     };
     const model = directiveChipModel(match[0], match[1], match[2]);
     const inline = el('span', {
@@ -5431,7 +5433,7 @@ function buildDirectiveBar(rawArea, onChanged, nodeParam) {
         align.dataset.dirFocus = 'align';
         align.addEventListener('change', () => commit([name, align.value]));
         controls.append(align);
-      } else if (name === 'cls' || name === 'fbk') {
+      } else if (name === 'cls') {
         // 无参数函数：不显示参数控件
       } else if (name === 'sgm') {
         let games = [];
@@ -5555,49 +5557,6 @@ function buildDirectiveBar(rawArea, onChanged, nodeParam) {
         ach.dataset.dirFocus = 'achievement';
         ach.addEventListener('change', () => commit([name, ach.value]));
         controls.append(ach);
-      } else if (name === 'clk') {
-        const rawArg = arg(parts, 1, '1');
-        const hiddenDial = rawArg === 'c' || rawArg === 'C';
-        const numVal = /^-?\d+$/.test(rawArg) ? Number(rawArg) : 1;
-        const initialMode = hiddenDial ? 'hide' : numVal > 0 ? 'forward' : numVal < 0 ? 'backward' : 'static';
-        const mode = opts([
-          { value: 'forward', label: '顺转 N' },
-          { value: 'backward', label: '逆转 N' },
-          { value: 'static', label: '表盘' },
-          { value: 'hide', label: '收表盘' },
-        ], initialMode);
-        const steps = numeric(String(Math.abs(numVal) || 1), { min: 1, max: 999 });
-        steps.title = 'N：转动的轮回格数';
-        mode.dataset.dirFocus = 'mode';
-        steps.dataset.dirFocus = 'steps';
-        const syncClkVisibility = () => {
-          const hidden = mode.value === 'hide' || mode.value === 'static';
-          steps.hidden = hidden;
-          steps.style.display = hidden ? 'none' : '';
-        };
-        const commitClk = () => {
-          if (mode.value === 'hide') {
-            commit([name, 'c']);
-            return;
-          }
-          if (mode.value === 'static') {
-            commit([name, '0']);
-            return;
-          }
-          const text = steps.value.trim();
-          if (text === '' || !Number.isFinite(Number(text))) return;
-          const n = Math.max(1, Math.round(Math.abs(Number(text))));
-          commit([name, mode.value === 'backward' ? String(-n) : String(n)]);
-        };
-        mode.addEventListener('change', () => {
-          syncClkVisibility();
-          commitClk();
-        });
-        steps.addEventListener('input', commitClk);
-        steps.addEventListener('change', commitClk);
-        session.flushes.push(commitClk);
-        controls.append(mode, steps);
-        syncClkVisibility();
       } else {
         controls.append(el('span', { class: 'muted small' }, '暂不支持可视化编辑；此指令已保留在正文中。'));
       }
@@ -6602,7 +6561,7 @@ function directiveErrors(raw) {
     } else if (name === 'stl') {
       if (args.length !== 1 || !['l', 'm', 'r'].includes(args[0]))
         out.push({ severity: 'warning', message: `指令 ${full} 的对齐只能是 l / m / r` });
-    } else if (name === 'cls' || name === 'fbk') {
+    } else if (name === 'cls') {
       if (args.length !== 0 && !(args.length === 1 && args[0] === ''))
         out.push({ severity: 'warning', message: `指令 ${full} 不需要参数` });
     } else if (name === 'sgm') {
@@ -6629,9 +6588,6 @@ function directiveErrors(raw) {
         out.push({ severity: 'warning', message: `指令 ${full} 需要一个成就编号，如 #(ach,first_ending)` });
       else if (!achievementExists(args[0]))
         out.push({ severity: 'warning', message: `指令 ${full} 引用了 achievements.json 中不存在的成就编号` });
-    } else if (name === 'clk') {
-      if (args.length !== 1 || !(args[0] === 'c' || args[0] === 'C' || intArg(args[0])))
-        out.push({ severity: 'warning', message: `指令 ${full} 需要整数 x（表盘转动）或 c（收起表盘），如 #(clk,1) / #(clk,-2) / #(clk,c)` });
     }
   }
   const withoutValid = raw.replace(/[#@]\([^)]*\)/g, '');
@@ -7114,13 +7070,11 @@ function openHelpModal() {
       ['#(stc,x) / #(sts,x)', '逐字速度 / 句停顿（毫秒）'],
       ['#(stl,x)', '固定该行对齐方式（l / m / r）'],
       ['#(cls)', '清屏，准备下一页'],
-      ['#(fbk,…)', '回溯已显示的段落'],
       ['#(sgm,id)', '进入玩家自定义的小游戏（id 见顶栏「小游戏」）'],
       ['#(doc,…)', '弹出文档'],
       ['#(get,id)', '获得道具'],
       ['#(msc,N)', '切换背景音乐（0 = 停止）'],
       ['#(ach,id)', '解锁成就（id 见「成就」标签页；重演 / 回想重放不会重复解锁）'],
-      ['#(clk,x)', '轮回表盘动画：x > 0 从（当前轮回 - x）顺时针转到当前；x < 0 从当前逆时针转到（当前 + x）；0 直接显示；#(clk,c) 收起表盘'],
       ['图形指令', '正文里的 #(…) / @(…) 自动显示为紧凑图形令牌；点击令牌可在原地切换类型并编辑参数（✓ / Enter / Esc / 点击别处完成），工具栏 ＋ 或正文里手动输入半角 #（包括中文输入法）都会在光标处插入指令并立刻打开类型与参数选择，指令后缺少空格会显示警告；手动输入或粘贴完整指令会自动转换，光标紧邻令牌时按 Backspace / Delete 删除。函数编辑时按 Backspace 会放弃并恢复原文；条件文字表达式在图形编辑上方并双向同步，图形编辑采用 Scratch 式拼接，支持分组 / 拆组；剧情 effects 与消耗品效果均使用 Scratch 风格积木编辑，无值操作不显示值控件。'],
       ['parameter', '单独的 parameter 块会被替换成节点 parameter 变量值'],
     ]),
@@ -7154,7 +7108,12 @@ function openHelpModal() {
       ['继续 / 选择', '点击选项或按数字键 1–9 选择；空格 / 回车继续自动跳转；Esc 退出游玩'],
       ['道具与文档', '右侧「道具」可查看文档、使用消耗品；使用消耗品会执行其 effects 并扣减数量'],
       ['结局与导出', '走到结局或中断后会显示结局卡片，可点「导出游玩数据」下载 JSON；顶栏「导出游玩数据」随时可导出当前记录'],
-      ['网页游玩说明', '#(sgm,id) 会打开玩家自定义的 HTML 小游戏页面；回溯 / 文档显示等指令会记录在游玩数据中并给出提示；音乐指令只记录当前曲目，不播放音频'],
+      ['网页游玩说明', '#(sgm,id) 会打开玩家自定义的 HTML 小游戏页面；文档显示等指令会记录在游玩数据中并给出提示；音乐指令只记录当前曲目，不播放音频'],
+    ]),
+    card('发布作品', [
+      ['顶栏「发布」', '把当前脚本打包成独立网页作品：填写标题 / 作者 / 简介，查看统计与校验结果；有错误时禁止发布'],
+      ['发布方式', '「预览」在新标签页打开；「下载 HTML」生成单文件离线可玩页面；「下载 ZIP」或「选择文件夹导出」生成含 index.html、脚本 JSON、release.json 与 README.txt 的发布文件夹'],
+      ['发布内容', '剧情、道具、音乐、成就与内嵌小游戏全部打包，功能插件开关按发布时的状态固定；发布版不依赖编辑器或服务器'],
     ]),
     card('AI 助手（Agent）', [
       ['打开方式', '右侧「AI 助手」标签页（与检查器同区，可拖动停靠 / 浮动）'],
@@ -7169,7 +7128,7 @@ function openHelpModal() {
     card('插件系统', [
       ['架构', '内核只负责插件加载 / 卸载 / 依赖 / 服务容器 / 事件总线；存储、界面、工具、提示词、命令、编辑器 API、MCP、内置编辑工具与插件管理器本身都是内置插件'],
       ['插件管理', '顶栏「插件」按钮打开管理面板：查看内置 / 用户插件、启用 / 禁用、重载、编辑 / 删除；用户插件保存到 data/plugins/（本地服务）或浏览器 localStorage（在线版）'],
-      ['Agent 自写插件', '内置 Agent 可通过 list_plugins / get_plugin / get_plugin_api / create_plugin / update_plugin / delete_plugin / enable_plugin / reload_plugins 工具读取 API 文档并自己创建、修改、调试插件'],
+      ['Agent 自写插件', '内置 Agent 可通过 list_plugins / get_plugin / get_plugin_api / create_plugin / update_plugin / delete_plugin / enable_plugin / reload_plugins 工具读取 API 文档并创建、修改插件；创建 / 更新的插件默认禁用，需用户在插件管理面板审查后手动启用'],
       ['插件能做什么', '注册 Agent 工具、追加系统提示词、注册命令与面板、监听事件、读写插件存储、调用编辑器 / MCP / Agent 服务；禁用或删除时自动回滚全部注册'],
       ['API 文档', '点击插件管理里的「API 文档」，或阅读 static/plugin-api.md（含完整 ctx 接口、服务、事件、示例插件与权限说明）'],
     ]),
@@ -10964,6 +10923,10 @@ function bindEvents() {
   });
   $('#btnImport').addEventListener('click', openImportModal);
   $('#btnExport').addEventListener('click', openExportModal);
+  $('#btnPublish').addEventListener('click', () => {
+    if (window.PlotPublisher && typeof window.PlotPublisher.open === 'function') window.PlotPublisher.open();
+    else toast('发布模块未加载', 'err');
+  });
   $('#btnValidate').addEventListener('click', () => {
     validateAll();
     renderIssues();

@@ -56,6 +56,147 @@ function playTrackDef(ctx, id) {
   return list.find(track => track && Number(track.id) === Number(id)) || null;
 }
 
+/* --------------------------------------------------------- music playback */
+
+let playMusicAudio = null;
+let playMusicKey = '';
+let playMusicToken = 0;
+let playMusicRetryBound = false;
+
+function playIsReleaseHost() {
+  try { return Boolean(window.__PLOT_RELEASE_HOST__); } catch (_) { return false; }
+}
+
+function playAudioCandidates(track) {
+  if (!track || typeof track !== 'object') return [];
+  if (playIsReleaseHost()) {
+    try {
+      const map = window.__PLOT_RELEASE__ && window.__PLOT_RELEASE__.audio;
+      const embedded = map && map[String(track.id)];
+      if (embedded) return [String(embedded)];
+    } catch (_) { /* ignore */ }
+  }
+  const raw = String(track.audioUrl || track.file || '').trim();
+  if (!raw) return [];
+  if (/^(?:data:|blob:|https?:)/i.test(raw)) return [raw];
+  if (raw.startsWith('/')) return [raw];
+  if (playIsReleaseHost()) {
+    try { return [new URL(raw, location.href).href]; } catch (_) { return []; }
+  }
+  const out = [];
+  const push = (url) => { if (url && !out.includes(url)) out.push(url); };
+  if (typeof state !== 'undefined' && state && state.staticMode) {
+    if (typeof SCRIPT_BASE_URL !== 'undefined' && SCRIPT_BASE_URL) {
+      try { push(new URL(raw, SCRIPT_BASE_URL).href); } catch (_) { /* ignore */ }
+    }
+    try { push(new URL(raw, location.href).href); } catch (_) { /* ignore */ }
+  } else {
+    try { push(`${location.origin}/api/music-file?path=${encodeURIComponent(raw)}`); } catch (_) { /* ignore */ }
+    try { push(new URL(raw, location.href).href); } catch (_) { /* ignore */ }
+  }
+  return out;
+}
+
+function playStopMusic() {
+  playMusicToken += 1;
+  playMusicKey = '';
+  const audio = playMusicAudio;
+  playMusicAudio = null;
+  if (!audio) return;
+  try { audio.pause(); } catch (_) { /* ignore */ }
+  try {
+    audio.removeAttribute('src');
+    audio.load();
+  } catch (_) { /* ignore */ }
+}
+
+function playRetryBlockedMusic() {
+  if (playMusicRetryBound) return;
+  playMusicRetryBound = true;
+  const retry = () => {
+    window.removeEventListener('pointerdown', retry, true);
+    window.removeEventListener('keydown', retry, true);
+    playMusicRetryBound = false;
+    const audio = playMusicAudio;
+    if (!audio || !audio.paused) return;
+    try {
+      const promise = audio.play();
+      if (promise && typeof promise.catch === 'function') promise.catch(() => {});
+    } catch (_) { /* ignore */ }
+  };
+  window.addEventListener('pointerdown', retry, true);
+  window.addEventListener('keydown', retry, true);
+}
+
+function playSyncMusic(play) {
+  if (!play || state.play !== play) return;
+  if (!playFeatureEnabled('music')) {
+    playStopMusic();
+    return;
+  }
+  const id = Number(play.ctx && play.ctx.music) || 0;
+  if (id <= 0) {
+    playStopMusic();
+    return;
+  }
+  const track = playTrackDef(play.ctx, id);
+  if (!track) {
+    playStopMusic();
+    return;
+  }
+  const candidates = playAudioCandidates(track);
+  if (!candidates.length) {
+    playStopMusic();
+    return;
+  }
+  const key = `${id}|${candidates[0]}`;
+  if (playMusicAudio && playMusicKey === key) {
+    if (playMusicAudio.paused) {
+      try {
+        const promise = playMusicAudio.play();
+        if (promise && typeof promise.catch === 'function') promise.catch(() => {});
+      } catch (_) { /* ignore */ }
+    }
+    return;
+  }
+  playStopMusic();
+  playMusicKey = key;
+  const token = playMusicToken;
+  const audio = new Audio();
+  audio.preload = 'auto';
+  audio.loop = true;
+  audio.volume = 0.7;
+  playMusicAudio = audio;
+  let index = 0;
+  let failed = false;
+  const tryPlay = () => {
+    if (token !== playMusicToken || playMusicAudio !== audio) return;
+    const url = candidates[index];
+    if (!url) return;
+    audio.src = url;
+    const promise = audio.play();
+    if (promise && typeof promise.catch === 'function') {
+      promise.catch((err) => {
+        if (token !== playMusicToken || playMusicAudio !== audio) return;
+        if (err && err.name === 'NotAllowedError') playRetryBlockedMusic();
+      });
+    }
+  };
+  audio.addEventListener('error', () => {
+    if (token !== playMusicToken || playMusicAudio !== audio) return;
+    index += 1;
+    if (index < candidates.length) {
+      tryPlay();
+      return;
+    }
+    if (failed) return;
+    failed = true;
+    const label = track.name || String(id);
+    playNotify(`无法播放音乐「${label}」：找不到可用的音频文件`, 'warn');
+  });
+  tryPlay();
+}
+
 /* ------------------------------------------------- directive extensions */
 
 const playDirectiveHandlers = new Map();
@@ -468,8 +609,6 @@ function playProcessText(textArr, ctx, opts = {}) {
         } else if (name === 'sgm') {
           flushLine();
           events.push({ type: 'minigame', directive: 'sgm', raw: full, args: args.slice(1), lineIndex: lines.length });
-        } else if (name === 'fbk') {
-          events.push({ type: 'rewind', raw: full, lineIndex: lines.length });
         } else if (name === 'doc') {
           flushLine();
           const mode = (args[1] || '').toLowerCase();
@@ -477,8 +616,6 @@ function playProcessText(textArr, ctx, opts = {}) {
           else if (mode === 'e' || mode === 'end') docMode = false;
           lineDoc = docMode;
           events.push({ type: 'doc', raw: full, mode: mode || '', lineIndex: lines.length });
-        } else if (name === 'clk') {
-          events.push({ type: 'clock', raw: full, arg: args[1] || '', lineIndex: lines.length });
         } else if (!KNOWN_DIRECTIVES.has(name)) {
           events.push({ type: 'unknown_directive', raw: full, lineIndex: lines.length });
         }
@@ -584,8 +721,6 @@ function playHandleEvents(step, events) {
       if (playHasDirectiveHandler(ev.directive || 'sgm')) continue;
       playAddNote(step, 'warning', `小游戏指令 ${ev.raw || '#(sgm,…)'} 未执行（小游戏插件未启用），已跳过。`);
       playNotify('小游戏指令已跳过（小游戏插件未启用）', 'warn');
-    } else if (ev.type === 'rewind') {
-      playAddNote(step, 'info', `回溯指令 ${ev.raw || '#(fbk)'} 在网页游玩中不重放历史段落。`);
     } else if (ev.type === 'doc') {
       if (!['b', 'begin', 'e', 'end', ''].includes(String(ev.mode || '').toLowerCase())) {
         playAddNote(step, 'warning', `文档指令 ${ev.raw || '#(doc,…)'} 的参数无法识别。`);
@@ -668,29 +803,6 @@ function playApplyDirectiveResult(play, step, result) {
       if (k) play.ctx.vars[k] = value;
     }
   }
-  if (result.items && typeof result.items === 'object' && !Array.isArray(result.items)) {
-    for (const [id, raw] of Object.entries(result.items)) {
-      const itemId = String(id || '').trim();
-      const count = Number(raw);
-      if (!itemId || !Number.isFinite(count)) continue;
-      if (count <= 0) delete play.ctx.items[itemId];
-      else play.ctx.items[itemId] = Math.floor(count);
-    }
-  }
-  if (Array.isArray(result.achievements)) {
-    for (const rawId of result.achievements) {
-      const id = String(rawId || '').trim();
-      if (!id) continue;
-      if (!play.ctx.achievements.includes(id)) play.ctx.achievements.push(id);
-      if (step && !step.events.some(ev => ev && ev.type === 'achievement' && ev.id === id)) {
-        const def = playAchievementDef(play.ctx, id);
-        step.events.push({ type: 'achievement', id, name: def ? (def.name || id) : id, missing: !def, auto: true });
-      }
-    }
-  }
-  if (result.music !== undefined && result.music !== null && Number.isFinite(Number(result.music))) {
-    play.ctx.music = Number(result.music);
-  }
   if (result.note && typeof result.note === 'object' && result.note.message) {
     playAddNote(step, result.note.kind || 'info', String(result.note.message));
   } else if (typeof result.note === 'string' && result.note) {
@@ -719,26 +831,6 @@ function playCreateDirectiveApi(play, step, cur, nodeKey) {
         const k = String(key || '').trim();
         if (k) play.ctx.vars[k] = value;
       }
-    },
-    grantItem(id, count = 1) {
-      if (!ensureOpen()) return;
-      const itemId = String(id || '').trim();
-      const n = Number(count);
-      if (!itemId || !Number.isFinite(n) || n <= 0) return;
-      play.ctx.items[itemId] = Math.floor((Number(play.ctx.items[itemId]) || 0) + n);
-    },
-    unlockAchievement(id) {
-      if (!ensureOpen()) return;
-      const achId = String(id || '').trim();
-      if (!achId || play.ctx.achievements.includes(achId)) return;
-      play.ctx.achievements.push(achId);
-      const def = playAchievementDef(play.ctx, achId);
-      if (step) step.events.push({ type: 'achievement', id: achId, name: def ? (def.name || achId) : achId, missing: !def, auto: true });
-    },
-    setMusic(id) {
-      if (!ensureOpen()) return;
-      const n = Number(id);
-      if (Number.isFinite(n)) play.ctx.music = n;
     },
     addNote(kind, message) { playAddNote(step, kind || 'info', String(message || '')); },
     notify(message, kind = '') { playNotify(String(message || ''), kind); },
@@ -1171,41 +1263,52 @@ function playShowDoc(id) {
 function playBuildEndingCard() {
   const play = state.play;
   const ending = play.ending || {};
+  const releaseHost = playIsReleaseHost();
   const titles = {
     ending: '故事结束',
     no_available_choices: '故事结束',
-    missing_node: '游玩中断',
-    loop_guard: '游玩中断',
+    missing_node: releaseHost ? '剧情中断' : '游玩中断',
+    loop_guard: releaseHost ? '剧情中断' : '游玩中断',
   };
   const messages = {
-    ending: '已到达结局节点。',
-    no_available_choices: '这个节点没有满足条件的可用选项，游玩到此结束。',
-    missing_node: `目标节点「${ending.node || '（空）'}」不存在，游玩中断。`,
-    loop_guard: '自动跳转节点过多，可能形成了死循环，游玩中断。',
+    ending: releaseHost ? '故事到此结束。' : '已到达结局节点。',
+    no_available_choices: releaseHost ? '故事到此结束。' : '这个节点没有满足条件的可用选项，游玩到此结束。',
+    missing_node: releaseHost ? '剧情暂时无法继续。' : `目标节点「${ending.node || '（空）'}」不存在，游玩中断。`,
+    loop_guard: releaseHost ? '剧情暂时无法继续。' : '自动跳转节点过多，可能形成了死循环，游玩中断。',
   };
+  let message = ending.message || messages[ending.reason] || '';
+  if (releaseHost && (ending.reason === 'missing_node' || ending.reason === 'loop_guard')) {
+    message = messages[ending.reason];
+  }
   const card = el('div', { class: 'play-ending' });
   card.append(el('h3', null, titles[ending.reason] || '游玩结束'));
-  card.append(el('p', null, ending.message || messages[ending.reason] || ''));
-  if (ending.node) card.append(el('p', { class: 'play-ending-node' }, `结局节点：${ending.node}`));
+  card.append(el('p', null, message));
+  if (!releaseHost && ending.node) card.append(el('p', { class: 'play-ending-node' }, `结局节点：${ending.node}`));
   const elapsed = Math.max(0, (play.finishedAtMs || Date.now()) - play.startedAtMs);
-  card.append(el('div', { class: 'play-ending-stats' },
-    el('span', null, `步数 ${play.steps.length}`),
-    el('span', null, `访问节点 ${new Set(play.visited).size}`),
-    el('span', null, `用时 ${playFormatDuration(elapsed)}`),
-    el('span', null, `解锁成就 ${play.ctx.achievements.length}`),
-  ));
+  const stats = [el('span', null, `用时 ${playFormatDuration(elapsed)}`)];
+  if (!releaseHost) {
+    stats.unshift(
+      el('span', null, `步数 ${play.steps.length}`),
+      el('span', null, `访问节点 ${new Set(play.visited).size}`),
+    );
+  }
+  stats.push(el('span', null, `解锁成就 ${play.ctx.achievements.length}`));
+  card.append(el('div', { class: 'play-ending-stats' }, ...stats));
   if (play.ctx.achievements.length) {
     const names = play.ctx.achievements.map(id => playAchievementDef(play.ctx, id)?.name || id);
     card.append(el('p', null, `已解锁：${names.join('、')}`));
   }
   const actions = el('div', { class: 'play-ending-actions' });
-  const exportBtn = el('button', { class: 'btn primary', type: 'button' }, '导出游玩数据');
-  exportBtn.addEventListener('click', playExportData);
-  const restartBtn = el('button', { class: 'btn', type: 'button' }, '重新开始');
+  if (!releaseHost) {
+    const exportBtn = el('button', { class: 'btn primary', type: 'button' }, '导出游玩数据');
+    exportBtn.addEventListener('click', playExportData);
+    actions.append(exportBtn);
+  }
+  const restartBtn = el('button', { class: releaseHost ? 'btn primary' : 'btn', type: 'button' }, '重新开始');
   restartBtn.addEventListener('click', playRestart);
-  const exitBtn = el('button', { class: 'btn', type: 'button' }, '退出游玩');
+  const exitBtn = el('button', { class: 'btn', type: 'button' }, releaseHost ? '返回封面' : '退出游玩');
   exitBtn.addEventListener('click', playRequestExit);
-  actions.append(exportBtn, restartBtn, exitBtn);
+  actions.append(restartBtn, exitBtn);
   card.append(actions);
   return card;
 }
@@ -1507,6 +1610,7 @@ function playExportData() {
 }
 
 function playBegin(script, meta, startId) {
+  playStopMusic();
   const old = state.play;
   if (old && old.timer) clearInterval(old.timer);
   if (old) playCancelTyping(old);
@@ -1557,6 +1661,7 @@ function playBegin(script, meta, startId) {
   state.play.timer = setInterval(playUpdateMeta, 1000);
   playUpdateMeta();
   playEmitEvent('play/started', { play: state.play });
+  playSyncMusic(state.play);
   playEnterNode(startId);
 }
 
@@ -1609,7 +1714,11 @@ function playRestart() {
     playBegin(cur.script, cur.scriptMeta, cur.startNode);
   };
   if (!play.finished && play.steps.length) {
-    askConfirm('重新开始', '当前游玩记录会被清空，确定重新开始吗？\n可以先点「导出游玩数据」保存记录。', '重新开始', true)
+    const releaseHost = playIsReleaseHost();
+    const message = releaseHost
+      ? '当前进度会被清空，确定重新开始吗？'
+      : '当前游玩记录会被清空，确定重新开始吗？\n可以先点「导出游玩数据」保存记录。';
+    askConfirm('重新开始', message, '重新开始', true)
       .then(ok => { if (ok) doRestart(); });
   } else {
     doRestart();
@@ -1618,9 +1727,13 @@ function playRestart() {
 
 function playClose() {
   const play = state.play;
-  if (!play) return;
+  if (!play) {
+    playStopMusic();
+    return;
+  }
   try { if (state.modalOpen) closeModal(); } catch (_) { /* ignore */ }
   playCancelTyping(play);
+  playStopMusic();
   if (play.timer) clearInterval(play.timer);
   playEmitEvent('play/closed', { reason: 'close', play });
   state.play = null;
@@ -1642,6 +1755,12 @@ function playRequestExit() {
   if (!play) return;
   if (play.finished || !play.steps.length) {
     playClose();
+    return;
+  }
+  const releaseHost = playIsReleaseHost();
+  if (releaseHost) {
+    askConfirm('返回封面', '当前进度会丢失，确定返回封面吗？', '返回封面', true)
+      .then(ok => { if (ok) playClose(); });
     return;
   }
   askConfirm('退出游玩', '当前游玩还没有结束，退出后本次游玩记录将丢失。\n可以先点「导出游玩数据」保存记录。', '退出', true)
@@ -1742,8 +1861,10 @@ function playBindEvents() {
   window.addEventListener('keyup', playHandleKeyup, true);
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', playBindEvents);
-} else {
-  playBindEvents();
+if (!window.__PLOT_RELEASE_HOST__) {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', playBindEvents);
+  } else {
+    playBindEvents();
+  }
 }
