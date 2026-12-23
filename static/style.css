@@ -3161,6 +3161,63 @@ button.agent-tool:hover { background: var(--vs-bg-input-hover); }
 }
 .agent-tool-focus:hover { background: var(--vs-bg-input-hover); border-color: var(--vs-accent); }
 
+/* Agent 请求卡片（等待用户同意 / 拒绝） */
+.agent-approval {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--vs-border-2);
+  border-left: 3px solid var(--vs-accent);
+  border-radius: var(--vs-radius);
+  background: var(--vs-bg-elevated);
+}
+.agent-approval.pending { box-shadow: 0 0 0 1px rgba(255, 255, 255, .02); }
+.agent-approval.approved { border-left-color: var(--vs-success); }
+.agent-approval.rejected { border-left-color: var(--vs-error); }
+.agent-approval.cancelled { border-left-color: var(--vs-border-2); opacity: .88; }
+.agent-approval-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.agent-approval-badge {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--vs-accent);
+  color: var(--vs-bg-panel);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.agent-approval.approved .agent-approval-badge { background: var(--vs-success); }
+.agent-approval.rejected .agent-approval-badge { background: var(--vs-error); }
+.agent-approval.cancelled .agent-approval-badge { background: var(--vs-text-3); }
+.agent-approval-title { flex: 1 1 auto; min-width: 0; font-size: 12px; font-weight: 600; color: var(--vs-text); word-break: break-word; }
+.agent-approval-status { flex: 0 0 auto; font-size: 10.5px; color: var(--vs-accent); white-space: nowrap; }
+.agent-approval.approved .agent-approval-status { color: var(--vs-success); }
+.agent-approval.rejected .agent-approval-status { color: var(--vs-error); }
+.agent-approval.cancelled .agent-approval-status { color: var(--vs-text-3); }
+.agent-approval.pending .agent-approval-status { animation: agentPulse 1.2s ease-in-out infinite; }
+.agent-approval-text { font-size: 11.5px; line-height: 1.6; color: var(--vs-text-2); white-space: pre-wrap; word-break: break-word; }
+.agent-approval-details { font-size: 11px; color: var(--vs-text-2); }
+.agent-approval-details summary { cursor: pointer; color: var(--vs-text-3); font-size: 11px; line-height: 1.6; }
+.agent-approval-details summary:hover { color: var(--vs-text); }
+.agent-approval-pre {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border: 1px solid var(--vs-border);
+  border-radius: var(--vs-radius);
+  background: var(--vs-bg-input);
+  font-family: var(--vs-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--vs-text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
+}
+.agent-approval-actions { display: flex; align-items: center; gap: 6px; }
+.agent-approval-actions .btn { min-width: 72px; }
+
 /* 设置页新控件 */
 .agent-settings select.agent-select { width: 100%; }
 .agent-check { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 11.5px; color: var(--vs-text-2); cursor: pointer; }
@@ -3199,7 +3256,7 @@ button.agent-tool:hover { background: var(--vs-bg-input-hover); }
 .plugin-status.ok { color: var(--vs-success); border-color: var(--vs-success); }
 .plugin-status.err { color: var(--vs-error); border-color: var(--vs-error); }
 .plugin-status.off { color: var(--vs-text-3); }
-.plugin-row-actions { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.plugin-row-actions { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; flex-wrap: wrap; justify-content: flex-end; }
 .plugin-row-actions .btn.small { height: 22px; padding: 0 8px; font-size: 11px; }
 .plugin-row-actions .btn.danger { color: var(--vs-error); }
 .plugin-desc { font-size: 11.5px; color: var(--vs-text-2); line-height: 1.45; }
@@ -3207,8 +3264,10 @@ button.agent-tool:hover { background: var(--vs-bg-input-hover); }
 .plugin-row-error { font-size: 11px; color: var(--vs-error); white-space: pre-wrap; word-break: break-word; }
 .plugin-empty { font-size: 11.5px; color: var(--vs-text-3); padding: 10px; border: 1px dashed var(--vs-border); border-radius: var(--vs-radius); text-align: center; }
 .plugin-error { font-size: 11.5px; color: var(--vs-error); background: rgba(220, 60, 60, 0.08); border: 1px solid var(--vs-error); border-radius: var(--vs-radius); padding: 7px 9px; white-space: pre-wrap; word-break: break-word; }
+.plugin-warning { font-size: 11.5px; color: var(--vs-warning); background: rgba(220, 160, 40, 0.08); border: 1px solid var(--vs-warning); border-radius: var(--vs-radius); padding: 7px 9px; white-space: pre-wrap; word-break: break-word; }
+.plugin-panel-error-bar { margin: 0 0 8px; padding: 7px 9px; border: 1px solid var(--vs-error); border-radius: var(--vs-radius); background: var(--vs-error-bg); color: var(--vs-error); font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
 .plugin-editor { display: flex; flex-direction: column; gap: 8px; }
-.plugin-editor-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.plugin-editor-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
 .plugin-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .plugin-field.wide { grid-column: 1 / -1; }
 .plugin-field input[type="text"] { width: 100%; }
@@ -3341,7 +3400,7 @@ button.agent-tool:hover { background: var(--vs-bg-input-hover); }
 .minigame-source.plugin { color: #b58cff; border-color: rgba(181, 140, 255, 0.45); background: rgba(181, 140, 255, 0.1); }
 .minigame-catalog-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .minigame-editor { display: flex; flex-direction: column; gap: 10px; }
-.minigame-editor-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.minigame-editor-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
 .minigame-editor-grid .wide { grid-column: 1 / -1; }
 .minigame-editor label.field-label { font-size: 11px; color: var(--vs-text-2); display: flex; flex-direction: column; gap: 4px; }
 .minigame-editor textarea { width: 100%; resize: vertical; font-family: Consolas, "Cascadia Code", monospace; font-size: 12px; line-height: 1.5; tab-size: 2; white-space: pre; overflow: auto; }

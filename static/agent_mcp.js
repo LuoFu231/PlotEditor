@@ -5,7 +5,7 @@
  * ========================================================================== */
 
 const AGENT_MCP_PROTOCOL_VERSION = '2025-06-18';
-const AGENT_MCP_CLIENT_INFO = { name: 'PlotEditor', version: '0.4.0' };
+const AGENT_MCP_CLIENT_INFO = { name: 'PlotEditor', version: '0.5.0' };
 function agentMcpClientInfo() {
   const info = window.PlotUpdater && typeof window.PlotUpdater.getVersionInfo === 'function'
     ? window.PlotUpdater.getVersionInfo()

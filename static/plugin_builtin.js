@@ -19,6 +19,7 @@
   const TOOL_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
   const PLUGIN_STORAGE_KEY = 'plotEditorPlugins';
   const PLUGIN_DISABLED_KEY = 'plotEditorPluginDisabledBuiltins';
+  const PLUGIN_BUILTIN_OVERRIDES_KEY = 'plotEditorPluginBuiltinOverrides';
   const PLUGIN_STORAGE_PREFIX = 'plotEditorPluginData:';
   const PLUGIN_SCRIPT_BASE = (() => {
     try {
@@ -133,10 +134,14 @@
         'dock-bottom': '#dockBottom',
         tabs: '#tabs',
       };
-      const reportError = (err) => {
+      const reportError = (err, source) => {
         const message = err && err.message ? err.message : String(err);
         try {
-          if (typeof global.toast === 'function') global.toast(`插件界面出错：${message}`, 'err');
+          if (source && global.PlotKernel && typeof global.PlotKernel.reportRuntimeError === 'function') {
+            global.PlotKernel.reportRuntimeError(source, err, '插件界面');
+          } else if (typeof global.toast === 'function') {
+            global.toast(`插件界面出错：${message}`, 'err');
+          }
         } catch (e) { /* ignore */ }
         console.warn('[plugin-ui]', err);
       };
@@ -258,6 +263,7 @@
           else if (ret && ret.nodeType && ret.parentElement !== wrapper) wrapper.append(ret);
           else if (typeof ret === 'string') wrapper.append(document.createTextNode(ret));
         } catch (err) {
+          reportError(err, opts.source);
           off();
           throw err;
         }
@@ -399,9 +405,9 @@
           if (typeof def.onClick !== 'function') return;
           try {
             const r = def.onClick(ev);
-            if (r && typeof r.catch === 'function') r.catch(reportError);
+            if (r && typeof r.catch === 'function') r.catch((err) => reportError(err, def.source));
           } catch (err) {
-            reportError(err);
+            reportError(err, def.source);
           }
         };
         btn.addEventListener('click', onClick);
@@ -1032,6 +1038,10 @@
             global.agentPush({ kind, text: String(text == null ? '' : text) });
           }
         },
+        requestApproval(options, signal) {
+          if (typeof global.agentRequestApproval !== 'function') return Promise.resolve('unavailable');
+          return global.agentRequestApproval(options, signal);
+        },
         openSettings() {
           if (typeof global.agentOpenSettings === 'function') global.agentOpenSettings();
         },
@@ -1254,16 +1264,16 @@
     '- ctx.on(event, handler) / ctx.once(...) / ctx.emit(event, payload) / ctx.emitSync(...)',
     '- ctx.provide(name, value, { override? })? 提供服务；ctx.require(name) / ctx.get(name) / ctx.has(name)',
     '- ctx.storage：get(key, fallback) / set(key, value) / remove(key) / keys() / clear()',
-    '- ctx.agent：isConfigured(), getConfig(), getState(), notify(text, kind), openSettings(), systemPrompt(cfg), refreshTools()',
+    '- ctx.agent：isConfigured(), getConfig(), getState(), notify(text, kind), requestApproval(options, signal), openSettings(), systemPrompt(cfg), refreshTools()',
     '- ctx.mcp：listClients(), listTools(), reload(force), ensureReady(), callTool(name,args,signal)',
     '- ctx.play：isOpen(), isFinished(), getInfo(), getScript(), getMeta(), getContext(), getCurrent(), getCurrentNodeId(), getSteps(), getVars(), getVar(key), setVar(key,value), mergeVars(vars), addNote(kind,message), notify(message,kind), render(opts), registerDirectiveHandler(name,handler), unregisterDirectiveHandler(name,handler), listDirectiveHandlers(), hasDirectiveHandler(name)；registerDirectiveHandler 返回注销函数，插件卸载前请用 ctx.effect(off) 或自行注销',
     '- ctx.ui：toast(msg, kind), status(text), modal({ title, body, buttons, wide }), confirm(title, msg, okLabel, danger), listPanels(), registerTab(def) / addTab(def), listTabs(), focusTab(id), refreshTab(id), setTabTitle(id, title), registerToolbarButton({ id, label, title, onClick }), addStyle(css|{ id, css }), mount(target, render, options), addClass/removeClass(selector, className), setAttribute/removeAttribute(selector, name, value), setStyle(selector, styles), setCSSVar(name, value), getSlots()；所有方法返回清理函数，插件卸载时自动回滚',
     '- ctx.plugins：list(), get(id), save(record), remove(id), setEnabled(id, enabled), reload(id), reloadAll(), readApiDoc()',
     '- ctx.items（builtin:items）：list(), get(id), exists(id), dirty(), create(args), update(args), delete(id), grant(playCtx, id, count?), held(playCtx)；ctx.music（builtin:music）：list(), get(id), defaultTrack(), dirty(), create(args), update(args), delete(id), set(playCtx, id), current(playCtx)；ctx.achievements（builtin:achievements）：list(), get(id), exists(id), dirty(), create(args), update(args), delete(id), unlock(playCtx, id), unlocked(playCtx)。三个功能插件可单独禁用，禁用后服务、Agent 工具与提示词、get_script 资源数据与对应指令处理器一并移除',
-    '- ctx.minigames（builtin:minigames）：list(), get(key), resolve(key), openPreview(key, params), openManager(), listCustom(), saveCustom(def), deleteCustom(id), register(def), reload(force), resultVariables(key, params, result)',
+    '- ctx.minigames（builtin:minigames）：list()（摘要，不含 html）、get(key)（完整定义，含 html/url）、resolve(key), openPreview(key, params), openManager(), listCustom(), saveCustom(def), deleteCustom(id), register(def), registerAction(def)（给目录卡片追加按钮，返回注销函数）, reload(force), resultVariables(key, params, result)（也支持 resultVariables(key, result)）',
     '',
     '## 事件',
-    'plugin/loaded, plugin/unloaded, plugin/error, plugin/removed, plugin/registered, service/provided, service/removed, tools/registered, tools/unregistered, tools/pre-execute（可设 payload.blocked / blockedReason）, tools/post-execute, prompts/changed, commands/changed, ui/panels-changed, ui/tabs-changed, mcp/updated, editor/collect-issues, agent/collect-script（payload.data / payload.summary，功能插件借此追加资源数据）, play/started, play/closed',
+    'plugin/loaded, plugin/unloaded, plugin/error, plugin/runtime-error, plugin/removed, plugin/registered, service/provided, service/removed, tools/registered, tools/unregistered, tools/pre-execute（可设 payload.blocked / blockedReason）, tools/post-execute, prompts/changed, commands/changed, ui/panels-changed, ui/tabs-changed, mcp/updated, editor/collect-issues, agent/collect-script（payload.data / payload.summary，功能插件借此追加资源数据）, play/started, play/open, play/node, play/vars, play/finished, play/closed, play/close',
     '',
     '## 自定义 HTML 小游戏（builtin:minigames，需启用该插件）',
     '剧情节点正文写 #(sgm,<游戏id>,<参数…>) 即可在网页游玩时打开自定义 HTML 页面（保存在浏览器本地；也可在 static/games/manifest.json 声明）；页面通过 postMessage({ source: "plot-minigame", type: "ready" | "progress" | "cancel" | "result", session, result }) 与编辑器通信，结束后结果写入 is_game_<key>_win / minigame_<key>_score 等变量。Agent 可用 list_minigames / get_minigame / create_minigame / update_minigame / delete_minigame / insert_minigame_directive / reload_minigames 管理小游戏。',
@@ -1287,6 +1297,264 @@
   function normalizePluginDependencies(value) {
     const list = Array.isArray(value) ? value : String(value == null ? '' : value).split(/[,，\s]+/);
     return [...new Set(list.map(v => String(v == null ? '' : v).trim()).filter(Boolean))];
+  }
+
+  function splitPluginApiSections(doc) {
+    const lines = String(doc || '').split(/\r?\n/);
+    const sections = [];
+    let current = null;
+    const startSection = (level, title, line) => {
+      current = { level, title, line, lines: [] };
+      sections.push(current);
+    };
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const hm = /^(#{1,3})\s+(.+?)\s*$/.exec(line);
+      if (hm && hm[1].length <= 2) {
+        startSection(hm[1].length, hm[2].trim(), i + 1);
+        current.lines.push(line);
+      } else if (current) {
+        current.lines.push(line);
+      } else {
+        startSection(0, '文档开头', 1);
+        current.lines.push(line);
+      }
+    }
+    return sections.map(s => ({ level: s.level, title: s.title, line: s.line, text: s.lines.join('\n').trim() }));
+  }
+
+  function buildPluginApiIndex(sections) {
+    return sections.map((s, i) => `${i}. ${'#'.repeat(Math.max(1, s.level || 1))} ${s.title}（第 ${s.line} 行起，${s.text.length} 字符）`).join('\n');
+  }
+
+  function pickPluginApiText(doc, sections, args) {
+    const offset = Math.max(0, Number(args && args.offset) || 0);
+    const maxChars = Math.max(500, Math.min(20000, Number(args && args.max_chars) || 6000));
+    const secArg = args && args.section !== undefined && args.section !== null ? String(args.section).trim() : '';
+    let chosen = doc;
+    let sectionInfo = '';
+    if (secArg !== '') {
+      let index = /^\d+$/.test(secArg) ? Number(secArg) : -1;
+      if (index < 0) {
+        const lower = secArg.toLowerCase();
+        index = sections.findIndex(s => s.title.toLowerCase() === lower);
+        if (index < 0) index = sections.findIndex(s => s.title.toLowerCase().includes(lower));
+      }
+      if (index < 0 || index >= sections.length) {
+        throw new Error(`找不到 API 章节「${secArg}」。可用章节：\n${buildPluginApiIndex(sections)}`);
+      }
+      chosen = sections[index].text;
+      sectionInfo = `章节 ${index}：${sections[index].title}`;
+    }
+    const total = chosen.length;
+    const start = Math.min(offset, total);
+    const end = Math.min(total, start + maxChars);
+    let text = chosen.slice(start, end);
+    if (start > 0 || end < total) {
+      text += `\n\n…（已分段：${start}–${end} / 共 ${total} 字符；用 offset=${end} 继续${sectionInfo ? '' : '，或传 section 只读某一节'}）`;
+    }
+    return { text, total, offset: start, nextOffset: end < total ? end : null, sectionInfo, truncated: end < total };
+  }
+
+  const PLUGIN_JS_KEYWORDS = new Set([
+    'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'try', 'catch', 'finally', 'throw', 'return',
+    'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'yield', 'await', 'async', 'function',
+    'class', 'extends', 'super', 'this', 'import', 'export', 'from', 'as', 'default', 'with', 'debugger',
+    'var', 'let', 'const', 'static', 'get', 'set',
+  ]);
+
+  const PLUGIN_KNOWN_GLOBALS = new Set([
+    'Object', 'Array', 'String', 'Number', 'Boolean', 'Function', 'Math', 'JSON', 'Date', 'RegExp', 'Intl',
+    'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError',
+    'Promise', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Symbol', 'BigInt', 'Proxy', 'Reflect', 'ArrayBuffer', 'DataView',
+    'Uint8Array', 'Int8Array', 'Uint8ClampedArray', 'Uint16Array', 'Int16Array', 'Uint32Array', 'Int32Array',
+    'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
+    'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI',
+    'eval', 'undefined', 'NaN', 'Infinity', 'console', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
+    'requestAnimationFrame', 'cancelAnimationFrame', 'queueMicrotask', 'structuredClone', 'atob', 'btoa', 'fetch',
+    'alert', 'confirm', 'prompt', 'window', 'document', 'navigator', 'location', 'history', 'screen', 'globalThis',
+    'global', 'self', 'top', 'parent', 'frames', 'localStorage', 'sessionStorage', 'performance', 'crypto',
+    'URL', 'URLSearchParams', 'Blob', 'File', 'FileReader', 'FormData', 'Headers', 'Request', 'Response',
+    'AbortController', 'AbortSignal', 'TextEncoder', 'TextDecoder', 'DOMParser', 'XMLHttpRequest', 'WebSocket', 'Worker',
+    'Image', 'Audio', 'Node', 'Element', 'HTMLElement', 'EventTarget', 'Event', 'CustomEvent', 'CSS',
+    'MutationObserver', 'ResizeObserver', 'IntersectionObserver', 'getComputedStyle', 'matchMedia',
+    'addEventListener', 'removeEventListener', 'dispatchEvent', 'devicePixelRatio', 'innerWidth', 'innerHeight',
+    'outerWidth', 'outerHeight', 'scrollX', 'scrollY', 'pageXOffset', 'pageYOffset',
+    'el', 'toast', 'openModal', 'closeModal', 'askConfirm', 'setStatus', 'state', 'PlotKernel', 'PlotPluginUI',
+    'PlotEditorPlugins', 'PlotEditorFeatures', 'PlotEditorDock', 'PlotMinigames', 'PlotFeaturePlugins',
+  ]);
+
+  function normalizePluginConfigInput(rawConfig) {
+    const warnings = [];
+    let cfg = rawConfig;
+    if (typeof cfg === 'string') {
+      const text = cfg.trim();
+      if (!text) {
+        cfg = {};
+      } else {
+        let parsed = null;
+        try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          cfg = parsed;
+          warnings.push('config 传入的是 JSON 字符串，已自动解析为对象；建议直接传对象 { ... }。');
+        } else {
+          throw new Error('插件配置 config 必须是对象（不能是字符串或数组）；请传入 { ... }');
+        }
+      }
+    }
+    if (cfg === undefined || cfg === null) cfg = {};
+    if (typeof cfg !== 'object' || Array.isArray(cfg)) {
+      throw new Error('插件配置 config 必须是对象（不能是字符串或数组）；请传入 { ... }');
+    }
+    for (const [key, value] of Object.entries(cfg)) {
+      if (typeof value !== 'string') continue;
+      const text = value.trim();
+      if (!((text.startsWith('{') && text.endsWith('}')) || (text.startsWith('[') && text.endsWith(']')))) continue;
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object') {
+          warnings.push(`config.${key} 是 JSON 字符串而不是对象/数组；插件里的 ctx.config.${key} 会拿到字符串，建议直接传解析后的对象/数组。`);
+        }
+      } catch (e) { /* not JSON, ignore */ }
+    }
+    return { config: cfg, warnings };
+  }
+
+  function stripPluginCodeNoise(src) {
+    const text = String(src == null ? '' : src);
+    let out = '';
+    let i = 0;
+    const n = text.length;
+    let state = 'code';
+    let lastSignificant = '';
+    const regexBefore = new Set(['', '(', '[', '{', '=', ',', ':', ';', '!', '&', '|', '?', '+', '-', '*', '%', '^', '~', '<', '>']);
+    while (i < n) {
+      const ch = text[i];
+      const next = text[i + 1];
+      if (state === 'code') {
+        if (ch === '/' && next === '/') { state = 'line'; out += '  '; i += 2; continue; }
+        if (ch === '/' && next === '*') { state = 'block'; out += '  '; i += 2; continue; }
+        if (ch === '"' || ch === "'" || ch === '`') { state = ch; out += ' '; i += 1; continue; }
+        if (ch === '/') {
+          const prevWord = /([A-Za-z_$][\w$]*)\s*$/.exec(out.slice(-20));
+          const canRegex = regexBefore.has(lastSignificant)
+            || Boolean(prevWord && /^(return|typeof|case|in|of|new|delete|void|instanceof|do|else|yield|await)$/.test(prevWord[1]));
+          if (canRegex) {
+            out += ' ';
+            i += 1;
+            let inClass = false;
+            while (i < n) {
+              const rc = text[i];
+              if (rc === '\\') { out += '  '; i += 2; continue; }
+              if (rc === '[') inClass = true;
+              else if (rc === ']') inClass = false;
+              else if (rc === '/' && !inClass) { out += ' '; i += 1; break; }
+              else if (rc === '\n') { out += '\n'; i += 1; break; }
+              out += ' ';
+              i += 1;
+            }
+            lastSignificant = '/';
+            continue;
+          }
+        }
+        out += ch;
+        if (!/\s/.test(ch)) lastSignificant = ch;
+        i += 1;
+        continue;
+      }
+      if (state === 'line') {
+        if (ch === '\n') { state = 'code'; out += '\n'; } else out += ' ';
+        i += 1;
+        continue;
+      }
+      if (state === 'block') {
+        if (ch === '*' && next === '/') { state = 'code'; out += '  '; i += 2; continue; }
+        out += ch === '\n' ? '\n' : ' ';
+        i += 1;
+        continue;
+      }
+      if (ch === '\\') { out += '  '; i += 2; continue; }
+      if ((state === '"' && ch === '"') || (state === "'" && ch === "'") || (state === '`' && ch === '`')) {
+        state = 'code';
+        out += ' ';
+        lastSignificant = 'S';
+        i += 1;
+        continue;
+      }
+      out += ch === '\n' ? '\n' : ' ';
+      i += 1;
+    }
+    return out;
+  }
+
+  function findMatchingParen(code, open) {
+    let depth = 0;
+    for (let i = open; i < code.length; i++) {
+      const ch = code[i];
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0) return i;
+      }
+    }
+    return -1;
+  }
+
+  function lintPluginSource(code, config) {
+    const warnings = [];
+    const stripped = stripPluginCodeNoise(code);
+    const declared = new Set(['ctx', 'api', 'arguments', 'this', 'super']);
+    const addDecl = (name) => { if (name && /^[A-Za-z_$][\w$]*$/.test(name)) declared.add(name); };
+    for (const m of stripped.matchAll(/\b(?:function|class)\s+([A-Za-z_$][\w$]*)/g)) addDecl(m[1]);
+    for (const m of stripped.matchAll(/\b(?:var|let|const)\s+([A-Za-z_$][\w$]*)/g)) addDecl(m[1]);
+    for (const m of stripped.matchAll(/\b(?:var|let|const)\s*\{([^}]*)\}/g)) {
+      for (const part of m[1].split(',')) {
+        const name = part.split(':').pop().split('=')[0].trim();
+        addDecl(name);
+      }
+    }
+    for (const m of stripped.matchAll(/\b(?:var|let|const)\s*\[([^\]]*)\]/g)) {
+      for (const part of m[1].split(',')) addDecl(part.split('=')[0].trim());
+    }
+    const addParams = (list) => {
+      for (const part of String(list || '').split(',')) {
+        const name = part.split('=')[0].replace(/[{}[\].]/g, ' ').trim().split(/\s+/).pop();
+        addDecl(name);
+      }
+    };
+    for (const m of stripped.matchAll(/\bfunction(?:\s+[A-Za-z_$][\w$]*)?\s*\(([^)]*)\)/g)) addParams(m[1]);
+    for (const m of stripped.matchAll(/(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*\{/g)) {
+      if (!PLUGIN_JS_KEYWORDS.has(m[1])) addParams(m[2]);
+    }
+    for (const m of stripped.matchAll(/\(([^()]*)\)\s*=>/g)) addParams(m[1]);
+    for (const m of stripped.matchAll(/\b([A-Za-z_$][\w$]*)\s*=>/g)) addDecl(m[1]);
+    for (const m of stripped.matchAll(/\bcatch\s*\(([^)]*)\)/g)) addParams(m[1]);
+    const seen = new Set();
+    const callRe = /(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(/g;
+    let m;
+    while ((m = callRe.exec(stripped))) {
+      const name = m[1];
+      if (PLUGIN_JS_KEYWORDS.has(name) || PLUGIN_KNOWN_GLOBALS.has(name) || declared.has(name)) continue;
+      const open = m.index + m[0].length - 1;
+      const close = findMatchingParen(stripped, open);
+      if (close >= 0) {
+        let j = close + 1;
+        while (j < stripped.length && /\s/.test(stripped[j])) j++;
+        if (stripped[j] === '{') continue;
+      }
+      if (seen.has(name)) continue;
+      seen.add(name);
+      const line = 1 + (stripped.slice(0, m.index).match(/\n/g) || []).length;
+      warnings.push(`静态检查：第 ${line} 行调用了未定义的标识符 ${name}()；浏览器/编辑器全局请显式写成 window.${name} 或通过 ctx 访问，否则运行时会抛 ReferenceError。`);
+    }
+    const cfgRefs = new Set();
+    for (const ref of stripped.matchAll(/\bctx\.config\.([A-Za-z_$][\w$]*)/g)) cfgRefs.add(ref[1]);
+    for (const key of cfgRefs) {
+      if (!Object.prototype.hasOwnProperty.call(config || {}, key)) {
+        warnings.push(`静态检查：插件代码访问了 ctx.config.${key}，但 config 中没有这个字段。`);
+      }
+    }
+    return warnings;
   }
 
   function pluginNormalizeRecord(raw) {
@@ -1375,6 +1643,27 @@
     } catch (e) { /* ignore */ }
   }
 
+  function readBuiltinOverrides() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(PLUGIN_BUILTIN_OVERRIDES_KEY) || '{}');
+      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function writeBuiltinOverrides(map) {
+    try {
+      localStorage.setItem(PLUGIN_BUILTIN_OVERRIDES_KEY, JSON.stringify(map));
+    } catch (e) { /* ignore */ }
+  }
+
+  function writeBuiltinOverride(id, enabled) {
+    const map = readBuiltinOverrides();
+    map[id] = Boolean(enabled);
+    writeBuiltinOverrides(map);
+  }
+
   let pluginMode = null;
   let pluginInitPromise = null;
   let pluginManagerRefresh = null;
@@ -1435,11 +1724,15 @@
     async init() {
       await detectPluginMode(true);
       const disabled = readDisabledBuiltins();
-      for (const id of disabled) {
+      const overrides = readBuiltinOverrides();
+      for (const id of kernel.order.slice()) {
         const rec = kernel.getPluginRecord(id);
-        if (rec && rec.builtin && !rec.protected) {
-          try { kernel.setPluginEnabled(id, false); } catch (e) { /* ignore */ }
-        }
+        if (!rec || !rec.builtin || rec.protected) continue;
+        let want = null;
+        if (Object.prototype.hasOwnProperty.call(overrides, id)) want = Boolean(overrides[id]);
+        else if (disabled.includes(id)) want = false;
+        if (want === null || rec.enabled === want) continue;
+        try { kernel.setPluginEnabled(id, want); } catch (e) { /* ignore */ }
       }
       let stored = [];
       try {
@@ -1468,7 +1761,7 @@
     get(id) {
       const rec = kernel.getPluginRecord(id);
       if (!rec) return null;
-      return { ...kernel.pluginInfo(rec), code: rec.builtin ? '' : rec.code };
+      return { ...kernel.pluginInfo(rec), code: rec.builtin ? (rec.builtinSource || '') : rec.code, readonly: Boolean(rec.builtin) };
     },
 
     exportPlugin(id) {
@@ -1570,6 +1863,9 @@
       const stored = await listStoredPlugins();
       const prev = stored.find(p => p.id === id);
       const now = new Date().toISOString();
+      const rawConfig = input.config !== undefined ? input.config : ((prev && prev.config) || {});
+      const cfgCheck = normalizePluginConfigInput(rawConfig);
+      const warnings = cfgCheck.warnings.concat(lintPluginSource(input.code, cfgCheck.config));
       const rec = pluginNormalizeRecord({
         ...(prev || {}),
         ...input,
@@ -1583,7 +1879,7 @@
         pendingEnable: input.pendingEnable !== undefined ? Boolean(input.pendingEnable) : Boolean(prev && prev.pendingEnable),
         enabled: input.enabled !== undefined ? Boolean(input.enabled) : (prev ? prev.enabled : true),
         code: input.code,
-        config: input.config !== undefined ? input.config : ((prev && prev.config) || {}),
+        config: cfgCheck.config,
         createdAt: (prev && prev.createdAt) || now,
         updatedAt: now,
       });
@@ -1629,6 +1925,7 @@
         ok,
         plugin: info,
         error: info ? info.error || '' : '',
+        warnings,
       };
     },
 
@@ -1651,6 +1948,7 @@
         const disabled = readDisabledBuiltins();
         if (on) writeDisabledBuiltins(disabled.filter(x => x !== id));
         else writeDisabledBuiltins([...disabled, id]);
+        writeBuiltinOverride(id, on);
       } else {
         const stored = await listStoredPlugins();
         const target = stored.find(p => p.id === id);
@@ -1773,7 +2071,7 @@
     {
       name: 'get_plugin',
       label: '读取插件',
-      description: '读取指定插件的完整记录（包含源码 code、配置 config、状态与错误），用于在 update_plugin 之前查看或修改现有插件。',
+      description: '读取指定插件的完整记录（包含源码 code、配置 config、状态、错误与运行时错误 runtimeError）。内置插件的 code 为只读源码（readonly: true），可用于学习可用服务签名。',
       parameters: {
         type: 'object',
         properties: {
@@ -1785,8 +2083,16 @@
     {
       name: 'get_plugin_api',
       label: '读取插件 API 文档',
-      description: '获取 PlotEditor 插件 API 完整文档（Markdown）。文档包含 ctx 接口、服务、事件、工具定义、提示词、命令、面板、存储与示例插件；编写任何插件前都应先读取。',
-      parameters: { type: 'object', properties: {}, required: [] },
+      description: '获取 PlotEditor 插件 API 文档（Markdown）。默认返回章节索引 + 开头片段；可用 section（章节编号或标题关键词）只读某一节，或用 offset / max_chars 分段读取。编写任何插件前都应先读取。',
+      parameters: {
+        type: 'object',
+        properties: {
+          section: { type: 'string', description: '可选：章节编号（如 "4"）或标题关键词（如 "minigames" / "事件"）' },
+          offset: { type: 'integer', description: '可选：从第几个字符开始读，默认 0' },
+          max_chars: { type: 'integer', description: '可选：本次最多返回多少字符（500–20000），默认 6000' },
+        },
+        required: [],
+      },
     },
     {
       name: 'get_plugin_logs',
@@ -1804,7 +2110,7 @@
     {
       name: 'create_plugin',
       label: '创建插件',
-      description: '创建并保存一个用户插件（不会立即执行）。插件是浏览器端 JS 代码，顶层直接调用 ctx.registerTool / ctx.registerPrompt / ctx.registerCommand / ctx.registerPanel / ctx.registerTab / ctx.ui.* / ctx.on / ctx.provide 等注册能力（无需 export）；可以通过 ctx.registerTab 添加停靠标签页，通过 ctx.ui.registerToolbarButton / addStyle / mount / setStyle 等修改编辑器 UI。保存前只做语法预检；插件默认处于禁用状态并向用户发出启用请求，必须由用户在插件管理面板审查并手动启用后才会加载。',
+      description: '创建并保存一个用户插件（不会立即执行）。插件是浏览器端 JS 代码，顶层直接调用 ctx.registerTool / ctx.registerPrompt / ctx.registerCommand / ctx.registerPanel / ctx.registerTab / ctx.ui.* / ctx.on / ctx.provide 等注册能力（无需 export）；可以通过 ctx.registerTab 添加停靠标签页，通过 ctx.ui.registerToolbarButton / addStyle / mount / setStyle 等修改编辑器 UI。保存前只做语法预检；保存后会在 Agent 对话中向用户发出启用请求，用户同意后才会加载，拒绝则保持禁用（之后仍可在插件管理面板手动启用）。',
       parameters: {
         type: 'object',
         properties: {
@@ -1824,7 +2130,7 @@
     {
       name: 'update_plugin',
       label: '更新插件',
-      description: '更新已有用户插件的名称、说明、版本、API 版本、依赖、配置或代码。修改后的插件会保存为禁用状态且不会执行，同时向用户发出启用请求；必须由用户在插件管理面板审查并手动启用后才会加载。',
+      description: '更新已有用户插件的名称、说明、版本、API 版本、依赖、配置或代码。修改后的插件会保存为禁用状态且不会执行，随后在 Agent 对话中向用户发出启用请求；用户同意后才会加载，拒绝则保持禁用（之后仍可在插件管理面板手动启用）。',
       parameters: {
         type: 'object',
         properties: {
@@ -1844,7 +2150,7 @@
     {
       name: 'delete_plugin',
       label: '删除插件',
-      description: '删除一个用户插件并立即回滚它注册的服务、工具、命令、提示词与面板。内置插件不能删除。',
+      description: '删除一个用户插件并立即回滚它注册的服务、工具、命令、提示词与面板。内置插件不能删除。删除前会在 Agent 对话中向用户发出删除请求，用户同意后才会删除。',
       parameters: {
         type: 'object',
         properties: {
@@ -1856,7 +2162,7 @@
     {
       name: 'enable_plugin',
       label: '启用 / 禁用插件',
-      description: '启用或禁用一个插件。禁用会立即卸载并回滚其注册；启用会重新加载。受保护的核心插件不能禁用。用户插件只能由用户在插件管理面板中手动启用，Agent 不能启用用户插件。',
+      description: '启用或禁用一个插件。禁用会立即卸载并回滚其注册；启用会重新加载。受保护的核心插件不能禁用。启用用户插件时会在 Agent 对话中向用户发出启用请求，等待用户同意后才会启用；用户拒绝则不会启用。',
       parameters: {
         type: 'object',
         properties: {
@@ -1912,7 +2218,7 @@
           text += '\n- 用户限制同样适用于插件：不要读写 API Key / localStorage 中的敏感配置，不要发起外部网络请求（除非用户明确要求并允许），不要执行删除脚本、批量清空等破坏性操作。创建 / 更新 / 删除插件前，如果用户没有明确要求，先向用户说明用途并征得同意。';
           text += '\n- 插件记录可声明 apiVersion（semver 范围，默认 ^1.0.0）与 dependencies（依赖的插件 id 数组，如 ["core:editor","core:play"]）；依赖不满足时加载失败。访问未就绪的服务会在插件日志中记录警告，可用 get_plugin_logs 查看 ctx.log / ctx.warn / ctx.error 与加载错误。';
           text += '\n- 插件写入的运行时变量可用 ctx.editor.declareDynamicVars(["var_a","var_b"]) 声明，校验器就不会把它们误报为「只读未写」；插件自定义指令通过 ctx.play.registerDirectiveHandler(name, handler) 注册后会被校验器自动识别。';
-          text += '\n- create_plugin / update_plugin 只保存并做语法预检，不会执行插件代码；新插件与更新后的插件默认禁用，并带上 pendingEnable 请求，必须由用户在插件管理面板审查后手动启用。你不能启用用户插件（enable_plugin 只能启用 / 禁用内置插件，或禁用用户插件）。';
+          text += '\n- create_plugin / update_plugin 只保存并做语法预检，不会直接执行插件代码；保存后会在 Agent 对话中向用户发出启用请求（pendingEnable），等待用户点击同意或拒绝。enable_plugin 启用用户插件时同样会先请求用户同意；delete_plugin 删除用户插件前也会先请求用户同意。绝不能绕过用户同意直接启用或删除用户插件。';
           if (userPlugins.length) {
             text += `\n- 当前用户插件：${userPlugins.map(p => `${p.id}（${p.status}${p.error ? `：${p.error}` : ''}）`).join('、')}。`;
           }
@@ -1927,6 +2233,46 @@
         const pid = String(id || '').trim();
         if (!pid) throw new Error('缺少插件 id');
         return manager.get(pid);
+      };
+
+      const requestApproval = async (options, signal) => {
+        if (typeof global.agentRequestApproval === 'function') {
+          try { return await global.agentRequestApproval(options, signal); } catch (e) { return 'cancelled'; }
+        }
+        if (kernel.hasService('agent')) {
+          const svc = kernel.getService('agent');
+          if (svc && typeof svc.requestApproval === 'function') {
+            try { return await svc.requestApproval(options, signal); } catch (e) { return 'cancelled'; }
+          }
+        }
+        return 'unavailable';
+      };
+
+      const pluginApprovalDetail = (info) => {
+        if (!info) return '';
+        const lines = [];
+        lines.push(`插件 id：${info.id || ''}`);
+        lines.push(`名称：${info.name || info.id || ''}`);
+        lines.push(`版本：${info.version || '1.0.0'}　API：${info.apiVersion || '^1.0.0'}`);
+        if (info.description) lines.push(`说明：${info.description}`);
+        if (Array.isArray(info.permissions) && info.permissions.length) lines.push(`声明权限：${info.permissions.join('、')}`);
+        if (Array.isArray(info.dependencies) && info.dependencies.length) lines.push(`依赖：${info.dependencies.join('、')}`);
+        const code = typeof info.code === 'string' ? info.code : '';
+        lines.push('', code ? '插件代码：' : '插件代码：（无）');
+        if (code) lines.push(code);
+        return lines.join('\n');
+      };
+
+      const requestPluginEnable = async (info, signal, text) => {
+        const id = info && info.id ? info.id : '插件';
+        return await requestApproval({
+          title: `启用插件「${(info && (info.name || info.id)) || id}」`,
+          text: text || `Agent 请求启用用户插件 ${id}。同意后会立即加载并运行它注册的工具、标签页、界面修改与服务；拒绝则保持禁用，之后仍可在插件管理面板手动启用。`,
+          detail: pluginApprovalDetail(info),
+          detailLabel: '查看插件信息与代码',
+          approveLabel: '同意启用',
+          rejectLabel: '拒绝',
+        }, signal);
       };
 
       const toolMap = {
@@ -1984,16 +2330,29 @@
             result: { ok: true, id, total: all.length, logs },
           };
         },
-        async get_plugin_api() {
+        async get_plugin_api(args) {
           const doc = await manager.readApiDoc();
-          const max = 20000;
-          const text = doc.length > max ? `${doc.slice(0, max)}\n…（已截断，完整文档见 ${PLUGIN_API_URL}）` : doc;
+          const sections = splitPluginApiSections(doc);
+          const picked = pickPluginApiText(doc, sections, args || {});
+          const index = buildPluginApiIndex(sections);
           return {
-            summary: `插件 API 文档（${doc.length} 字符）`,
-            result: { ok: true, format: 'markdown', url: PLUGIN_API_URL, api: text },
+            summary: `插件 API 文档（${doc.length} 字符，${sections.length} 节${picked.sectionInfo ? `，${picked.sectionInfo}` : ''}）`,
+            result: {
+              ok: true,
+              format: 'markdown',
+              url: PLUGIN_API_URL,
+              index,
+              sections: sections.map((s, i) => ({ index: i, title: s.title, level: s.level, line: s.line, chars: s.text.length })),
+              section: picked.sectionInfo || null,
+              offset: picked.offset,
+              total_chars: picked.total,
+              next_offset: picked.nextOffset,
+              truncated: picked.truncated,
+              api: picked.text,
+            },
           };
         },
-        async create_plugin(args) {
+        async create_plugin(args, signal) {
           const id = String(args.id || '').trim();
           if (!id) throw new Error('缺少插件 id');
           const res = await manager.save({
@@ -2010,12 +2369,31 @@
             code: args.code,
           });
           if (!res.ok) throw new Error(`插件「${id}」已保存但无法加载：${res.error || '未知错误'}`);
+          const info = manager.get(id) || res.plugin;
+          const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+          const warningText = warnings.length ? `\n\n静态检查提醒：\n- ${warnings.join('\n- ')}` : '';
+          const decision = await requestPluginEnable(info, signal, `已保存插件 ${id}（默认禁用）。Agent 请求启用这个插件：同意后会立即加载并运行它注册的工具、标签页、界面修改与服务；拒绝则保持禁用，之后仍可在插件管理面板手动启用。${warningText}`);
+          if (decision === 'approved') {
+            const en = await manager.setEnabled(id, true);
+            if (!en.ok) throw new Error(`插件「${id}」已保存，但启用失败：${en.error || '未知错误'}`);
+            return {
+              summary: `已保存并启用插件 ${id}${warnings.length ? `（${warnings.length} 条静态检查提醒）` : ''}`,
+              result: { ok: true, plugin: en.plugin || info, enabled: true, warnings },
+            };
+          }
+          if (decision === 'rejected') {
+            try { await manager.setEnabled(id, false); } catch (e) { /* ignore */ }
+            return {
+              summary: `已保存插件 ${id}（用户拒绝了启用请求，保持禁用）${warnings.length ? `（${warnings.length} 条静态检查提醒）` : ''}`,
+              result: { ok: true, plugin: manager.get(id) || res.plugin, enabled: false, pendingEnable: false, rejected: true, warnings },
+            };
+          }
           return {
-            summary: `已保存插件 ${id}（已向用户发送启用请求，需在插件管理面板手动启用）`,
-            result: { ok: true, plugin: res.plugin, pendingEnable: true },
+            summary: `已保存插件 ${id}（未启用，可在插件管理面板审查后手动启用）${warnings.length ? `（${warnings.length} 条静态检查提醒）` : ''}`,
+            result: { ok: true, plugin: info, pendingEnable: true, enabled: false, warnings },
           };
         },
-        async update_plugin(args) {
+        async update_plugin(args, signal) {
           const id = String(args.id || '').trim();
           if (!id) throw new Error('缺少插件 id');
           const existing = findPlugin(id);
@@ -2035,28 +2413,64 @@
             code: args.code !== undefined ? args.code : existing.code,
           });
           if (!res.ok) throw new Error(`插件「${id}」已保存但无法加载：${res.error || '未知错误'}`);
+          const info = manager.get(id) || res.plugin;
+          const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+          const warningText = warnings.length ? `\n\n静态检查提醒：\n- ${warnings.join('\n- ')}` : '';
+          const decision = await requestPluginEnable(info, signal, `已更新插件 ${id}（已保存为禁用状态）。Agent 请求启用这个插件：同意后会立即加载并运行新代码；拒绝则保持禁用，之后仍可在插件管理面板手动启用。${warningText}`);
+          if (decision === 'approved') {
+            const en = await manager.setEnabled(id, true);
+            if (!en.ok) throw new Error(`插件「${id}」已更新，但启用失败：${en.error || '未知错误'}`);
+            return {
+              summary: `已更新并启用插件 ${id}${warnings.length ? `（${warnings.length} 条静态检查提醒）` : ''}`,
+              result: { ok: true, plugin: en.plugin || info, enabled: true, warnings },
+            };
+          }
+          if (decision === 'rejected') {
+            try { await manager.setEnabled(id, false); } catch (e) { /* ignore */ }
+            return {
+              summary: `已更新插件 ${id}（用户拒绝了启用请求，保持禁用）${warnings.length ? `（${warnings.length} 条静态检查提醒）` : ''}`,
+              result: { ok: true, plugin: manager.get(id) || res.plugin, enabled: false, pendingEnable: false, rejected: true, warnings },
+            };
+          }
           return {
-            summary: `已更新插件 ${id}（已向用户发送启用请求，需在插件管理面板手动启用）`,
-            result: { ok: true, plugin: res.plugin, pendingEnable: true },
+            summary: `已更新插件 ${id}（未启用，可在插件管理面板审查后手动启用）${warnings.length ? `（${warnings.length} 条静态检查提醒）` : ''}`,
+            result: { ok: true, plugin: info, pendingEnable: true, enabled: false, warnings },
           };
         },
-        async delete_plugin(args) {
+        async delete_plugin(args, signal) {
           const id = String(args.id || '').trim();
           if (!id) throw new Error('缺少插件 id');
+          const info = findPlugin(id);
+          if (!info) throw new Error(`插件「${id}」不存在`);
+          if (info.builtin) throw new Error('内置插件不能删除');
+          const decision = await requestApproval({
+            title: `删除用户插件「${info.name || id}」`,
+            text: `Agent 请求删除用户插件 ${id}。同意后会立即卸载并删除它的代码与配置，无法撤销；拒绝则保留插件。`,
+            detail: pluginApprovalDetail(info),
+            detailLabel: '查看插件信息与代码',
+            approveLabel: '同意删除',
+            rejectLabel: '拒绝',
+          }, signal);
+          if (decision === 'rejected') throw new Error(`用户拒绝了删除插件「${id}」的请求`);
+          if (decision === 'cancelled') throw new Error(`删除插件「${id}」的请求已取消`);
+          if (decision !== 'approved') throw new Error(`无法向用户发送删除请求，请用户自行在插件管理面板删除插件「${id}」`);
           await manager.remove(id);
           return {
             summary: `已删除插件 ${id}`,
             result: { ok: true, id },
           };
         },
-        async enable_plugin(args) {
+        async enable_plugin(args, signal) {
           const id = String(args.id || '').trim();
           if (!id) throw new Error('缺少插件 id');
           const enabled = args.enabled !== false;
           const info = findPlugin(id);
           if (!info) throw new Error(`插件「${id}」不存在`);
-          if (!info.builtin && enabled) {
-            throw new Error(`用户插件「${id}」只能由用户在插件管理面板中手动启用`);
+          if (!info.builtin && enabled && !info.enabled) {
+            const decision = await requestPluginEnable(info, signal);
+            if (decision === 'rejected') throw new Error(`用户拒绝了启用插件「${id}」的请求`);
+            if (decision === 'cancelled') throw new Error(`启用插件「${id}」的请求已取消`);
+            if (decision !== 'approved') throw new Error(`无法向用户发送启用请求，请用户自行在插件管理面板启用用户插件「${id}」`);
           }
           const res = await manager.setEnabled(id, enabled);
           if (!res.ok) throw new Error(`插件「${id}」${enabled ? '启用' : '禁用'}失败：${res.error || '未知错误'}`);
@@ -2091,10 +2505,10 @@
           description: def.description,
           parameters: def.parameters,
           mutating: false,
-          handler: async (args) => {
+          handler: async (args, signal) => {
             const fn = toolMap[def.name];
             if (typeof fn !== 'function') throw new Error(`插件工具未实现：${def.name}`);
-            return await fn(args || {});
+            return await fn(args || {}, signal);
           },
         });
       }
@@ -2189,9 +2603,16 @@
       errorEl.textContent = msg || '';
       errorEl.classList.toggle('hidden', !msg);
     };
+    const warningEl = el('div', { class: 'plugin-warning hidden' });
+    const setWarnings = (list) => {
+      const warnings = Array.isArray(list) ? list : [];
+      warningEl.textContent = warnings.length ? `静态检查提醒：\n- ${warnings.join('\n- ')}` : '';
+      warningEl.classList.toggle('hidden', !warnings.length);
+    };
     const saveBtn = el('button', { class: 'btn primary', type: 'button' }, isEdit ? '保存并重新加载' : '保存并加载');
     saveBtn.addEventListener('click', async () => {
       setError('');
+      setWarnings([]);
       const id = isEdit ? existing.id : idInput.value.trim();
       try {
         const res = await manager.save({
@@ -2209,6 +2630,14 @@
           setError(`插件已保存但加载失败：${res.error || '未知错误'}`);
           toast(`插件「${id}」加载失败：${res.error || '未知错误'}`, 'err');
           refreshPluginUI();
+          return;
+        }
+        const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+        if (warnings.length) {
+          setWarnings(warnings);
+          refreshPluginUI();
+          const loaded = res.plugin && res.plugin.status === 'loaded';
+          toast(`插件「${id}」${loaded ? '已保存并加载' : '已保存'}，有 ${warnings.length} 条静态检查提醒`, 'warn');
           return;
         }
         closeModal();
@@ -2237,6 +2666,7 @@
       el('label', { class: 'field-label' }, '插件代码（JavaScript）'),
       codeInput,
       errorEl,
+      warningEl,
     );
     openModal({
       title: isEdit ? `编辑插件 · ${existing.id}` : '新建插件',
@@ -2317,6 +2747,37 @@
     });
   }
 
+  function openPluginSource(id) {
+    const info = manager.get(id);
+    if (!info) return;
+    const source = info.code || '（这个内置插件没有可展示的源码）';
+    const pre = el('pre', { class: 'plugin-api-doc' }, source);
+    openModal({
+      title: `内置插件源码（只读） · ${id}`,
+      body: el('div', { class: 'plugin-api-wrap' },
+        el('p', { class: 'muted small' }, '内置插件源码只读，不能在这里修改；需要定制时请新建用户插件。'),
+        pre,
+      ),
+      wide: true,
+      buttons: [
+        el('button', {
+          class: 'btn', type: 'button',
+          on: {
+            click: async () => {
+              try {
+                await navigator.clipboard.writeText(source);
+                toast('已复制内置插件源码', 'ok');
+              } catch (err) {
+                toast(`复制失败：${err && err.message ? err.message : err}`, 'err');
+              }
+            },
+          },
+        }, '复制源码'),
+        el('button', { class: 'btn primary', type: 'button', on: { click: closeModal } }, '关闭'),
+      ],
+    });
+  }
+
   function readTextFile(file) {
     if (file && typeof file.text === 'function') return file.text();
     return new Promise((resolve, reject) => {
@@ -2359,7 +2820,7 @@
         return;
       }
       for (const p of infos) {
-        const row = el('div', { class: `plugin-row${p.status === 'error' ? ' has-error' : ''}${p.builtin ? ' builtin' : ''}` });
+        const row = el('div', { class: `plugin-row${p.status === 'error' || p.runtimeError ? ' has-error' : ''}${p.builtin ? ' builtin' : ''}` });
         const title = el('div', { class: 'plugin-row-title' },
           el('strong', {}, p.name || p.id),
           el('span', { class: 'plugin-id mono' }, p.id),
@@ -2397,6 +2858,11 @@
         const logsBtn = el('button', { class: 'btn ghost small', type: 'button', title: '查看插件日志' }, p.logCount ? `日志(${p.logCount})` : '日志');
         logsBtn.addEventListener('click', () => openPluginLogs(p.id));
         actions.append(logsBtn);
+        if (p.builtin) {
+          const srcBtn = el('button', { class: 'btn ghost small', type: 'button', title: '只读查看内置插件源码' }, '源码');
+          srcBtn.addEventListener('click', () => openPluginSource(p.id));
+          actions.append(srcBtn);
+        }
         if (!p.protected) {
           const reloadBtn = el('button', { class: 'btn ghost small', type: 'button', title: '回滚旧注册并重新执行插件代码' }, '重载');
           reloadBtn.addEventListener('click', async () => {
@@ -2474,6 +2940,7 @@
         if (Array.isArray(p.stats.ui) && p.stats.ui.length) stats.push(`界面扩展 ${p.stats.ui.length} 个`);
         if (stats.length) row.append(el('div', { class: 'plugin-stats muted small' }, stats.join(' · ')));
         if (p.error) row.append(el('div', { class: 'plugin-row-error' }, `错误：${p.error}`));
+        if (p.runtimeError) row.append(el('div', { class: 'plugin-row-error' }, `运行时错误：${p.runtimeError}`));
         list.append(row);
       }
     };
@@ -2577,6 +3044,44 @@
     kernel,
   };
   global.PlotEditorPlugins = global.PlotPluginUI;
+
+  function extractPluginIdFromError(err, filename) {
+    const stack = String((err && err.stack) || '');
+    const m = stack.match(/plot-plugin:\/\/([^\s/]+?)\.js/);
+    if (m) return m[1];
+    if (filename) {
+      const fm = String(filename).match(/plot-plugin:\/\/([^\s/]+?)\.js/);
+      if (fm) return fm[1];
+    }
+    if (err && typeof err.pluginId === 'string') return err.pluginId;
+    return '';
+  }
+
+  function setupGlobalPluginErrorReporting() {
+    if (typeof global.addEventListener !== 'function' || global.__plotPluginErrorHooked) return;
+    global.__plotPluginErrorHooked = true;
+    global.addEventListener('error', (ev) => {
+      if (!ev || !ev.error) return;
+      const id = extractPluginIdFromError(ev.error, ev.filename);
+      if (id) kernel.reportRuntimeError(id, ev.error, '未捕获异常');
+    });
+    global.addEventListener('unhandledrejection', (ev) => {
+      const reason = ev ? ev.reason : null;
+      const err = reason instanceof Error ? reason : new Error(String(reason == null ? '未处理的 Promise 拒绝' : reason));
+      const id = extractPluginIdFromError(err);
+      if (id) {
+        kernel.reportRuntimeError(id, err, '未处理的 Promise 拒绝');
+        return;
+      }
+      const msg = err.message || String(reason);
+      if (/AbortError|aborted|The user aborted/i.test(msg)) return;
+      try {
+        if (typeof global.toast === 'function') global.toast(`未处理的异步错误：${msg}`, 'err');
+      } catch (e) { /* ignore */ }
+      console.error('[unhandledrejection]', reason);
+    });
+  }
+  setupGlobalPluginErrorReporting();
 
   const pluginAutoStart = () => {
     initPlugins().catch((err) => console.warn('[plugins] 自动初始化插件系统失败：', err));

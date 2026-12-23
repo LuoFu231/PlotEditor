@@ -59,6 +59,7 @@ function publishFeatureFlags() {
     music: typeof featureEnabled === 'function' ? featureEnabled('music') : true,
     achievements: typeof featureEnabled === 'function' ? featureEnabled('achievements') : true,
     minigames: typeof featureEnabled === 'function' ? featureEnabled('minigames') : true,
+    pinyin: typeof featureEnabled === 'function' ? featureEnabled('pinyin') : false,
   };
 }
 

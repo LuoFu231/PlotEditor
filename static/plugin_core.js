@@ -236,12 +236,12 @@
         try {
           const r = entry.handler(payload);
           if (r && typeof r.catch === 'function') {
-            r.catch((err) => console.warn(`[PlotKernel] 事件 ${event} 处理出错（${entry.owner || 'unknown'}）：`, err));
+            r.catch((err) => this.reportRuntimeError(entry.owner, err, `事件 ${event}`));
           } else if (r !== undefined) {
             results.push(r);
           }
         } catch (err) {
-          console.warn(`[PlotKernel] 事件 ${event} 处理出错（${entry.owner || 'unknown'}）：`, err);
+          this.reportRuntimeError(entry.owner, err, `事件 ${event}`);
         }
       }
       return results;
@@ -262,10 +262,44 @@
           const r = await entry.handler(payload);
           if (r !== undefined) results.push(r);
         } catch (err) {
-          console.warn(`[PlotKernel] 事件 ${event} 处理出错（${entry.owner || 'unknown'}）：`, err);
+          this.reportRuntimeError(entry.owner, err, `事件 ${event}`);
         }
       }
       return results;
+    }
+
+    reportRuntimeError(pluginId, err, context) {
+      const errObj = err instanceof Error ? err : new Error(String(err == null ? '' : err));
+      let id = String(pluginId || '').trim();
+      if (!id) {
+        const m = String(errObj.stack || '').match(/plot-plugin:\/\/([^\s/]+?)\.js/);
+        if (m) id = m[1];
+      }
+      const message = errObj.message || String(errObj);
+      const text = context ? `${context}：${message}` : message;
+      const rec = id ? this.plugins.get(id) : null;
+      if (rec) {
+        this._appendPluginLog(id, 'error', [text]);
+        rec.runtimeError = text;
+        rec.runtimeErrorAt = new Date().toISOString();
+      }
+      const now = Date.now();
+      const last = this._lastRuntimeErrorToast;
+      const toastable = !(last && last.id === id && last.message === message && now - last.at < 1500);
+      if (toastable && typeof global !== 'undefined' && typeof global.toast === 'function') {
+        try { global.toast(`插件${id ? `「${id}」` : ''}运行时错误：${message}`, 'err'); } catch (e) { /* ignore */ }
+        this._lastRuntimeErrorToast = { id, message, at: now };
+      }
+      console.error(`[plugin:${id || 'unknown'}] ${text}`, errObj);
+      if (!this._reportingRuntimeError) {
+        this._reportingRuntimeError = true;
+        try { this.emitSync('plugin/runtime-error', { id, error: errObj, message, context: context || '' }); } catch (e) { /* ignore */ }
+        this._reportingRuntimeError = false;
+      }
+      if (typeof global !== 'undefined' && global.PlotPluginUI && typeof global.PlotPluginUI.refresh === 'function') {
+        try { global.PlotPluginUI.refresh(); } catch (e) { /* ignore */ }
+      }
+      return text;
     }
 
     /* ------------------------------------------------------------- plugins */
@@ -282,12 +316,15 @@
         builtin: Boolean(builtin),
         protected: Boolean(input.protected),
         code: builtin ? '' : String(input.code || ''),
+        builtinSource: builtin ? String(input.apply || '') : '',
         config: input.config && typeof input.config === 'object' && !Array.isArray(input.config) ? input.config : {},
         dependencies: Array.isArray(input.dependencies) ? input.dependencies.map(String).filter(Boolean) : [],
         pendingEnable: Boolean(input.pendingEnable),
         logs: [],
         createdAt: input.createdAt || '',
         updatedAt: input.updatedAt || '',
+        runtimeError: '',
+        runtimeErrorAt: '',
         status: 'registered',
         error: '',
         stats: emptyStats(),
@@ -359,7 +396,9 @@
           styles: rec.stats.styles.slice(),
           ui: rec.stats.ui.slice(),
         },
-        codeLength: rec.builtin ? 0 : rec.code.length,
+        codeLength: rec.builtin ? (rec.builtinSource || '').length : rec.code.length,
+        readonly: Boolean(rec.builtin),
+        runtimeError: rec.runtimeError || '',
         updatedAt: rec.updatedAt || '',
       };
     }
@@ -711,6 +750,7 @@
         }
         rec.status = 'loaded';
         rec.error = '';
+        rec.runtimeError = '';
         rec._promise = null;
         kernel.emitSync('plugin/loaded', { id: rec.id });
         return rec;

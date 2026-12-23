@@ -41,6 +41,15 @@ function playFeatureEnabled(name) {
   return true;
 }
 
+function playPinyinEnabled() {
+  try {
+    if (typeof window !== 'undefined' && window.PlotEditorFeatures && typeof window.PlotEditorFeatures.isEnabled === 'function') {
+      return window.PlotEditorFeatures.isEnabled('pinyin') === true;
+    }
+  } catch (_) { /* ignore */ }
+  return false;
+}
+
 function playItemDef(ctx, id) {
   const list = Array.isArray(ctx.script?.items?.items) ? ctx.script.items.items : [];
   return list.find(item => item && item.id === id) || null;
@@ -236,6 +245,22 @@ function playEmitEvent(name, payload) {
       window.PlotKernel.emitSync(name, payload || {});
     }
   } catch (_) { /* 插件事件失败不影响游玩 */ }
+}
+
+function playEmitVars(play, changed) {
+  const p = play || state.play;
+  if (!p || !p.ctx) return;
+  playEmitEvent('play/vars', {
+    play: p,
+    vars: { ...(p.ctx.vars || {}) },
+    changed: Array.isArray(changed) ? changed.slice() : [],
+  });
+}
+
+function playEmitClosed(play, reason) {
+  const payload = { reason, play };
+  playEmitEvent('play/closed', payload);
+  playEmitEvent('play/close', payload);
 }
 
 /* --------------------------------------------------------- condition eval */
@@ -496,6 +521,10 @@ function playApplyEffects(effects, ctx) {
     }
     applied.push({ op, key, applied: false, reason: 'unknown_op' });
   }
+  if (state.play && state.play.ctx === ctx) {
+    const changed = applied.filter(item => item && item.applied && item.key).map(item => item.key);
+    if (changed.length) playEmitVars(state.play, changed);
+  }
   return applied;
 }
 
@@ -534,6 +563,15 @@ function playLineTokenList(line) {
   return line && line.text ? [String(line.text)] : [];
 }
 
+function playLineCodeList(line) {
+  return line && Array.isArray(line.codes) ? line.codes : [];
+}
+
+function playCodeTokenList(code) {
+  const s = String(code ?? '');
+  return s === '' ? [] : s.split("'");
+}
+
 function playProcessText(textArr, ctx, opts = {}) {
   const lines = [];
   const directives = [];
@@ -551,19 +589,24 @@ function playProcessText(textArr, ctx, opts = {}) {
   let docMode = false;
   for (let i = 0; i + 1 < textArr.length; i += 2) {
     const raw = String(textArr[i] ?? '');
+    const codeTokens = playCodeTokenList(textArr[i + 1]);
+    let codeCursor = 0;
     let lineText = '';
     let lineTokens = [];
+    let lineCodes = [];
     let lineDoc = docMode;
     const flushLine = () => {
       if (!lineText.trim()) {
         lineText = '';
         lineTokens = [];
+        lineCodes = [];
         lineDoc = docMode;
         return;
       }
       const entry = {
         text: lineText,
         tokens: lineTokens.slice(),
+        codes: lineCodes.slice(),
         fg: style.fg,
         bg: style.bg,
         align: style.align,
@@ -574,6 +617,7 @@ function playProcessText(textArr, ctx, opts = {}) {
       lines.push(entry);
       lineText = '';
       lineTokens = [];
+      lineCodes = [];
       lineDoc = docMode;
     };
     for (const part of rawParts(raw)) {
@@ -602,6 +646,7 @@ function playProcessText(textArr, ctx, opts = {}) {
         if (name === 'cls') {
           lineText = '';
           lineTokens = [];
+          lineCodes = [];
           lines.length = 0;
           events.push({ type: 'clear_screen', lineIndex: 0 });
         } else if (name === 'get') {
@@ -634,6 +679,8 @@ function playProcessText(textArr, ctx, opts = {}) {
       const tokens = textTokensInPart(part.raw);
       if (!tokens.length) continue;
       for (const rawToken of tokens) {
+        const code = codeCursor < codeTokens.length ? String(codeTokens[codeCursor] ?? '') : '';
+        codeCursor += 1;
         let text = rawToken;
         if (rawToken === 'parameter') {
           const value = parameterName ? ctx.vars[parameterName] : '';
@@ -644,6 +691,7 @@ function playProcessText(textArr, ctx, opts = {}) {
         lineDoc = docMode;
         lineText += text;
         lineTokens.push(text);
+        lineCodes.push(code);
       }
     }
     flushLine();
@@ -806,16 +854,22 @@ function playFinish(reason, message = '', opts = {}) {
     play.timer = null;
   }
   playUpdateMeta();
+  playEmitEvent('play/finished', { play, ending: play.ending });
 }
 
 function playApplyDirectiveResult(play, step, result) {
   if (!play || !result || typeof result !== 'object') return;
+  const changed = [];
   if (result.variables && typeof result.variables === 'object' && !Array.isArray(result.variables)) {
     for (const [key, value] of Object.entries(result.variables)) {
       const k = String(key || '').trim();
-      if (k && playIsValidVarName(k)) play.ctx.vars[k] = value;
+      if (k && playIsValidVarName(k)) {
+        play.ctx.vars[k] = value;
+        changed.push(k);
+      }
     }
   }
+  if (changed.length) playEmitVars(play, changed);
   if (result.note && typeof result.note === 'object' && result.note.message) {
     playAddNote(step, result.note.kind || 'info', String(result.note.message));
   } else if (typeof result.note === 'string' && result.note) {
@@ -844,15 +898,21 @@ function playCreateDirectiveApi(play, step, cur, nodeKey) {
     getVar(key) { return play.ctx.vars[String(key)]; },
     setVar(key, value) {
       if (!ensureOpen()) return value;
-      play.ctx.vars[playCheckVarName(key)] = value;
+      const k = playCheckVarName(key);
+      play.ctx.vars[k] = value;
+      playEmitVars(play, [k]);
       return value;
     },
     mergeVars(vars) {
       if (!ensureOpen()) return;
       if (!vars || typeof vars !== 'object' || Array.isArray(vars)) return;
+      const changed = [];
       for (const [key, value] of Object.entries(vars)) {
-        play.ctx.vars[playCheckVarName(key)] = value;
+        const k = playCheckVarName(key);
+        play.ctx.vars[k] = value;
+        changed.push(k);
       }
+      if (changed.length) playEmitVars(play, changed);
     },
     addNote(kind, message) { playAddNote(step, kind || 'info', String(message || '')); },
     notify(message, kind = '') { playNotify(String(message || ''), kind); },
@@ -912,7 +972,7 @@ function playSkipTyping(play) {
   return true;
 }
 
-function playRevealToken(play, cur, lineIndex, token) {
+function playRevealText(play, cur, lineIndex, text) {
   const story = $('#playStory');
   if (!story || !cur || !Array.isArray(cur.lines)) return;
   const line = cur.lines[lineIndex];
@@ -927,10 +987,30 @@ function playRevealToken(play, cur, lineIndex, token) {
     p.style.textAlign = line.align || 'left';
     story.append(p);
   }
-  p.textContent = (p.textContent || '') + String(token || '');
-  if (Array.isArray(cur.revealed)) {
-    cur.revealed[lineIndex] = (Number(cur.revealed[lineIndex]) || 0) + 1;
+  p.textContent = (p.textContent || '') + String(text || '');
+  if (stage) stage.scrollTop = stage.scrollHeight;
+}
+
+function playUpdatePinyinLine(play, cur, lineIndex, pendingCode) {
+  const story = $('#playStory');
+  if (!story || !cur || !Array.isArray(cur.lines)) return;
+  const line = cur.lines[lineIndex];
+  if (!line) return;
+  const stage = $('#playStage');
+  const defaultFg = stage ? (stage.style.color || '#f2f2f2') : '#f2f2f2';
+  let p = story.querySelector(`[data-play-line="${lineIndex}"]`);
+  if (!p) {
+    p = el('p', { class: line.doc ? 'play-para play-para-doc' : 'play-para' });
+    p.dataset.playLine = String(lineIndex);
+    p.style.color = line.fg || defaultFg;
+    p.style.textAlign = line.align || 'left';
+    story.append(p);
   }
+  const tokens = playLineTokenList(line);
+  const count = Math.max(0, Math.min(tokens.length, Number(cur.revealed?.[lineIndex]) || 0));
+  const pending = String(pendingCode || '');
+  if (Array.isArray(cur.pendingCodes)) cur.pendingCodes[lineIndex] = pending;
+  p.textContent = tokens.slice(0, count).join('') + pending;
   if (stage) stage.scrollTop = stage.scrollHeight;
 }
 
@@ -939,6 +1019,7 @@ async function playRunNodeSequence(play, nodeKey, node, step, cur, lines, direct
   cur.typing = session;
   play.typing = session;
   cur.revealed = Array.isArray(lines) ? lines.map(() => 0) : [];
+  cur.pendingCodes = Array.isArray(lines) ? lines.map(() => '') : [];
   playRender({ scroll: 'top' });
   const pendingEvents = Array.isArray(directiveEvents) ? directiveEvents.slice() : [];
   const isAlive = () => !session.cancelled && state.play === play && play.open && !play.finished;
@@ -965,6 +1046,7 @@ async function playRunNodeSequence(play, nodeKey, node, step, cur, lines, direct
     }
     return isAlive();
   };
+  const pinyinMode = playPinyinEnabled();
   try {
     let evIndex = 0;
     for (let li = 0; li < lines.length; li++) {
@@ -983,15 +1065,87 @@ async function playRunNodeSequence(play, nodeKey, node, step, cur, lines, direct
       const hasSts = line.sts !== null && line.sts !== undefined && Number.isFinite(Number(line.sts));
       const stc = hasStc ? Math.max(0, Number(line.stc)) : PLAY_TYPE_STC_DEFAULT;
       const sts = hasSts ? Math.max(0, Number(line.sts)) : PLAY_TYPE_STS_DEFAULT;
-      for (let ti = 0; ti < tokens.length; ti++) {
+      if (pinyinMode) {
+        const codes = playLineCodeList(line);
+        let firstStep = true;
+        let fastLine = false;
+        const finishLineNow = () => {
+          cur.revealed[li] = tokens.length;
+          playUpdatePinyinLine(play, cur, li, '');
+          fastLine = true;
+        };
+        for (let ti = 0; ti < tokens.length && !fastLine; ti++) {
+          if (!isAlive()) return;
+          const content = String(tokens[ti] ?? '');
+          const rawCode = String(codes[ti] ?? '');
+          const code = rawCode && rawCode.trim() && rawCode !== content ? rawCode : '';
+          if (session.fast) { finishLineNow(); break; }
+          if (code) {
+            let pending = '';
+            for (let k = 0; k < code.length; k++) {
+              if (!isAlive()) return;
+              if (session.fast) { finishLineNow(); break; }
+              if (firstStep) firstStep = false;
+              else if (stc > 0) {
+                const ok = await playWaitTyping(play, session, stc);
+                if (!ok) return;
+                if (session.fast) { finishLineNow(); break; }
+              }
+              pending += code[k];
+              playUpdatePinyinLine(play, cur, li, pending);
+            }
+            if (fastLine) break;
+            if (!firstStep && stc > 0) {
+              const ok = await playWaitTyping(play, session, stc);
+              if (!ok) return;
+              if (session.fast) { finishLineNow(); break; }
+            } else {
+              firstStep = false;
+            }
+          } else if (firstStep) {
+            firstStep = false;
+          } else if (stc > 0) {
+            const ok = await playWaitTyping(play, session, stc);
+            if (!ok) return;
+            if (session.fast) { finishLineNow(); break; }
+          }
+          if (!isAlive()) return;
+          cur.revealed[li] = ti + 1;
+          playUpdatePinyinLine(play, cur, li, '');
+          const sentenceEnd = playLineEndsSentence(content) || ti === tokens.length - 1;
+          if (sentenceEnd && sts > 0 && !session.fast) {
+            const ok = await playWaitTyping(play, session, sts);
+            if (!ok) return;
+          }
+        }
+        continue;
+      }
+      const chars = Array.from(tokens.join(''));
+      if (session.fast) {
+        cur.revealed[li] = chars.length;
+        playRevealText(play, cur, li, chars.join(''));
+        continue;
+      }
+      for (let ci = 0; ci < chars.length; ci++) {
         if (!isAlive()) return;
-        if (!session.fast && stc > 0 && ti > 0) {
+        if (session.fast) {
+          playRevealText(play, cur, li, chars.slice(ci).join(''));
+          cur.revealed[li] = chars.length;
+          break;
+        }
+        if (stc > 0 && ci > 0) {
           const ok = await playWaitTyping(play, session, stc);
           if (!ok) return;
+          if (session.fast) {
+            playRevealText(play, cur, li, chars.slice(ci).join(''));
+            cur.revealed[li] = chars.length;
+            break;
+          }
         }
         if (!isAlive()) return;
-        playRevealToken(play, cur, li, tokens[ti]);
-        const sentenceEnd = playLineEndsSentence(tokens[ti]) || ti === tokens.length - 1;
+        playRevealText(play, cur, li, chars[ci]);
+        cur.revealed[li] = ci + 1;
+        const sentenceEnd = playLineEndsSentence(chars[ci]) || ci === chars.length - 1;
         if (sentenceEnd && sts > 0 && !session.fast) {
           const ok = await playWaitTyping(play, session, sts);
           if (!ok) return;
@@ -1163,8 +1317,17 @@ function playEnterNode(nodeId) {
     pendingDirective: false,
     typing: null,
     revealed: lines.map(() => 0),
+    pendingCodes: lines.map(() => ''),
   };
   play.current = cur;
+  playEmitEvent('play/node', {
+    play,
+    nodeId: nodeKey,
+    node,
+    step,
+    vars: { ...(play.ctx.vars || {}) },
+  });
+  playEmitVars(play, []);
   const directiveEvents = step.events.filter(ev => ev && ev.directive && playHasDirectiveHandler(ev.directive));
   if (!lines.length && !directiveEvents.length) {
     playFinalizeEnteredNode(play, nodeKey, node, step, cur, lines);
@@ -1220,6 +1383,7 @@ function playRefreshAfterItemUse() {
   step.items = { ...play.ctx.items };
   step.achievements = play.ctx.achievements.slice();
   step.music = play.ctx.music;
+  playEmitVars(play, []);
   play.current.choices = computed.choices;
   play.current.autoChoice = computed.autoChoice;
   play.current.manualChoices = computed.manualChoices;
@@ -1359,14 +1523,24 @@ function playRender(opts = {}) {
   stage.style.color = defaultFg;
   stage.style.setProperty('--play-fg', defaultFg);
   if (cur && Array.isArray(cur.lines)) {
+    const pinyinMode = playPinyinEnabled();
     for (let li = 0; li < cur.lines.length; li++) {
       const line = cur.lines[li];
       const tokens = playLineTokenList(line);
       let text = line.text;
       if (typing) {
-        const count = Math.max(0, Math.min(tokens.length, Number(cur.revealed?.[li]) || 0));
-        if (count <= 0) continue;
-        text = tokens.slice(0, count).join('');
+        const revealed = Number(cur.revealed?.[li]) || 0;
+        if (pinyinMode) {
+          const count = Math.max(0, Math.min(tokens.length, revealed));
+          const pending = String(cur.pendingCodes?.[li] || '');
+          if (count <= 0 && !pending) continue;
+          text = tokens.slice(0, count).join('') + pending;
+        } else {
+          const chars = Array.from(tokens.join(''));
+          const count = Math.max(0, Math.min(chars.length, revealed));
+          if (count <= 0) continue;
+          text = chars.slice(0, count).join('');
+        }
       }
       if (!text) continue;
       const p = el('p', { class: line.doc ? 'play-para play-para-doc' : 'play-para' }, text);
@@ -1377,7 +1551,7 @@ function playRender(opts = {}) {
     }
   }
   if (typing) {
-    /* 剧情正在逐词输出，选项等输出完成后再显示 */
+    /* 剧情正在逐字输出，选项等输出完成后再显示 */
   } else if (play.finished) {
     choicesHost.append(playBuildEndingCard());
   } else if (cur) {
@@ -1636,7 +1810,7 @@ function playBegin(script, meta, startId) {
   const old = state.play;
   if (old && old.timer) clearInterval(old.timer);
   if (old) playCancelTyping(old);
-  if (old && old.open) playEmitEvent('play/closed', { reason: 'restart', play: old });
+  if (old && old.open) playEmitClosed(old, 'restart');
   const overlay = $('#playOverlay');
   if (!overlay) return;
   const musicDefault = playFeatureEnabled('music') && script.music && Number.isFinite(Number(script.music.default_track))
@@ -1683,6 +1857,8 @@ function playBegin(script, meta, startId) {
   state.play.timer = setInterval(playUpdateMeta, 1000);
   playUpdateMeta();
   playEmitEvent('play/started', { play: state.play });
+  playEmitEvent('play/open', { play: state.play });
+  playEmitVars(state.play, []);
   playSyncMusic(state.play);
   playEnterNode(startId);
 }
@@ -1757,7 +1933,7 @@ function playClose() {
   playCancelTyping(play);
   playStopMusic();
   if (play.timer) clearInterval(play.timer);
-  playEmitEvent('play/closed', { reason: 'close', play });
+  playEmitClosed(play, 'close');
   state.play = null;
   const overlay = $('#playOverlay');
   if (overlay) overlay.classList.add('hidden');

@@ -259,8 +259,10 @@
       const argWinVar = normalizeResultVarName(expandTemplate(game.argWinVar, argVars));
       if (argWinVar) vars[argWinVar] = win;
     }
-    if (game.scoreVar && result && result.score !== undefined && result.score !== null && result.score !== '') {
-      const scoreVar = normalizeResultVarName(expandTemplate(game.scoreVar, argVars));
+    if (result && result.score !== undefined && result.score !== null && result.score !== '') {
+      const scoreVar = normalizeResultVarName(game.scoreVar
+        ? expandTemplate(game.scoreVar, argVars)
+        : `minigame_${keyVar}_score`);
       if (scoreVar) vars[scoreVar] = result.score;
     }
     for (const [rawKey, path] of Object.entries(game.variables || {})) {
@@ -283,7 +285,9 @@
     sp.set('embedded', '1');
     sp.set('game', game.id);
     sp.set('session', sessionId);
-    sp.set('theme', 'dark');
+    const isLight = typeof document !== 'undefined' && document.documentElement
+      && document.documentElement.getAttribute('data-vs-theme') === 'light';
+    sp.set('theme', isLight ? 'light' : 'dark');
     if (preview) sp.set('preview', '1');
     const list = Array.isArray(params) ? params.map(v => String(v == null ? '' : v).trim()) : [];
     if (list.length) {
@@ -298,6 +302,15 @@
     const sp = buildQueryParams(game, params, sessionId, preview);
     for (const [key, value] of sp.entries()) u.searchParams.set(key, value);
     return u.href;
+  }
+
+  function summarizeGameUrl(url) {
+    const text = String(url || '');
+    if (!text) return { url: '', urlOmitted: false, urlSize: 0 };
+    if (text.length > 512 || /^data:/i.test(text)) {
+      return { url: '', urlOmitted: true, urlSize: text.length };
+    }
+    return { url: text, urlOmitted: false, urlSize: text.length };
   }
 
   function buildSrcdoc(game, params, sessionId, preview) {
@@ -329,6 +342,7 @@
       let games = [];
       const customGames = [];
       const extraGames = [];
+      const catalogActions = [];
       let sessionCounter = 0;
       let overlayEl = null;
       let overlayRefs = null;
@@ -402,6 +416,15 @@
         };
         copy.argMapping = '指令参数按顺序传入 arg0、arg1…，并按 params 顺序映射到同名变量';
         copy.htmlSize = typeof g.html === 'string' ? g.html.length : 0;
+        const urlInfo = summarizeGameUrl(g.url);
+        copy.url = urlInfo.url;
+        copy.urlOmitted = urlInfo.urlOmitted;
+        copy.urlSize = urlInfo.urlSize;
+        const fileInfo = summarizeGameUrl(g.file);
+        copy.file = fileInfo.url;
+        copy.fileOmitted = fileInfo.urlOmitted;
+        copy.fileSize = fileInfo.urlSize;
+        copy.hasHtml = Boolean(g.html);
         return copy;
       });
 
@@ -1073,6 +1096,53 @@
             });
             actions.append(editBtn, deleteBtn);
           }
+          const reportActionError = (action, err) => {
+            const msg = err && err.message ? err.message : String(err);
+            try {
+              if (global.PlotKernel && typeof global.PlotKernel.reportRuntimeError === 'function') {
+                global.PlotKernel.reportRuntimeError('', err, `小游戏目录按钮 ${action.id}`);
+              } else if (ctx.ui) {
+                ctx.ui.toast(msg, 'err');
+              }
+            } catch (e) { /* ignore */ }
+          };
+          for (const action of catalogActions.slice()) {
+            try {
+              if (action.when && !action.when(game)) continue;
+            } catch (err) {
+              reportActionError(action, err);
+              continue;
+            }
+            const actionBtn = el('button', {
+              class: `btn small ghost${action.className ? ` ${action.className}` : ''}`,
+              type: 'button',
+              title: action.title,
+            }, action.label);
+            actionBtn.addEventListener('click', () => {
+              const info = {
+                game,
+                directive,
+                selectedNodeId: ctx.editor.isReady() ? ctx.editor.getSelection() : null,
+                preview: (params = []) => previewGame(game.id, params),
+                copyDirective: () => copyText(directive),
+                insertDirective: (params = [], position = 'end') => {
+                  const id = ctx.editor.isReady() ? ctx.editor.getSelection() : null;
+                  if (!id) throw new Error('请先在剧情树里选中一个节点');
+                  return insertDirectiveToNode(id, game.id, params, position);
+                },
+                insertDirectiveToNode: (nodeId, params = [], position = 'end') => insertDirectiveToNode(nodeId, game.id, params, position),
+                refresh: () => buildCatalogContent(container),
+                toast: (message, kind = '') => { if (ctx.ui) ctx.ui.toast(String(message), kind); },
+              };
+              try {
+                const ret = action.onClick(info);
+                if (ret && typeof ret.catch === 'function') ret.catch((err) => reportActionError(action, err));
+              } catch (err) {
+                reportActionError(action, err);
+              }
+            });
+            actions.append(actionBtn);
+          }
           card.append(actions);
           list.append(card);
         }
@@ -1210,31 +1280,37 @@
         };
       };
 
-      const gameSummary = (game) => ({
-        id: game.id,
-        name: game.name,
-        description: game.description,
-        params: game.params.slice(),
-        aliases: game.aliases.slice(),
-        source: game.source,
-        custom: game.source === 'custom',
-        editable: game.source === 'custom',
-        inline: Boolean(game.html),
-        url: game.url || '',
-        winVar: game.winVar || `is_game_${sanitizeVarName(game.id)}_win`,
-        scoreVar: game.scoreVar || `minigame_${sanitizeVarName(game.id)}_score`,
-        argWinVar: game.argWinVar || '',
-        variables: { ...game.variables },
-        directive: formatDirective(game.id, game.params.map(() => '<参数>')),
-        argMapping: '指令参数按顺序传入 arg0、arg1…，并按 params 顺序映射到同名变量',
-        resultVars: {
+      const gameSummary = (game) => {
+        const urlInfo = summarizeGameUrl(game.url);
+        return {
+          id: game.id,
+          name: game.name,
+          description: game.description,
+          params: game.params.slice(),
+          aliases: game.aliases.slice(),
+          source: game.source,
+          custom: game.source === 'custom',
+          editable: game.source === 'custom',
+          inline: Boolean(game.html),
+          hasHtml: Boolean(game.html),
+          url: urlInfo.url,
+          urlOmitted: urlInfo.urlOmitted,
+          urlSize: urlInfo.urlSize,
           winVar: game.winVar || `is_game_${sanitizeVarName(game.id)}_win`,
           scoreVar: game.scoreVar || `minigame_${sanitizeVarName(game.id)}_score`,
           argWinVar: game.argWinVar || '',
           variables: { ...game.variables },
-        },
-        htmlSize: typeof game.html === 'string' ? game.html.length : 0,
-      });
+          directive: formatDirective(game.id, game.params.map(() => '<参数>')),
+          argMapping: '指令参数按顺序传入 arg0、arg1…，并按 params 顺序映射到同名变量',
+          resultVars: {
+            winVar: game.winVar || `is_game_${sanitizeVarName(game.id)}_win`,
+            scoreVar: game.scoreVar || `minigame_${sanitizeVarName(game.id)}_score`,
+            argWinVar: game.argWinVar || '',
+            variables: { ...game.variables },
+          },
+          htmlSize: typeof game.html === 'string' ? game.html.length : 0,
+        };
+      };
 
       const pickDefFields = (args) => {
         const out = {};
@@ -1592,10 +1668,42 @@
         resolve(key) { return resolveGame(key); },
         openPreview(key, params = []) { return previewGame(key, params); },
         register(def) { return registerExtraGame(def); },
+        registerAction(def) {
+          if (!def || typeof def !== 'object') throw new Error('小游戏目录按钮定义必须是对象');
+          const id = String(def.id || '').trim();
+          if (!id) throw new Error('小游戏目录按钮 id 不能为空');
+          if (typeof def.onClick !== 'function') throw new Error('小游戏目录按钮需要 onClick(info)');
+          if (catalogActions.some(a => a.id === id)) throw new Error(`小游戏目录按钮 id 重复：${id}`);
+          const entry = {
+            id,
+            label: String(def.label || def.title || id),
+            title: String(def.title || def.label || id),
+            className: String(def.className || ''),
+            when: typeof def.when === 'function' ? def.when : null,
+            onClick: def.onClick,
+          };
+          catalogActions.push(entry);
+          return () => {
+            const idx = catalogActions.indexOf(entry);
+            if (idx >= 0) catalogActions.splice(idx, 1);
+          };
+        },
         resultVariables(key, params, result) {
           const game = resolveGame(key);
           if (!game) return {};
-          return buildResultVariables(game, [key, ...(Array.isArray(params) ? params : [])], normalizeResult(result));
+          let args = params;
+          let res = result;
+          const argsAreObject = args && !Array.isArray(args) && typeof args === 'object';
+          if (argsAreObject && res === undefined) {
+            if (Array.isArray(args.params) || ('result' in args && !('win' in args) && !('score' in args))) {
+              res = args.result !== undefined ? args.result : args;
+              args = Array.isArray(args.params) ? args.params : [];
+            } else {
+              res = args;
+              args = [];
+            }
+          }
+          return buildResultVariables(game, [key, ...(Array.isArray(args) ? args : [])], normalizeResult(res));
         },
       });
 

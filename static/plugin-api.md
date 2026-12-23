@@ -69,7 +69,7 @@ function apply(ctx, config) {
 - **id 规则**：`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`（英文小写字母、数字、点、下划线、连字符，1–64 位，不能以符号开头）。`core:*` / `builtin:*` 是内置插件保留前缀，用户插件不能与内置插件同 id。
 - **本地版**（`python server.py`）：存放在 `data/plugins/<id>.json`，通过 `GET /api/plugins`、`POST /api/plugins`、`POST /api/plugins/delete` 读写。
 - **静态 / 在线版**（GitHub Pages）：存放在浏览器 `localStorage` 的 `plotEditorPlugins` 键（`{"version":1,"plugins":[...]}`）。
-- **内置插件禁用列表**：保存在 `localStorage` 的 `plotEditorPluginDisabledBuiltins`（JSON 数组）。
+- **内置插件禁用列表**：保存在 `localStorage` 的 `plotEditorPluginDisabledBuiltins`（JSON 数组）。内置插件的显式启停覆盖另外保存在 `plotEditorPluginBuiltinOverrides`（`{ [id]: boolean }`），因此默认禁用的内置插件（如 `builtin:pinyin`）启用后刷新页面仍保持启用。
 - **插件私有存储**：`ctx.storage` 使用 `localStorage`，键前缀为 `plotEditorPluginData:<插件id>:`。
 - **API 版本兼容**：`apiVersion` 声明插件要求的插件 API 版本范围（semver，默认 `^1.0.0`），支持 `^`、`~`、`>=`、`>`、`<=`、`<`、`=`、空格表示 AND、`||` 表示 OR、`*` 表示任意版本。加载时会与内核当前 API 版本（当前 `1.0.0`）比对，不兼容时加载失败并在 `error` 中给出明确提示。
 - **导出 / 导入**：插件管理面板支持把用户插件导出为 `{"format":"plot-editor-plugin","formatVersion":1,"plugin":{...}}` JSON 文件，也支持导入导出的 JSON（单个对象、数组或 `{"plugins":[...]}` 均可）。导入的插件一律保存为禁用状态，不执行代码，需用户在面板中审查后手动启用；同名用户插件默认跳过，确认覆盖后才替换。
@@ -90,7 +90,7 @@ function apply(ctx, config) {
 
 插件记录可带 `dependencies: ["core:tools", "my_base"]`。加载时会先递归加载依赖；依赖不存在、被禁用、成环或加载失败时，本插件加载失败并进入 `error` 状态。
 
-`create_plugin` / `update_plugin` 创建或更新的插件默认禁用，并带 `pendingEnable: true`（向用户发出启用请求）；插件管理面板会显示「待启用（Agent 请求）」，必须由用户手动审查并启用后才会加载。插件访问未就绪的服务时不会抛错，而是在插件日志中记录一条警告（每个服务只记一次），可用插件管理面板的「日志」或 `get_plugin_logs` 查看。
+`create_plugin` / `update_plugin` 创建或更新的插件默认禁用，并带 `pendingEnable: true`；同时会在内置 Agent 对话中弹出请求卡片（可展开查看插件信息与完整代码），等待用户点击「同意」或「拒绝」。用户同意后会立即启用并加载；拒绝则保持禁用并清除 `pendingEnable`，之后仍可在插件管理面板手动启用（插件管理面板仍会显示「待启用（Agent 请求）」）。插件访问未就绪的服务时不会抛错，而是在插件日志中记录一条警告（每个服务只记一次），可用插件管理面板的「日志」或 `get_plugin_logs` 查看。
 
 ---
 
@@ -131,6 +131,8 @@ function apply(ctx, config) {
 | `ctx.storage` | 已绑定当前插件 id 的存储作用域 |
 
 > 通过 `ctx.registerTool` / `ctx.registerPrompt` / `ctx.registerCommand` / `ctx.registerPanel` / `ctx.registerTab` 以及 `ctx.ui` 的界面扩展方法注册时，内核会自动把 `source` 设为插件 id，并记入插件统计（服务 / 工具 / 命令 / 提示词 / 面板 / 标签页 / 样式 / 界面扩展）；插件卸载、重载或禁用时自动逆序回滚。
+
+> 内置插件的源码是只读可查的：`ctx.plugins.get(id)` / Agent 的 `get_plugin` 会返回 `code`（函数源码）与 `readonly: true`，插件管理面板的「源码」按钮也可以直接查看。遇到服务签名不确定时，除了查本文档，也可以读取对应内置插件的源码。
 
 ---
 
@@ -199,6 +201,24 @@ ctx.registerTab({
 `api` 提供：`id`、`pluginId`、`container`、`panel`、`title`、`setTitle(title)`、`onCleanup(fn)` / `onDispose(fn)`、`refresh()`、`rerender()`、`show()`、`toast(message, kind)`、`status(text)`。`container` 位于 `.panel-zoom-content` 内，已带 `.plugin-tab-content`（可滚动、默认内边距）。`refresh` 首次显示时不会调用（由 `render` 负责初始化），之后每次 `refreshTabContent` 调用时触发；也可以在 `render` 里把清理函数交给 `api.onCleanup(fn)`，或直接 `return () => { ... }`。
 
 > 用户插件与内置插件走的是同一套 `ctx.ui` 服务与同一套停靠系统；插件新增的标签页同样支持拖拽停靠、浮动、左右 / 底部停靠、视图菜单与布局记忆。标签页 / 工具栏 / 样式 / DOM 修改在插件卸载、禁用或重载时会自动移除并恢复原状。
+
+**设计令牌（CSS 变量）**：界面随深色 / 浅色主题切换（`<html data-vs-theme="light">`），插件样式应使用 `var(--vs-*)`，不要硬编码颜色。常用令牌：
+
+| 令牌 | 用途 |
+| --- | --- |
+| `--vs-bg` / `--vs-bg-panel` / `--vs-bg-elevated` / `--vs-bg-input` | 页面 / 面板 / 浮层 / 输入框背景 |
+| `--vs-bg-hover` / `--vs-bg-active` / `--vs-bg-selected` | 悬停 / 按下 / 选中背景 |
+| `--vs-border` / `--vs-border-2` / `--vs-border-strong` / `--vs-edge` / `--vs-edge-dim` / `--vs-edge-cond` | 边框与分隔线 |
+| `--vs-text` / `--vs-text-2` / `--vs-text-3` / `--vs-text-disabled` | 主 / 次 / 弱 / 禁用文字 |
+| `--vs-accent` / `--vs-accent-hover` / `--vs-accent-active` / `--vs-accent-fg` / `--vs-accent-bg` / `--vs-link` | 强调色与链接 |
+| `--vs-success` / `--vs-error` / `--vs-warning` 与对应的 `--vs-*-bg` | 状态色与淡背景 |
+| `--vs-track` / `--vs-overlay` / `--vs-backdrop` / `--vs-shadow` / `--vs-popup-shadow` / `--vs-shadow-color` | 轨道 / 遮罩 / 阴影 |
+| `--vs-radius` / `--vs-radius-sm` / `--vs-radius-overlay` / `--vs-radius-bar` | 圆角 |
+| `--vs-h` / `--vs-h-sm` / `--vs-row` / `--vs-font` / `--vs-input-font` / `--vs-mono` | 高度 / 行高 / 字体 |
+| `--vs-status-bg` / `--vs-status-fg` / `--vs-status-border` / `--vs-chevron` | 状态栏与下拉箭头 |
+| `--vs-mini-*` | 迷你控件尺寸 |
+
+**错误可见性**：插件标签页 `render` / `refresh` / `onShow` / `onHide`、工具栏按钮 `onClick`、事件处理器以及未捕获的异常 / Promise 拒绝都会被记录到插件日志（`plugin/runtime-error` 不会静默吞掉），并在界面显示错误提示；标签页渲染失败会在内容区显示错误信息，刷新失败会在内容区顶部显示错误条，插件管理面板也会显示「运行时错误」。排查时先看插件管理面板的「日志」或 Agent 的 `get_plugin_logs`。
 
 ### 4.3 `tools`（`core:tools`）
 
@@ -302,6 +322,7 @@ MCP 工具会被 `core:mcp` 自动注册到统一 `tools` 注册表（`source` �
 | `getConfig()` | 读取 Agent 配置（协议 / Base URL / 模型等） |
 | `getState()` | `{ busy, model, protocol, entries }` |
 | `notify(text, kind)` | 往 Agent 对话区插入一条提示（`kind`: `info` / `ok` / `err` 等） |
+| `requestApproval(options, signal?)` | 在 Agent 对话中插入请求卡片并挂起等待用户同意 / 拒绝，返回 `Promise<'approved' \| 'rejected' \| 'cancelled' \| 'unavailable'>`；`options` 支持 `{ title, text, detail, detailLabel, approveLabel, rejectLabel }`；`signal` 中止时自动取消请求 |
 | `openSettings()` | 打开 Agent 设置面板 |
 | `systemPrompt(cfg)` | 生成当前完整系统提示词（包含所有提示词段与用户限制） |
 | `refreshTools()` | 清空工具 token 缓存并刷新上下文 UI（插件增删工具后调用；内核也会自动刷新） |
@@ -341,11 +362,21 @@ MCP 工具会被 `core:mcp` 自动注册到统一 `tools` 注册表（`source` �
 | `registerDirectiveHandler(name, handler)` | 注册指令处理器，返回注销函数；`name` 如 `'sgm'` |
 | `unregisterDirectiveHandler(name, handler)` / `listDirectiveHandlers()` / `hasDirectiveHandler(name)` | 注销 / 查询指令处理器 |
 
+游玩事件（`ctx.on(...)` 订阅；HUD / 界面插件不必再轮询）：
+
+| 事件 | 触发时机 | 载荷 |
+| --- | --- | --- |
+| `play/started` / `play/open` | 游玩开始 / 重开（两个别名都会触发） | `{ play }` |
+| `play/node` | 进入或切换到新节点（节点正文开始处理时） | `{ play, nodeId, node, step, vars }` |
+| `play/vars` | 剧情变量发生变化（节点 effects、指令返回值、`setVar` / `mergeVars`、道具效果等） | `{ play, vars, changed }`，`vars` 是当前变量快照，`changed` 是本次变化的键数组 |
+| `play/finished` | 到达结局或游玩中断 | `{ play, ending }` |
+| `play/closed` / `play/close` | 关闭或重新开始（两个别名都会触发） | `{ reason, play }` |
+
 指令处理器签名为 `async (event, api) => result`：
 
 - `event`：`{ type, directive, raw, args }`，例如 `#(sgm,my-game,0)` → `{ directive: 'sgm', raw: '#(sgm,my-game,0)', args: ['my-game', '0'] }`。
 - `api`：`play`、`step`、`nodeId`、`getVars()`、`getVar()`、`setVar()`、`mergeVars()`、`addNote()`、`notify()`、`render()`、`isCancelled()`。道具 / 成就 / 音乐操作由对应功能插件提供：在处理器里用 `api.play.ctx` 传给 `ctx.items.grant(api.play.ctx, id)` / `ctx.achievements.unlock(api.play.ctx, id)` / `ctx.music.set(api.play.ctx, id)`。
-- 返回 `{ handled: true, variables?, note?, message? }`；指令按在正文中的位置执行，`event.lineIndex` 表示它前面已经排好的正文行数，运行时会先把该行正文逐词输出完再调用处理器（例如 `#(sgm,…)` 会在前文输出完成后才弹出小游戏），并等待 `Promise` 完成后再计算当前节点的选项并继续。道具 / 成就 / 音乐状态请直接通过功能插件服务修改 `api.play.ctx`，不要依赖核心运行时解析资源字段。
+- 返回 `{ handled: true, variables?, note?, message? }`；指令按在正文中的位置执行，`event.lineIndex` 表示它前面已经排好的正文行数，运行时会先把该行正文逐字输出完再调用处理器（例如 `#(sgm,…)` 会在前文输出完成后才弹出小游戏），并等待 `Promise` 完成后再计算当前节点的选项并继续。道具 / 成就 / 音乐状态请直接通过功能插件服务修改 `api.play.ctx`，不要依赖核心运行时解析资源字段。
 - 处理器返回前应把 `event.handled = true`（或返回 `handled: true`），否则未处理的指令仍会走原来的 warning 提示。
 - 插件卸载时必须在 `ctx.effect(() => unregister())` 里注销处理器。
 
@@ -371,6 +402,7 @@ MCP 工具会被 `core:mcp` 自动注册到统一 `tools` 注册表（`source` �
 | `plugin/loaded` | 插件加载成功 | `{ id }` |
 | `plugin/unloaded` | 插件卸载 / 禁用 / 重载前 | `{ id, disabled? }` |
 | `plugin/error` | 插件加载失败 | `{ id, error }` |
+| `plugin/runtime-error` | 插件运行时异常（事件处理器 / 界面回调 / 未捕获异常等） | `{ id, error, message, context }` |
 | `plugin/removed` | 插件记录被删除 | `{ id }` |
 | `service/provided` | 服务被提供 | `{ name, owner, value }` |
 | `service/removed` | 服务被移除 / 恢复 | `{ name, owner }` |
@@ -386,8 +418,11 @@ MCP 工具会被 `core:mcp` 自动注册到统一 `tools` 注册表（`source` �
 | `editor/collect-issues` | 编辑器校验中，插件可追加或抑制自定义问题 | `{ issues, push(severity, nodeId, section, message, extra?), suppress(predicate), remove(predicate) }` |
 | `editor/validated` | 编辑器校验完成 | `{ issues }` |
 | `agent/collect-script` | Agent 读取脚本（`get_script`）时，功能插件向结果追加资源数据 | `{ data, summary }`，可写 `data.items` 等并 `summary.push('N 个…')` |
-| `play/started` | 网页游玩开始 | `{ play }` |
-| `play/closed` | 网页游玩关闭 / 重开 | `{ reason, play }` |
+| `play/started` / `play/open` | 网页游玩开始 / 重开 | `{ play }` |
+| `play/node` | 进入或切换到新节点 | `{ play, nodeId, node, step, vars }` |
+| `play/vars` | 剧情变量发生变化 | `{ play, vars, changed }` |
+| `play/finished` | 到达结局或游玩中断 | `{ play, ending }` |
+| `play/closed` / `play/close` | 网页游玩关闭 / 重开 | `{ reason, play }` |
 
 `editor/collect-issues` 示例（自定义校验规则）：
 
@@ -409,7 +444,7 @@ ctx.on('editor/collect-issues', ({ push, suppress }) => {
 ## 6. 权限与安全约定
 
 - 插件代码运行在编辑器页面内，拥有与页面相同的权限；`permissions` 是**声明性**字段，用于说明用途与审查，当前不强制隔离。
-- 因此插件执行必须由用户显式授权：Agent 创建 / 更新的插件和导入的插件默认 `enabled: false`，只做语法与 API 版本预检，不会执行代码；用户在插件管理面板审查代码并手动点击「启用」后才会加载。Agent 工具 `enable_plugin` 不能启用用户插件。
+- 因此插件执行必须由用户显式授权：Agent 创建 / 更新的插件和导入的插件默认 `enabled: false`，只做语法与 API 版本预检，不会执行代码；Agent 创建 / 更新插件后会在对话中发出请求卡片，用户在卡片中审查代码并点击「同意」后才会加载（也可在插件管理面板手动启用）。Agent 调用 `enable_plugin` 启用用户插件或 `delete_plugin` 删除用户插件时同样会先弹出请求卡片等待用户同意，不能绕过用户同意直接启用或删除用户插件。
 - 不要读写 Agent 配置 / API Key / 其他敏感 localStorage 键（`plotEditorAgentConfig` 等）。
 - 不要发起外部网络请求，除非用户明确要求并允许。
 - 不要执行删除脚本、清空数据等破坏性操作，除非用户明确要求。
@@ -430,17 +465,18 @@ ctx.on('editor/collect-issues', ({ push, suppress }) => {
 | `core:commands` | 命令注册表 | 具名命令注册与执行 |
 | `core:editor` | 编辑器服务 | 脚本、节点、变量、校验、保存、脚本管理 |
 | `core:mcp` | MCP 客户端 | 把 MCP 工具同步进工具注册表并追加 MCP 提示词 |
-| `core:agent` | Agent 服务 | 内置 AI 助手的配置 / 状态 / 通知 / 设置入口 |
+| `core:agent` | Agent 服务 | 内置 AI 助手的配置 / 状态 / 通知 / 对话请求卡片审批 / 设置入口 |
 | `core:play` | 游玩运行时服务 | 暴露游玩状态、变量、底层上下文与指令扩展点 `ctx.play` |
 | `builtin:items` | 道具（可禁用） | 道具页、`ctx.items`、Agent 工具 / 提示词 / `get_script` 数据与 `#(get,id)` / `get` 效果 / `has_item` 条件 |
 | `builtin:music` | 音乐（可禁用） | 音乐页、`ctx.music`、Agent 工具 / 提示词 / `get_script` 数据与 `#(msc,编号)` / 默认曲目 |
 | `builtin:achievements` | 成就（可禁用） | 成就页、`ctx.achievements`、Agent 工具 / 提示词 / `get_script` 数据与 `#(ach,id)` / 自动解锁 |
+| `builtin:pinyin` | 拼音与分词（可禁用，默认禁用） | 启用后提供逐句分词 / 拼音编辑，预览 / 游玩先逐字敲出拼音再显示分词；禁用时纯文本编辑，预览 / 游玩使用普通逐字打字机输出 |
 | `builtin:minigames` | HTML 小游戏（可禁用） | `ctx.minigames`、`#(sgm,<id>,<参数…>)`、Agent 工具 / 提示词与玩家自定义 HTML 小游戏页面 |
-| `builtin:editor-tools` | 脚本编辑工具 | 8 个基础脚本 / 节点 / 变量编辑工具与基础系统提示词 `base` |
+| `builtin:editor-tools` | 脚本编辑工具 | 12 个基础脚本 / 节点 / 变量编辑工具与基础系统提示词 `base` |
 | `builtin:plugin-manager` | 插件管理器 | 用户插件存储、启用 / 禁用、热重载与插件管理界面 |
-| `builtin:plugin-tools` | 插件自写工具 | 给 Agent 的 8 个插件管理工具与 `plugins` 提示词段 |
+| `builtin:plugin-tools` | 插件自写工具 | 给 Agent 的 9 个插件管理工具与 `plugins` 提示词段 |
 
-内置插件通过 `PlotKernel.registerBuiltin({ id, name, description, version, protected, apply })` 注册；`protected: true` 的核心插件不能禁用 / 重载 / 删除，`protected: false` 的内置功能插件（道具 / 音乐 / 成就 / 小游戏）可以在插件管理里单独启用 / 禁用，禁用时内核会按注册逆序回滚其服务、工具、指令处理器与界面开关。
+内置插件通过 `PlotKernel.registerBuiltin({ id, name, description, version, protected, apply })` 注册；`protected: true` 的核心插件不能禁用 / 重载 / 删除，`protected: false` 的内置功能插件（道具 / 音乐 / 成就 / 小游戏 / 拼音与分词）可以在插件管理里单独启用 / 禁用，禁用时内核会按注册逆序回滚其服务、工具、指令处理器与界面开关。
 
 ---
 
@@ -453,10 +489,10 @@ ctx.on('editor/collect-issues', ({ push, suppress }) => {
 | `list_plugins` | 列出全部插件及状态、统计；`include_builtin: false` 只看用户插件 |
 | `get_plugin` | 读取插件完整记录（含 `code`、`config`、`error`） |
 | `get_plugin_api` | 读取本 API 文档 |
-| `create_plugin` | 创建并保存用户插件（只做语法预检，不执行；默认禁用） |
-| `update_plugin` | 更新插件字段 / 代码并保存为禁用状态（不执行）；失败返回错误供继续修复 |
-| `delete_plugin` | 删除用户插件并回滚 |
-| `enable_plugin` | 启用 / 禁用内置插件，或禁用用户插件；不能启用用户插件 |
+| `create_plugin` | 创建并保存用户插件（只做语法预检，不执行；默认禁用），随后在对话中发出启用请求卡片 |
+| `update_plugin` | 更新插件字段 / 代码并保存为禁用状态（不执行），随后在对话中发出启用请求卡片；失败返回错误供继续修复 |
+| `delete_plugin` | 在对话中发出删除请求卡片，用户同意后删除用户插件并回滚 |
+| `enable_plugin` | 启用 / 禁用内置插件，或禁用用户插件；启用用户插件时会先在对话中发出启用请求卡片，用户同意后才会启用 |
 | `reload_plugins` | 重载指定插件或全部可重载插件 |
 
 Agent 工作流建议：
@@ -465,7 +501,7 @@ Agent 工作流建议：
 2. `list_plugins` 看已有插件与工具名，避免重名；
 3. `create_plugin` / `update_plugin` 提交代码（只保存、不执行，插件保持禁用）；
 4. 若语法或 API 版本预检失败，按 `error` 修正后再次 `update_plugin`；
-5. 告知用户在插件管理面板审查代码并点击「启用」；启用成功后插件注册的工具会出现在 Agent 工具列表。
+5. 启用请求卡片会出现在对话中，用户在卡片里审查插件信息与代码后点击「同意」或「拒绝」；同意后插件立即加载，注册的工具会出现在 Agent 工具列表。请求挂起期间用户可点「停止」取消。
 
 用户也可以在插件管理面板把用户插件「导出」为 JSON 文件分享给他人，或通过「导入插件」导入 JSON；导入的插件同样默认禁用。
 
@@ -624,9 +660,15 @@ ctx.ui.addStyle(`
 - **工具名重复**：`工具名重复：xxx（已由 ... 注册）`。先 `list_plugins` 或用 `ctx.tools.has(name)` 检查。
 - **工具名不合法**：只能包含字母、数字、下划线，不能以数字开头，1–64 位。
 - **提示词段 / 命令 / 面板 / 标签页 id 重复**：id 在整个注册表内唯一（标签页 id 还不能与内置 `tree` / `items` / `music` / `achievements` / `variables` / `issues` / `inspector` / `agent` 冲突）；卸载插件会自动清理。
-- **插件标签页 / 界面改动没显示**：确认插件已启用且加载成功；`ctx.registerTab` 需要编辑器界面已初始化（`core:ui` 在插件加载时已就绪）。若在 `render` 里抛错，标签页会显示错误信息，详细错误在插件日志与浏览器控制台。
+- **插件标签页 / 界面改动没显示**：确认插件已启用且加载成功；`ctx.registerTab` 需要编辑器界面已初始化（`core:ui` 在插件加载时已就绪）。若在 `render` 里抛错，标签页会显示错误信息；`refresh` 抛错会在标签页顶部显示错误条；详细错误在插件管理面板的「日志」与浏览器控制台。
+- **插件运行时报错看不到**：现在运行时会记录并提示：工具栏按钮 / 事件处理器 / 标签页 / 未捕获异常与 Promise 拒绝会写入插件日志、弹出错误提示，并显示在插件管理面板的「运行时错误」；Agent 可用 `get_plugin_logs` 查看。
 - **编辑器尚未初始化**：插件在编辑器 `loadPlot()` 之前加载时调用 `ctx.editor.getNodes()` 会抛错；请用 `ctx.editor.isReady()` 判断，或监听事件后延迟调用。
-- **语法错误**：`manager.save()` 保存前会用 `evaluatePluginSource` 做语法预检并抛出 `插件代码语法错误：…`。
+- **语法错误与静态检查**：`manager.save()` 保存前会用 `evaluatePluginSource` 做语法预检并抛出 `插件代码语法错误：…`；另外会做轻量静态检查（未定义的函数调用、`ctx.config` 中不存在的字段）并把提醒放在保存结果 / 插件编辑器里。`config` 必须是对象：传 JSON 字符串会自动解析并提示，传其他类型会报错。静态检查只是提醒，不是运行时保证。
+- **内置插件源码 / 服务签名**：内置插件的源码只读可查：插件管理面板每行的「源码」按钮，或 `get_plugin` / `ctx.plugins.get(id)` 返回的 `code`（`readonly: true`）。`get_plugin_api` 支持 `section`（章节编号或标题关键词）与 `offset` / `max_chars` 分段读取，不再一次性截断。
+- **`ctx.minigames.resultVariables` 参数**：支持 `resultVariables(key, params, result)`，也支持 `resultVariables(key, result)` 或 `resultVariables(key, { params: [...], result })`；返回值是变量对象，如 `{ is_game_my_game_win: true, minigame_my_game_score: 88 }`。
+- **小游戏主题 / 数据 URL**：预览与游玩页面会读取当前编辑器主题（`theme=dark|light`）；`ctx.minigames.list()` / `list_minigames` 是摘要（不含 `html`，过长的 `url` 会标记 `urlOmitted` / `urlSize`），完整定义用 `get(key)` / `get_minigame`。
+- **给内置小游戏目录加按钮**：用 `ctx.minigames.registerAction({ id, label, title, when(game), onClick(info) })`，返回注销函数；`info` 含 `{ game, directive, selectedNodeId, preview(params), copyDirective(), insertDirective(params, position), insertDirectiveToNode(nodeId, params, position), refresh(), toast(message, kind) }`。
+- **窄屏插件面板**：插件编辑器的多列网格在窄面板下会自动折行（`minmax` / 媒体查询），不需要自己写死宽度。
 - **插件创建后没生效**：Agent 创建 / 更新的插件和导入的插件默认禁用（`status: disabled`），需要用户在插件管理面板审查后手动点击「启用」。
 - **API 版本不兼容**：加载失败提示 `要求插件 API「…」，当前内核 API 为 1.0.0，不兼容`；按当前 API 版本修改插件记录的 `apiVersion` 或调整代码后重新保存 / 启用。
 - **加载失败**：启用后加载失败会进入 `status: error`，插件记录仍保留；在插件管理面板查看错误，或让 Agent 用 `get_plugin` 读取后用 `update_plugin` 修正，再由用户重新启用。
@@ -641,7 +683,7 @@ ctx.ui.addStyle(`
 - 插件 API 版本：`1.0.0`
 - 内核：`static/plugin_core.js`（`window.PlotKernel` / `PlotKernelRuntime`）
 - 内置插件与插件管理：`static/plugin_builtin.js`（`window.PlotPluginUI` / `window.PlotEditorPlugins`）
-- 功能插件：`static/plugin_features.js`（`builtin:items` / `builtin:music` / `builtin:achievements`，`window.PlotFeaturePlugins`）；通过 `window.PlotEditorFeatures` 控制编辑器页签与校验
+- 功能插件：`static/plugin_features.js`（`builtin:items` / `builtin:music` / `builtin:achievements` / `builtin:pinyin`，`window.PlotFeaturePlugins`）；通过 `window.PlotEditorFeatures` 控制编辑器页签、校验与输出方式（`pinyin` 开关控制纯文本 / 拼音分词编辑与打字机 / 拼音分词输出）
 - 小游戏插件：`static/plugin_minigames.js`（`window.PlotMinigames`）；自定义游戏保存在浏览器本地，文件清单 `static/games/manifest.json` 默认为空
 
 ---
@@ -659,7 +701,7 @@ ctx.ui.addStyle(`
 
 - 第一个参数是玩家创建的小游戏 id（或别名）；其余参数按顺序传给小游戏页面（`arg0`、`arg1`…）。
 - 小游戏全部由玩家在编辑器顶栏「小游戏」里创建，项目本身不内置任何小游戏；`static/games/manifest.json` 默认为空，仅用于声明文件型小游戏。
-- 网页游玩进入该节点时会先逐词输出正文，遇到 `#(sgm,…)` 且前文输出完成后再弹出独立的 HTML 小游戏页面（iframe 覆盖层）；小游戏结束或退出后自动写回变量，继续当前节点后续正文与选项 / 结局 / 自动出口。
+- 网页游玩进入该节点时会先逐字输出正文，遇到 `#(sgm,…)` 且前文输出完成后再弹出独立的 HTML 小游戏页面（iframe 覆盖层）；小游戏结束或退出后自动写回变量，继续当前节点后续正文与选项 / 结局 / 自动出口。
 - 顶栏「小游戏」打开小游戏管理：新建 / 编辑 / 删除自定义小游戏、试玩、复制指令或插入到选中节点；自定义游戏保存在浏览器本地。
 - 插件禁用时顶栏「小游戏」按钮、指令类型里的 `#(sgm,…)` 与相关校验一并隐藏，游玩时已写的 `#(sgm,…)` 会跳过并记录提示；重新启用后恢复。
 
@@ -730,8 +772,12 @@ const off = ctx.minigames.register({
 ctx.effect(() => off());
 ```
 
-`ctx.minigames` 提供 `list()`、`get(key)`、`resolve(key)`、`openPreview(key, params)`、`openManager()`、`listCustom()`、`saveCustom(def)`、`deleteCustom(id)`、`register(def)`、`reload(force)`、`resultVariables(key, params, result)`。
+`ctx.minigames` 提供 `list()`、`get(key)`、`resolve(key)`、`openPreview(key, params)`、`openManager()`、`listCustom()`、`saveCustom(def)`、`deleteCustom(id)`、`register(def)`、`registerAction(def)`、`reload(force)`、`resultVariables(key, params, result)`。
 
+- `list()` 返回摘要数组：每项含 `id / name / description / params / aliases / tags / version / width / height / source / custom / editable / inline / hasHtml / htmlSize / url / urlOmitted / urlSize / directive / resultVars / argMapping`；**不含 `html`**，过长的 `url`（如 data URL）会被省略并标记 `urlOmitted: true`。需要完整 HTML / URL 请用 `get(key)`。
+- `get(key)` 返回完整定义（含 `url`、`html`、`htmlSize` 等），支持按 id / 别名解析；未找到返回 `null`。
+- `registerAction(def)` 给目录卡片追加操作按钮，返回注销函数：`{ id, label, title?, className?, when?(game), onClick(info) }`；`info` 含 `{ game, directive, selectedNodeId, preview(params), copyDirective(), insertDirective(params, position), insertDirectiveToNode(nodeId, params, position), refresh(), toast(message, kind) }`。
+- `resultVariables(key, params, result)` 按小游戏定义计算结果变量；也支持 `resultVariables(key, result)` 或 `resultVariables(key, { params, result })`。例如 `resultVariables('my_game', { win: true, score: 88 })` → `{ is_game_my_game_win: true, minigame_my_game_score: 88 }`。
 - `saveCustom(def)` 支持 `{ id, name, description, version, width, height, aliases, params, tags, winVar, scoreVar, argWinVar, variables, html }` 或 `{ url }`，保存到浏览器本地并触发校验；与清单或插件注册的游戏 id 重复时抛错。
 - `register(def)` 运行时注册：`file` / `url` 或 `html` 均可；返回注销函数。
 
@@ -752,7 +798,7 @@ ctx.effect(() => off());
 
 ### 12.7 工具与校验
 
-- 工具：`list_minigames`、`get_minigame`、`get_minigame_template`、`create_minigame`、`update_minigame`、`delete_minigame`、`insert_minigame_directive`、`reload_minigames`。`list_minigames` 返回 `description`、`params`、`directive` 模板、`resultVars`、`argMapping`（指令参数会作为 `arg0/arg1…` 传入并按 `params` 顺序映射到同名变量）与 `htmlSize`；`get_minigame` 返回完整定义（含 HTML）；`get_minigame_template` 返回带 ready / 计分 / result 提交示例的 HTML 模板；`create_minigame` / `update_minigame` 直接保存自定义小游戏（可写完整 HTML）；`update_minigame` / `delete_minigame` 只能修改或删除自定义小游戏，清单 / 插件注册的小游戏不可改。小游戏的结果变量会通过 `ctx.editor.declareDynamicVars` 自动声明，避免校验器把它们误报为未赋值变量。
+- 工具：`list_minigames`、`get_minigame`、`get_minigame_template`、`create_minigame`、`update_minigame`、`delete_minigame`、`insert_minigame_directive`、`reload_minigames`。`list_minigames` 返回摘要（`description`、`params`、`directive` 模板、`resultVars`、`argMapping`、`htmlSize`、`url` / `urlOmitted` / `urlSize`，**不含 HTML**，过长的 data URL 会省略）；`get_minigame` 返回完整定义（含 HTML）；`get_minigame_template` 返回带 ready / 计分 / result 提交示例的 HTML 模板；`create_minigame` / `update_minigame` 直接保存自定义小游戏（可写完整 HTML）；`update_minigame` / `delete_minigame` 只能修改或删除自定义小游戏，清单 / 插件注册的小游戏不可改。小游戏的结果变量会通过 `ctx.editor.declareDynamicVars` 自动声明，避免校验器把它们误报为未赋值变量。
 - 命令：`minigames.catalog`（打开小游戏管理）、`minigames.reload`（重载清单与本地自定义小游戏）。
 - 校验：`editor/collect-issues` 会扫描节点正文与随机正文里的 `#(sgm,…)`，引用了不存在的小游戏时给出 warning。
 - 提示词段：`minigames`（order 70）会把当前可用小游戏列表追加到内置 Agent 的系统提示词。

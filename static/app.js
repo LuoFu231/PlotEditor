@@ -133,7 +133,7 @@ const state = {
   savedAchJson: '',
   dock: null,
   panelZoom: {},
-  features: { items: true, music: true, achievements: true, minigames: true },
+  features: { items: true, music: true, achievements: true, minigames: true, pinyin: false },
   rowOpen: new Set(),
   randomOpen: new Set(),
   searchHits: new Set(),
@@ -4008,48 +4008,49 @@ function renderInspector(inspOpts = {}) {
   frag.append(basic);
 
   // ---- text ----
+  const pinyinEnabled = featureEnabled('pinyin');
   const textSec = makeSection('正文段落（text）', 'text');
-  const textToolbar = el('div', { class: 'text-toolbar' });
-  const viewSeg = el('div', { class: 'seg', title: '在单句列表和整段视图之间切换' });
-  const mkViewBtn = (mode, label) => {
-    const b = el('button', { class: 'seg-btn' + (state.textView === mode ? ' active' : '') }, label);
-    b.addEventListener('click', () => {
-      if (state.textView === mode) return;
-      setTextView(mode);
-    });
-    return b;
+  const textOpts = {
+    nodeId: id,
+    arrGet: () => node.text,
+    arrSet: (v) => { node.text = v; },
+    rawLabel: '正文',
+    idPrefix: 'text',
+    rowKeyBase: `${id}:text`,
+    onChange: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); },
+    onStructural: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); },
   };
-  viewSeg.append(mkViewBtn('sentence', '单句视图'), mkViewBtn('paragraph', '整段视图'));
-  textToolbar.append(
-    viewSeg,
-    el('span', { class: 'muted small' },
-      state.textView === 'paragraph' ? '整段编辑，点击「应用并自动分行」写回 text' : '逐段显示逐块配对预览：单击预览块改拼音，点 ✎ 展开编辑'),
-  );
-  textSec._content.append(textToolbar);
-  if (state.textView === 'paragraph') {
-    buildWholeTextView(textSec._content, {
-      nodeId: id,
-      arrGet: () => node.text,
-      arrSet: (v) => { node.text = v; },
-      rawLabel: '正文',
-      idPrefix: 'text',
-      rowKeyBase: `${id}:text`,
-      onChange: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); },
-      onStructural: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); },
-    });
+  if (!pinyinEnabled) {
+    textSec._content.append(el('div', { class: 'text-toolbar' },
+      el('span', { class: 'muted small' }, '纯文本编辑：每行一段（「拼音与分词」插件已关闭）')));
+    buildWholeTextView(textSec._content, { ...textOpts, plain: true });
   } else {
-    appendTextArrayEditor(textSec._content, {
-      nodeId: id,
-      arrGet: () => node.text,
-      arrSet: (v) => { node.text = v; },
-      idPrefix: 'text',
-      rowKeyBase: `${id}:text`,
-      rawLabel: '正文',
-      onChange: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); },
-      onStructural: () => { markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); },
-      segmentKind: 'text',
-      segmentRtIndex: null,
-    });
+    const textToolbar = el('div', { class: 'text-toolbar' });
+    const viewSeg = el('div', { class: 'seg', title: '在单句列表和整段视图之间切换' });
+    const mkViewBtn = (mode, label) => {
+      const b = el('button', { class: 'seg-btn' + (state.textView === mode ? ' active' : '') }, label);
+      b.addEventListener('click', () => {
+        if (state.textView === mode) return;
+        setTextView(mode);
+      });
+      return b;
+    };
+    viewSeg.append(mkViewBtn('sentence', '单句视图'), mkViewBtn('paragraph', '整段视图'));
+    textToolbar.append(
+      viewSeg,
+      el('span', { class: 'muted small' },
+        state.textView === 'paragraph' ? '整段编辑，点击「应用并自动分行」写回 text' : '逐段显示逐块配对预览：单击预览块改拼音，点 ✎ 展开编辑'),
+    );
+    textSec._content.append(textToolbar);
+    if (state.textView === 'paragraph') {
+      buildWholeTextView(textSec._content, textOpts);
+    } else {
+      appendTextArrayEditor(textSec._content, {
+        ...textOpts,
+        segmentKind: 'text',
+        segmentRtIndex: null,
+      });
+    }
   }
   frag.append(textSec);
 
@@ -4072,16 +4073,20 @@ function renderInspector(inspOpts = {}) {
   }
   const randList = el('div');
   const randToolbar = el('div', { class: 'text-toolbar' });
-  const randViewSeg = el('div', { class: 'seg', title: '在单句列表和整段视图之间切换随机正文' });
-  for (const [mode, label] of [['sentence', '单句视图'], ['paragraph', '整段视图']]) {
-    const button = el('button', { class: 'seg-btn' + (state.randomTextView === mode ? ' active' : '') }, label);
-    button.addEventListener('click', () => {
-      if (state.randomTextView !== mode) setRandomTextView(mode);
-    });
-    randViewSeg.append(button);
+  if (!pinyinEnabled) {
+    randToolbar.append(el('span', { class: 'muted small' }, '纯文本编辑：每行一段（「拼音与分词」插件已关闭）'));
+  } else {
+    const randViewSeg = el('div', { class: 'seg', title: '在单句列表和整段视图之间切换随机正文' });
+    for (const [mode, label] of [['sentence', '单句视图'], ['paragraph', '整段视图']]) {
+      const button = el('button', { class: 'seg-btn' + (state.randomTextView === mode ? ' active' : '') }, label);
+      button.addEventListener('click', () => {
+        if (state.randomTextView !== mode) setRandomTextView(mode);
+      });
+      randViewSeg.append(button);
+    }
+    randToolbar.append(randViewSeg, el('span', { class: 'muted small' },
+      state.randomTextView === 'paragraph' ? '整段编辑，应用后写回当前随机正文' : '逐段显示逐块配对预览：单击预览块改拼音，点 ✎ 展开编辑'));
   }
-  randToolbar.append(randViewSeg, el('span', { class: 'muted small' },
-    state.randomTextView === 'paragraph' ? '整段编辑，应用后写回当前随机正文' : '逐段显示逐块配对预览：单击预览块改拼音，点 ✎ 展开编辑'));
   randSec._content.append(randToolbar);
   randSec._content.append(randList);
   if (!Array.isArray(node.random_texts) || node.random_texts.length === 0) {
@@ -4145,7 +4150,8 @@ function renderInspector(inspOpts = {}) {
           segmentKind: 'random',
           segmentRtIndex: ri,
         };
-        if (state.randomTextView === 'paragraph') buildWholeTextView(bodyWrap, randomTextOpts);
+        if (!pinyinEnabled) buildWholeTextView(bodyWrap, { ...randomTextOpts, plain: true });
+        else if (state.randomTextView === 'paragraph') buildWholeTextView(bodyWrap, randomTextOpts);
         else appendTextArrayEditor(bodyWrap, { ...randomTextOpts, numberLabel: (pairIndex) => `${ri + 1}.${pairIndex + 1}` });
         item.append(bodyWrap);
       }
@@ -6016,6 +6022,15 @@ async function applyWholeDraftByKey(key) {
     return false;
   }
   const text = state.wholeDrafts[key];
+  if (meta.plain) {
+    const lines = splitPassageToLines(text, 'whole', 0);
+    const pairs = lines.flatMap(line => [quoteParameterTokens(line), '']);
+    setArray(pairs);
+    delete state.wholeDrafts[key];
+    resetRowOpen(meta.rowKeyBase, pairs.length / 2);
+    if (meta.idPrefix === 'text') setTextViewSilent('sentence');
+    return true;
+  }
   const limit = Number(state.splitMaxLen) >= 4 ? clamp(Number(state.splitMaxLen) || 40, 8, 200) : 0;
   const lines = splitPassageToLines(text, state.splitMode === 'whole' ? 'whole' : 'sentence', limit);
   if (!lines.length) throw new Error('整段正文为空，无法写入');
@@ -6349,13 +6364,16 @@ function openBulkTextModal(opts) {
 }
 
 function buildWholeTextView(container, opts) {
-  const { nodeId, arrGet, arrSet, rawLabel = '正文', idPrefix, rowKeyBase, onStructural, onChange } = opts;
+  const { nodeId, arrGet, arrSet, rawLabel = '正文', idPrefix, rowKeyBase, onStructural, onChange, plain = false } = opts;
   const draftKey = `${nodeId}:${rowKeyBase}`;
-  wholeDraftMeta.set(draftKey, { nodeId, idPrefix, rowKeyBase });
-  const wrap = el('div', { class: 'whole-editor' });
+  wholeDraftMeta.set(draftKey, { nodeId, idPrefix, rowKeyBase, plain: Boolean(plain) });
+  const wrap = el('div', { class: 'whole-editor' + (plain ? ' plain-editor' : '') });
   wrap.append(makeHintDetails(
-    '整段视图：每行对应一个段落；按换行分段时会完整保留所有换行、空行和空白字符。编辑后点击「应用并自动分行」，会按下方规则重新分行并生成分词与拼音（原有逐块拼音会被覆盖）。', '整段视图说明'));
-  const controls = el('div', { class: 'whole-opts' });
+    plain
+      ? '纯文本编辑：每行对应一个段落，原样写回正文；不会生成或修改分词与拼音。启用「拼音与分词」插件后可逐句编辑分词与拼音。'
+      : '整段视图：每行对应一个段落；按换行分段时会完整保留所有换行、空行和空白字符。编辑后点击「应用并自动分行」，会按下方规则重新分行并生成分词与拼音（原有逐块拼音会被覆盖）。',
+    plain ? '纯文本编辑说明' : '整段视图说明'));
+  const controls = el('div', { class: 'whole-opts' + (plain ? ' hidden' : '') });
   const modeSel = el('select', { title: '应用时如何分行' });
   modeSel.append(
     el('option', { value: 'sentence' }, '按句自动分行（。！？…）'),
@@ -6369,17 +6387,20 @@ function buildWholeTextView(container, opts) {
   controls.append(modeSel, el('label', { class: 'check' }, maxChk, '过长再分'), maxNum, el('span', { class: 'muted small' }, '字/行'));
   wrap.append(controls);
 
-  const area = el('textarea', { rows: 10, spellcheck: 'false', placeholder: '在这里输入或粘贴整段正文，每行一段…' });
+  const area = el('textarea', { rows: 10, spellcheck: 'false', placeholder: plain ? '在这里输入或粘贴正文，每行一段…' : '在这里输入或粘贴整段正文，每行一段…' });
   const currentRaw = combinedRawText(arrGet());
   area.value = Object.prototype.hasOwnProperty.call(state.wholeDrafts, draftKey) ? state.wholeDrafts[draftKey] : currentRaw;
   const meta = el('div', { class: 'whole-meta' });
   const getLines = () => {
+    if (plain) return splitPassageToLines(area.value, 'whole', 0);
     const limit = maxChk.checked ? clamp(Number(maxNum.value) || 40, 8, 200) : 0;
     return splitPassageToLines(area.value, modeSel.value, limit);
   };
   const updateMeta = () => {
     const lines = getLines();
-    meta.textContent = `当前 ${area.value.split(/\r?\n/).length} 行 · 按当前规则会拆成 ${lines.length} 段`;
+    meta.textContent = plain
+      ? `当前 ${lines.length} 段（每行一段）`
+      : `当前 ${area.value.split(/\r?\n/).length} 行 · 按当前规则会拆成 ${lines.length} 段`;
   };
   modeSel.addEventListener('change', () => {
     state.splitMode = modeSel.value;
@@ -6414,12 +6435,24 @@ function buildWholeTextView(container, opts) {
   });
   wrap.append(richWrap, buildDirectiveBar(area, () => {}, nodeId), meta);
   wrap.append(el('div', { class: 'whole-warn' },
-    '提示：应用会重新生成 raw 的单引号分词与 code 拼音；如需保留手工分词，请切回「单句视图」逐段编辑。'));
+    plain
+      ? '提示：纯文本编辑不会生成分词与拼音，每行会写成一个段落；启用「拼音与分词」插件后可逐句编辑分词与拼音。'
+      : '提示：应用会重新生成 raw 的单引号分词与 code 拼音；如需保留手工分词，请切回「单句视图」逐段编辑。'));
 
   const actions = el('div', { class: 'whole-actions' });
-  const applyBtn = el('button', { class: 'btn primary' }, '应用并自动分行');
+  const applyBtn = el('button', { class: 'btn primary' }, plain ? '应用' : '应用并自动分行');
   applyBtn.addEventListener('click', async () => {
     const lines = getLines();
+    if (plain) {
+      const pairs = lines.flatMap(line => [quoteParameterTokens(line), '']);
+      arrSet(pairs);
+      delete state.wholeDrafts[draftKey];
+      resetRowOpen(rowKeyBase, pairs.length / 2);
+      if (idPrefix === 'text') setTextViewSilent('sentence');
+      if (onStructural) onStructural(); else if (onChange) onChange();
+      toast(lines.length ? `已写入 ${lines.length} 段` : '已清空正文', 'ok');
+      return;
+    }
     if (!lines.length) { toast('没有可写入的文字', 'err'); return; }
     const oldLabel = applyBtn.textContent;
     applyBtn.disabled = true;
@@ -6446,11 +6479,6 @@ function buildWholeTextView(container, opts) {
       toast(`生成分词失败：${err.message}`, 'err');
     }
   });
-  const bulkBtn = el('button', { class: 'btn' }, '整段输入…');
-  bulkBtn.title = '粘贴整段文字，预览分行后写入（可选追加或替换）';
-  bulkBtn.addEventListener('click', () => {
-    openBulkTextModal({ nodeId, arrGet, arrSet, rawLabel, idPrefix, rowKeyBase, onStructural, onChange });
-  });
   const restoreBtn = el('button', { class: 'btn ghost' }, '恢复原文');
   restoreBtn.title = '丢弃未应用的修改，恢复为当前保存的段落';
   restoreBtn.addEventListener('click', () => {
@@ -6463,7 +6491,16 @@ function buildWholeTextView(container, opts) {
     updateChrome();
     toast('已恢复为当前保存的段落', 'ok');
   });
-  actions.append(applyBtn, bulkBtn, restoreBtn);
+  if (!plain) {
+    const bulkBtn = el('button', { class: 'btn' }, '整段输入…');
+    bulkBtn.title = '粘贴整段文字，预览分行后写入（可选追加或替换）';
+    bulkBtn.addEventListener('click', () => {
+      openBulkTextModal({ nodeId, arrGet, arrSet, rawLabel, idPrefix, rowKeyBase, onStructural, onChange });
+    });
+    actions.append(applyBtn, bulkBtn, restoreBtn);
+  } else {
+    actions.append(applyBtn, restoreBtn);
+  }
   wrap.append(actions);
   container.append(wrap);
 }
@@ -8050,11 +8087,23 @@ function ensureDockStateForPanel(id, zone) {
   if (!state.dock.activeByZone) state.dock.activeByZone = { left: null, right: null, bottom: null };
 }
 
+function reportPluginRuntimeError(source, err, context) {
+  try {
+    if (window.PlotKernel && typeof window.PlotKernel.reportRuntimeError === 'function') {
+      return window.PlotKernel.reportRuntimeError(source, err, context);
+    }
+  } catch (e) { /* ignore */ }
+  return err && err.message ? err.message : String(err);
+}
+
 function cleanupPluginPanelContent(rec) {
   rec.renderToken = (rec.renderToken || 0) + 1;
   const cleanups = rec.cleanups || [];
   for (const fn of cleanups.slice().reverse()) {
-    try { fn(); } catch (err) { console.warn(`[plugin:${rec.source || rec.id}] 清理标签页失败：`, err); }
+    try { fn(); } catch (err) {
+      reportPluginRuntimeError(rec.source || rec.id, err, '清理标签页');
+      console.warn(`[plugin:${rec.source || rec.id}] 清理标签页失败：`, err);
+    }
   }
   rec.cleanups = [];
   rec.api = null;
@@ -8101,8 +8150,8 @@ function ensurePluginPanelContent(id) {
   };
   rec.api = api;
   const fail = (err) => {
+    const message = reportPluginRuntimeError(rec.source || id, err, '标签页渲染');
     if (rec !== pluginDockPanels.get(id) || token !== rec.renderToken) return;
-    const message = err && err.message ? err.message : String(err);
     content.replaceChildren(el('div', { class: 'empty-panel plugin-panel-error' }, `插件标签页渲染失败：${message}`));
     console.warn(`[plugin:${rec.source || id}] 标签页渲染失败：`, err);
   };
@@ -8146,11 +8195,29 @@ function refreshPluginDockPanel(id, opts = {}) {
     return;
   }
   if (wasMounted && typeof rec.refresh === 'function' && !opts.skipRefresh) {
-    try {
-      rec.refresh(rec.api ? rec.api.container : null, rec.api);
-    } catch (err) {
+    const content = rec.api ? rec.api.container : null;
+    const clearErrorBar = () => {
+      if (!content) return;
+      const bar = content.querySelector(':scope > .plugin-panel-error-bar');
+      if (bar) bar.remove();
+    };
+    const showErrorBar = (err) => {
+      const message = reportPluginRuntimeError(rec.source || id, err, '标签页刷新');
+      if (!content) return;
+      let bar = content.querySelector(':scope > .plugin-panel-error-bar');
+      if (!bar) {
+        bar = el('div', { class: 'plugin-panel-error-bar' });
+        content.prepend(bar);
+      }
+      bar.textContent = `插件标签页刷新失败：${message}`;
       console.warn(`[plugin:${rec.source || id}] 标签页刷新失败：`, err);
-      if (rec.api && typeof rec.api.toast === 'function') rec.api.toast(`标签页刷新失败：${err && err.message ? err.message : err}`, 'err');
+    };
+    clearErrorBar();
+    try {
+      const ret = rec.refresh(content, rec.api);
+      if (ret && typeof ret.then === 'function') ret.then(clearErrorBar).catch(showErrorBar);
+    } catch (err) {
+      showErrorBar(err);
     }
   }
   rec.justMounted = false;
@@ -8858,6 +8925,7 @@ function applyDockLayout() {
       const hook = shown ? rec.onShow : rec.onHide;
       if (typeof hook === 'function') {
         try { hook(rec.api); } catch (err) {
+          reportPluginRuntimeError(rec.source || id, err, `标签页${shown ? '显示' : '隐藏'}回调`);
           console.warn(`[plugin:${rec.source || id}] 标签页${shown ? '显示' : '隐藏'}回调失败：`, err);
         }
       }
@@ -10145,11 +10213,36 @@ function buildPreviewTokens(raw, code, replaceParam) {
   });
 }
 
+function buildPreviewSteps(tokens, pinyinMode) {
+  const steps = [];
+  if (!pinyinMode) {
+    const chars = Array.from(tokens.map(t => String(t.ch ?? '')).join(''));
+    let text = '';
+    for (const ch of chars) {
+      text += ch;
+      steps.push({ text });
+    }
+    return steps;
+  }
+  let prefix = '';
+  for (const t of tokens) {
+    const ch = String(t.ch ?? '');
+    if (!ch) continue;
+    const rawPy = String(t.py ?? '');
+    const py = rawPy && rawPy.trim() && rawPy !== ch ? rawPy : '';
+    for (let k = 1; k <= py.length; k++) steps.push({ text: prefix + py.slice(0, k) });
+    steps.push({ text: prefix + ch });
+    prefix += ch;
+  }
+  return steps;
+}
+
 function openPreviewModal() {
   const id = state.selectedId;
   const node = id ? getNode(id) : null;
   if (!id || !node) { toast('请先选中一个节点', 'err'); return; }
   stopPreviewTimer();
+  const pinyinMode = featureEnabled('pinyin');
   const segments = [];
   if (Array.isArray(node.text)) {
     for (let p = 0; p < Math.floor(node.text.length / 2); p++) {
@@ -10175,6 +10268,7 @@ function openPreviewModal() {
     Array.isArray(node.choices) && node.choices.length ? el('span', null, `选项 ${node.choices.length} 条`) : el('span', null, '结局节点（无选项）'),
     node.parameter ? el('span', null, `变量占位 = ${node.parameter}`) : null,
     node.hide_bar ? el('span', null, 'hide_bar') : null,
+    el('span', null, pinyinMode ? '输出：拼音 + 分词' : '输出：打字机（逐字）'),
   ));
   if (!segments.length) {
     body.append(el('div', { class: 'empty-list' }, '这个节点没有可预览的正文段落。'));
@@ -10210,23 +10304,29 @@ function openPreviewModal() {
   const rawLine = el('div', { class: 'muted small', style: { fontFamily: 'var(--vs-mono)', whiteSpace: 'pre-wrap', wordBreak: 'break-all', marginTop: '8px' } });
   body.append(controls, line, metaLine, rawLine);
   let tokens = [];
+  let steps = [];
   let shown = 0;
   const renderLine = () => {
     line.textContent = '';
-    const limit = shown === null ? tokens.length : shown;
-    for (let i = 0; i < limit && i < tokens.length; i++) {
-      const t = tokens[i];
-      const showPy = t.py && t.py.trim() && t.py.trim() !== t.ch.trim() && /[\u4e00-\u9fffA-Za-z]/.test(t.ch);
-      const ruby = el('span', { class: 'ruby' });
-      ruby.append(el('span', { class: 'py' }, showPy ? t.py : ' '), el('span', { class: 'ch' }, t.ch));
-      line.append(ruby);
+    if (!steps.length) return;
+    if (shown === null) {
+      line.textContent = tokens.map(t => String(t.ch ?? '')).join('');
+      return;
     }
+    const idx = Math.max(0, Math.min(steps.length, Number(shown) || 0));
+    if (idx <= 0) return;
+    line.textContent = steps[idx - 1].text;
+  };
+  const rebuildSteps = () => {
+    steps = buildPreviewSteps(tokens, pinyinMode);
+    if (shown !== null) shown = Math.min(Number(shown) || 0, steps.length);
   };
   const applySegment = () => {
     stopPreviewTimer();
     const seg = segments[Number(segSelect.value || 0)];
     const info = extractDirectiveInfo(seg.raw);
     tokens = buildPreviewTokens(seg.raw, seg.code, node.parameter ? (paramInput.value || '') : '');
+    rebuildSteps();
     if (info.align) alignSel.value = info.align;
     speedInput.value = String(info.stc || 0);
     line.style.color = info.fg || '#f7f7f7';
@@ -10238,6 +10338,7 @@ function openPreviewModal() {
       el('span', null, `背景 ${info.bg || '默认'}`),
       el('span', null, `对齐 ${alignSel.value}`),
       el('span', null, `逐字 ${info.stc}ms · 句停顿 ${info.sts}ms`),
+      el('span', null, pinyinMode ? '拼音 + 分词：先拼音后分词' : '打字机：逐字显示'),
       el('span', null, `指令：${info.directives.length ? info.directives.join(' ') : '无'}`),
     );
     rawLine.textContent = seg.raw;
@@ -10247,8 +10348,8 @@ function openPreviewModal() {
   segSelect.addEventListener('change', applySegment);
   paramInput.addEventListener('input', () => {
     const seg = segments[Number(segSelect.value || 0)];
-    const info = extractDirectiveInfo(seg.raw);
     tokens = buildPreviewTokens(seg.raw, seg.code, node.parameter ? (paramInput.value || '') : '');
+    rebuildSteps();
     renderLine();
   });
   alignSel.addEventListener('change', () => { line.style.textAlign = alignSel.value; });
@@ -10260,7 +10361,7 @@ function openPreviewModal() {
     renderLine();
     const delay = clamp(Number(speedInput.value) || 0, 0, 1000);
     state.preview.timer = setInterval(() => {
-      if (shown >= tokens.length) {
+      if (shown >= steps.length) {
         stopPreviewTimer();
         shown = null;
         renderLine();

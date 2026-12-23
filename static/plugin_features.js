@@ -369,7 +369,23 @@
     },
   });
 
+  /* --------------------------------------------------------------- 拼音与分词 */
+
+  kernel.registerBuiltin({
+    id: 'builtin:pinyin',
+    name: '内置 · 拼音与分词',
+    description: '启用后在正文编辑中提供逐句分词与拼音编辑，并让预览 / 游玩按「先逐字敲出拼音，再显示对应分词」输出；禁用时使用纯文本编辑与普通逐字打字机输出。',
+    version: '1.0.0',
+    protected: false,
+    enabled: false,
+    dependencies: ['core:play'],
+    apply(ctx) {
+      setFeature('pinyin', true);
+      ctx.effect(() => setFeature('pinyin', false));
+    },
+  });
+
   global.PlotFeaturePlugins = {
-    ids: ['builtin:items', 'builtin:music', 'builtin:achievements'],
+    ids: ['builtin:items', 'builtin:music', 'builtin:achievements', 'builtin:pinyin'],
   };
 })(window);

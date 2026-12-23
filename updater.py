@@ -22,7 +22,7 @@ import zipfile
 from pathlib import Path
 
 DEFAULT_REPO = "LuoFu231/PlotEditor"
-DEFAULT_VERSION = "0.4.0"
+DEFAULT_VERSION = "0.5.0"
 DEFAULT_API_BASE = "https://api.github.com"
 USER_AGENT = "PlotEditor-Updater/1.0"
 MAX_ARCHIVE_BYTES = 200 * 1024 * 1024

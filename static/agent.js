@@ -447,6 +447,7 @@ const AGENT_SYSTEM_PROMPT = [
   '9. 工具返回的 validation / issues 是脚本校验结果。只要出现 errors，必须继续用工具修复，直到 validate_script 返回 0 个错误；修复后简短说明改了什么。',
   '10. 如果工具返回 ok:false，阅读 error 并修正参数后重试，不要原样重复失败调用。',
   '11. 如果用户要求「写一个故事 / 从零开始」，默认创作一个完整可玩的中文短篇：一个起点、2–4 个分支节点、至少两个结局，按需加入变量与当前启用功能插件提供的资源。',
+  '12. 部分敏感操作会通过工具向用户发出请求卡片（例如启用 / 删除用户插件），请求会出现在对话中并等待用户点击「同意」或「拒绝」。等待期间工具会挂起；请求被拒绝或取消后不要绕过或重复发起同一请求，先向用户说明情况并询问下一步。',
   '',
   '正文指令（写在 text 行首或单独成行；指令后面接正文时要加一个空格，如 #(bcl,8,8,8) 夜色渐深。；整行只有指令时不用加空格，也不会作为正文播放）：',
   '- #(fcl,r,g,b) 文字色（0–255 三个整数，如 #(fcl,255,255,255) 白色）；#(bcl,r,g,b) 背景色（如 #(bcl,8,8,8) 近黑）',
@@ -489,6 +490,9 @@ const agentState = {
   suppressScriptSwitch: false,
   followBottom: true,
 };
+
+const agentApprovalWaiters = new Map();
+let agentApprovalSeq = 0;
 
 /* ------------------------------------------------------------------ config */
 
@@ -711,6 +715,81 @@ function agentSetStatus(text) {
   if (node) node.textContent = text;
 }
 
+function agentApprovalStatusLabel(status) {
+  switch (status) {
+    case 'approved': return '已同意';
+    case 'rejected': return '已拒绝';
+    case 'cancelled': return '已取消';
+    default: return '等待你的同意';
+  }
+}
+
+function agentCancelPendingApprovals() {
+  for (const waiter of Array.from(agentApprovalWaiters.values())) {
+    try { waiter.finish('cancelled'); } catch (e) { /* ignore */ }
+  }
+}
+
+function agentRequestApproval(options, signal) {
+  if (signal && signal.aborted) return Promise.resolve('cancelled');
+  const opts = options && typeof options === 'object' ? options : {};
+  const entry = {
+    kind: 'approval',
+    id: opts.id || `apr_${Date.now().toString(36)}_${++agentApprovalSeq}`,
+    title: String(opts.title || '请求'),
+    text: String(opts.text || opts.description || ''),
+    detail: opts.detail ? String(opts.detail) : '',
+    detailLabel: String(opts.detailLabel || '查看详情'),
+    approveLabel: String(opts.approveLabel || '同意'),
+    rejectLabel: String(opts.rejectLabel || '拒绝'),
+    status: 'pending',
+    createdAt: Date.now(),
+  };
+  let finish;
+  const promise = new Promise((resolve) => {
+    let settled = false;
+    const onAbort = () => finish('cancelled');
+    finish = (status) => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      agentApprovalWaiters.delete(entry.id);
+      if (entry.status === 'pending') {
+        entry.status = status;
+        entry.resolvedAt = Date.now();
+        agentSyncApprovalEntry(entry);
+        agentScheduleSave();
+      }
+      resolve(status);
+    };
+    agentApprovalWaiters.set(entry.id, { entry, finish });
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+  agentPush(entry);
+  if (typeof focusPanel === 'function') {
+    try { focusPanel('agent'); } catch (e) { /* ignore */ }
+  }
+  if (typeof toast === 'function') {
+    try { toast(`Agent 请求：${entry.title}（请在 AI 助手对话中同意或拒绝）`, 'warn'); } catch (e) { /* ignore */ }
+  }
+  agentSetStatus(`等待你的同意：${entry.title}`);
+  return promise;
+}
+
+function agentResolveApproval(entry, approved) {
+  if (!entry || entry.kind !== 'approval' || entry.status !== 'pending') return;
+  const waiter = agentApprovalWaiters.get(entry.id);
+  if (waiter) {
+    waiter.finish(approved ? 'approved' : 'rejected');
+  } else {
+    entry.status = approved ? 'approved' : 'rejected';
+    entry.resolvedAt = Date.now();
+    agentSyncApprovalEntry(entry);
+    agentScheduleSave();
+  }
+  if (agentState.busy) agentSetStatus(approved ? '已同意，继续执行…' : '已拒绝，继续…');
+}
+
 function agentUpdateStatusText() {
   if (agentState.busy) return;
   const node = $('#agentStatus');
@@ -785,6 +864,16 @@ function agentSerializeEntry(entry) {
     if (entry.error) out.error = entry.error;
     if (entry.validation) out.validation = entry.validation;
     if (entry.focusNode) out.focusNode = entry.focusNode;
+  } else if (entry.kind === 'approval') {
+    out.id = entry.id || '';
+    out.title = entry.title || '';
+    out.detail = entry.detail || '';
+    out.detailLabel = entry.detailLabel || '';
+    out.approveLabel = entry.approveLabel || '';
+    out.rejectLabel = entry.rejectLabel || '';
+    out.status = entry.status || 'pending';
+    out.createdAt = Number(entry.createdAt) || 0;
+    out.resolvedAt = Number(entry.resolvedAt) || 0;
   }
   return out;
 }
@@ -833,6 +922,7 @@ function agentSaveConversation() {
 }
 
 function agentLoadConversation(key) {
+  agentCancelPendingApprovals();
   let data = null;
   try {
     const raw = localStorage.getItem(key);
@@ -849,7 +939,7 @@ function agentLoadConversation(key) {
   if (data && typeof data === 'object') {
     const entries = Array.isArray(data.entries) ? data.entries : [];
     agentState.entries = entries
-      .filter(e => e && typeof e === 'object' && ['user', 'assistant', 'reasoning', 'tool', 'info', 'error'].includes(e.kind))
+      .filter(e => e && typeof e === 'object' && ['user', 'assistant', 'reasoning', 'tool', 'info', 'error', 'approval'].includes(e.kind))
       .map(e => {
         const out = { ...e };
         if (out.kind === 'reasoning') {
@@ -861,6 +951,12 @@ function agentLoadConversation(key) {
           out.collapsed = !out.userExpanded;
         } else if (out.kind === 'tool') { out.pending = false; out.expanded = false; }
         else if (out.kind === 'assistant') { out.streaming = false; }
+        else if (out.kind === 'approval') {
+          if (out.status !== 'approved' && out.status !== 'rejected') {
+            out.status = 'cancelled';
+            if (!out.resolvedAt) out.resolvedAt = Date.now();
+          }
+        }
         return out;
       })
       .slice(-AGENT_CHAT_MAX_ENTRIES);
@@ -1156,6 +1252,8 @@ function agentPatchEntry(entry) {
     agentSyncReasoning(entry);
   } else if (entry.kind === 'tool') {
     agentSyncToolEntry(entry);
+  } else if (entry.kind === 'approval') {
+    agentSyncApprovalEntry(entry);
   }
 }
 
@@ -1297,6 +1395,7 @@ function agentBuildEntry(entry) {
     return el('div', { class: 'agent-info' }, entry.text);
   }
   if (entry.kind === 'reasoning') return agentBuildReasoningEntry(entry);
+  if (entry.kind === 'approval') return agentBuildApprovalEntry(entry);
   return agentBuildToolEntry(entry);
 }
 
@@ -1354,6 +1453,48 @@ function agentSyncToolEntry(entry) {
     if (entry.expanded) agentFillToolDetail(entry, entry._detail);
     else entry._detail.textContent = '';
   }
+}
+
+function agentBuildApprovalEntry(entry) {
+  entry._statusEl = el('span', { class: 'agent-approval-status' }, agentApprovalStatusLabel(entry.status || 'pending'));
+  entry._approveBtn = el('button', {
+    class: 'btn primary small',
+    type: 'button',
+    on: { click: () => agentResolveApproval(entry, true) },
+  }, entry.approveLabel || '同意');
+  entry._rejectBtn = el('button', {
+    class: 'btn ghost small',
+    type: 'button',
+    on: { click: () => agentResolveApproval(entry, false) },
+  }, entry.rejectLabel || '拒绝');
+  entry._actions = el('div', { class: 'agent-approval-actions' }, entry._approveBtn, entry._rejectBtn);
+  const card = el('div', { class: 'agent-approval' },
+    el('div', { class: 'agent-approval-head' },
+      el('span', { class: 'agent-approval-badge' }, '请求'),
+      el('span', { class: 'agent-approval-title' }, entry.title || '请求'),
+      entry._statusEl),
+    entry.text ? el('div', { class: 'agent-approval-text' }, entry.text) : null,
+  );
+  if (entry.detail) {
+    card.append(el('details', { class: 'agent-approval-details' },
+      el('summary', null, entry.detailLabel || '查看详情'),
+      el('pre', { class: 'agent-approval-pre' }, entry.detail)));
+  }
+  card.append(entry._actions);
+  entry._el = card;
+  agentSyncApprovalEntry(entry);
+  return entry._el;
+}
+
+function agentSyncApprovalEntry(entry) {
+  if (!entry || !entry._el) return;
+  const status = entry.status || 'pending';
+  const pending = status === 'pending';
+  entry._el.className = `agent-approval ${status}`;
+  if (entry._statusEl) entry._statusEl.textContent = agentApprovalStatusLabel(status);
+  if (entry._actions) entry._actions.classList.toggle('hidden', !pending);
+  if (entry._approveBtn) entry._approveBtn.disabled = !pending;
+  if (entry._rejectBtn) entry._rejectBtn.disabled = !pending;
 }
 
 function agentBuildToolEntry(entry) {
@@ -3297,6 +3438,7 @@ async function agentSend() {
       agentPush({ kind: 'error', text: `出错了：${err && err.message ? err.message : err}` });
     }
   } finally {
+    agentCancelPendingApprovals();
     agentState.busy = false;
     agentState.abort = null;
     agentUpdateBusyUI();
@@ -3313,11 +3455,13 @@ function agentStop() {
   if (controller) {
     try { controller.abort(); } catch (e) { /* ignore */ }
   }
+  agentCancelPendingApprovals();
   agentPush({ kind: 'info', text: '已停止本次请求。已经应用的修改保留在脚本里，可以用 Ctrl+Z 撤回。' });
 }
 
 function agentClearConversation() {
   if (agentState.busy) return;
+  agentCancelPendingApprovals();
   agentState.entries = [];
   agentState.apiMessages = [];
   agentState.histories = {};

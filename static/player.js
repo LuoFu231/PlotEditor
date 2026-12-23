@@ -16,7 +16,7 @@ const releaseScript = release.script || {
   music: { tracks: [], default_track: 0 },
   achievements: { achievements: [] },
 };
-const releaseFeatures = release.features || { items: true, music: true, achievements: true, minigames: true };
+const releaseFeatures = Object.assign({ items: true, music: true, achievements: true, minigames: true, pinyin: false }, release.features || {});
 const releaseGames = Array.isArray(release.games) ? release.games.filter(g => g && g.id) : [];
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -228,8 +228,10 @@ function buildResultVariables(game, sgmArgs, result) {
     const argWinVar = normalizeResultVarName(expandTemplate(game.argWinVar, argVars));
     if (argWinVar) vars[argWinVar] = win;
   }
-  if (game.scoreVar && result && result.score !== undefined && result.score !== null && result.score !== '') {
-    const scoreVar = normalizeResultVarName(expandTemplate(game.scoreVar, argVars));
+  if (result && result.score !== undefined && result.score !== null && result.score !== '') {
+    const scoreVar = normalizeResultVarName(game.scoreVar
+      ? expandTemplate(game.scoreVar, argVars)
+      : `minigame_${keyVar}_score`);
     if (scoreVar) vars[scoreVar] = result.score;
   }
   for (const [rawKey, path] of Object.entries(game.variables || {})) {
@@ -625,7 +627,7 @@ let releaseStarted = false;
 
 window.PlotKernel = {
   emitSync(name) {
-    if (name === 'play/closed') {
+    if (name === 'play/closed' || name === 'play/close') {
       cancelReleaseMinigame('play_closed');
       setTimeout(() => {
         if (!state.play) showReleaseCover();
