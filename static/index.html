@@ -8,7 +8,7 @@
   <meta http-equiv="Expires" content="0">
   <title>PlotEditor · 剧情编辑器</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="static/style.css?v=20261225-0004">
+  <link rel="stylesheet" href="static/style.css?v=20261226-0007">
 </head>
 <body>
   <header id="topbar">
@@ -115,22 +115,54 @@
         <div class="tree-tools">
           <button id="btnAddNode" class="btn small ghost icon-btn" title="在视图中心新增节点">＋</button>
           <button id="btnFit" class="btn small ghost" title="适应全部可见节点">适应</button>
-          <button id="btnExpandCollapsed" class="btn small ghost" title="展开全部折叠节点" disabled>展开折叠</button>
           <span class="zoom-tools">
             <button id="btnZoomOut" class="btn small ghost icon-btn" title="缩小">−</button>
             <span class="zoom-label" id="zoomLabel">100%</span>
             <button id="btnZoomIn" class="btn small ghost icon-btn" title="放大">＋</button>
           </span>
           <span class="vs-toolbar__sep" aria-hidden="true"></span>
-          <button id="btnFind" class="btn small ghost" title="搜索节点 (Ctrl+K)">搜索</button>
-          <button id="btnLayout" class="btn small ghost" title="自动整理布局">整理</button>
-          <button id="btnClearLayout" class="btn small ghost" title="清除节点位置并重新布局">清除位置</button>
+          <button id="btnFilter" class="btn small ghost" title="筛选节点（仅显示匹配条件的节点）">筛选</button>
+          <span class="vs-toolbar__sep" aria-hidden="true"></span>
           <label class="tree-check" title="自动布局未定位节点"><input type="checkbox" id="chkAutoLayout" checked>自动布局</label>
           <label class="tree-check" title="显示小地图"><input type="checkbox" id="chkMinimap" checked>小地图</label>
         </div>
         <canvas id="minimap" title="小地图（点击可跳转）"></canvas>
+        <div id="filterPanel" class="filter-panel hidden">
+          <div class="filter-row">
+            <input id="filterInput" type="text" placeholder="按 id / 正文 / TO-DO / 选项筛选…" autocomplete="off" data-native-undo>
+          </div>
+          <div class="filter-row">
+            <select id="filterType" title="节点类型">
+              <option value="all">全部类型</option>
+              <option value="todo">有 TO-DO</option>
+              <option value="random">有随机正文</option>
+              <option value="choices">有选项</option>
+              <option value="ending">结局节点</option>
+              <option value="issue">有问题</option>
+            </select>
+            <select id="filterIssue" title="问题级别">
+              <option value="all">全部问题</option>
+              <option value="error">有错误</option>
+              <option value="warning">有警告</option>
+            </select>
+          </div>
+          <div class="filter-row filter-foot">
+            <span id="filterMeta" class="muted small">共 0 个节点</span>
+            <span class="spacer"></span>
+            <button id="btnFilterClear" class="btn small ghost" type="button" disabled>清除筛选</button>
+          </div>
+        </div>
         <div id="findBox" class="find-box hidden">
-          <input id="findInput" type="text" placeholder="搜索节点 id / 正文 / 选项…" autocomplete="off" data-native-undo>
+          <div class="find-row">
+            <input id="findInput" type="text" placeholder="搜索节点 id / 正文 / 选项…" autocomplete="off" data-native-undo>
+            <button id="btnFindClose" class="btn small ghost" type="button" title="关闭 (Esc)">✕</button>
+          </div>
+          <div class="find-row find-replace-row">
+            <input id="replaceInput" type="text" placeholder="替换为…" autocomplete="off" data-native-undo>
+            <button id="btnReplaceOne" class="btn small" type="button" title="替换选中节点中的第一处">替换</button>
+            <button id="btnReplaceAll" class="btn small primary" type="button" title="替换全部节点（Enter）">全部替换</button>
+          </div>
+          <div id="findReplaceInfo" class="find-info muted small"></div>
           <div id="findResults" class="find-results"></div>
         </div>
         </div>
@@ -469,15 +501,16 @@
     </div>
   </div>
 
-  <script src="static/app.js?v=20261225-0004"></script>
+  <script src="static/app.js?v=20261226-0009"></script>
   <script src="static/updater.js?v=20261224-0001"></script>
   <script src="static/agent_mcp.js?v=20261224-0001"></script>
-  <script src="static/agent.js?v=20261225-0001"></script>
+  <script src="static/agent.js?v=20261226-0008"></script>
   <script src="static/plugin_core.js?v=20261225-0004"></script>
   <script src="static/plugin_builtin.js?v=20261225-0004"></script>
-  <script src="static/play.js?v=20261225-0004"></script>
+  <script src="static/play.js?v=20261226-0008"></script>
   <script src="static/plugin_minigames.js?v=20261225-0005"></script>
   <script src="static/plugin_features.js?v=20261225-0003"></script>
+  <script src="static/plugin_todo.js?v=20261226-0002"></script>
   <script src="static/publish.js?v=20261225-0002"></script>
 </body>
 </html>

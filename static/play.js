@@ -434,12 +434,21 @@ function playEvalAtom(raw, ctx) {
   if (!cmp) {
     const negate = text.startsWith('!');
     const key = text.replace(/^!\s*/, '').trim();
+    if (key === 'random_text') {
+      if (ctx.randomText == null) return false;
+      const truthy = Boolean(ctx.randomText);
+      return negate ? !truthy : truthy;
+    }
     const value = Object.prototype.hasOwnProperty.call(ctx.vars, key) ? ctx.vars[key] : false;
     const truthy = typeof value === 'boolean' ? value : typeof value === 'number' ? value !== 0 : Boolean(value);
     return negate ? !truthy : truthy;
   }
   const [, key, op, rightRaw] = cmp;
   const right = playParseLiteral(rightRaw);
+  if (key === 'random_text') {
+    if (ctx.randomText == null) return false;
+    return playCompare(ctx.randomText, right, op);
+  }
   const left = Object.prototype.hasOwnProperty.call(ctx.vars, key) ? ctx.vars[key] : playDefaultFor(right);
   return playCompare(left, right, op);
 }
@@ -682,7 +691,12 @@ function playProcessText(textArr, ctx, opts = {}) {
         const code = codeCursor < codeTokens.length ? String(codeTokens[codeCursor] ?? '') : '';
         codeCursor += 1;
         let text = rawToken;
-        if (rawToken === 'parameter') {
+        const parVar = parDirectiveVarName(rawToken);
+        if (parVar !== null) {
+          // #(par,变量名)：显示时整块换成这个变量的当前值
+          const value = ctx.vars[parVar];
+          text = value === undefined || value === null ? '' : String(value);
+        } else if (rawToken === 'parameter') {
           const value = parameterName ? ctx.vars[parameterName] : '';
           text = value === undefined || value === null ? '' : String(value);
         }
@@ -1255,6 +1269,7 @@ function playEnterNode(nodeId) {
     events: [],
   };
 
+  play.ctx.randomText = null;
   step.applied_effects = playApplyEffects(node.effects, play.ctx);
 
   let randomText = null;
@@ -1264,9 +1279,26 @@ function playEnterNode(nodeId) {
     .filter(({ rt }) => rt && typeof rt === 'object' && Array.isArray(rt.text)
       && (!rt.condition || !String(rt.condition).trim() || playEvalCondition(rt.condition, play.ctx)));
   if (availableRandoms.length) {
-    const picked = availableRandoms[Math.floor(Math.random() * availableRandoms.length)];
+    const weights = availableRandoms.map(({ rt }) => (
+      typeof rt.weight === 'number'
+        ? (Number.isFinite(rt.weight) && rt.weight > 0 ? rt.weight : 0)
+        : 1
+    ));
+    const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+    let picked;
+    if (totalWeight > 0) {
+      let roll = Math.random() * totalWeight;
+      picked = availableRandoms[availableRandoms.length - 1];
+      for (let i = 0; i < availableRandoms.length; i++) {
+        roll -= weights[i];
+        if (roll < 0) { picked = availableRandoms[i]; break; }
+      }
+    } else {
+      picked = availableRandoms[Math.floor(Math.random() * availableRandoms.length)];
+    }
     randomText = { index: picked.index, condition: picked.rt.condition || '', text: picked.rt.text };
     step.random_text = { index: picked.index, condition: picked.rt.condition || '' };
+    play.ctx.randomText = picked.index + 1;
   }
 
   const style = { fg: null, bg: null, align: null, stc: null, sts: null };
@@ -1832,6 +1864,7 @@ function playBegin(script, meta, startId) {
       achievements: [],
       music: musicDefault,
       script,
+      randomText: null,
     },
     steps: [],
     visited: [],

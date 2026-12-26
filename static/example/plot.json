@@ -67,11 +67,10 @@
       ]
     },
     "shop": {
-      "parameter": "shop_name",
       "text": [
         "#(msc,1) '",
         "",
-        "你'推开'了'parameter'的'门'，'旧'纸张'的'气味'扑面而来'。",
+        "你'推开'了'#(par,shop_name)'的'门'，'旧'纸张'的'气味'扑面而来'。",
         "ni'tuikai'le''de'men'，'jiu'zhizhang'de'qiwei'pumianerlai'。",
         "“'随便'看看'吧'。'”'老板'头'也'不'抬'。",
         "“'suibian'kankan'ba'。'”'laoban'tou'ye'bu'tai'。",
@@ -143,11 +142,10 @@
       ]
     },
     "platform": {
-      "parameter": "destination",
       "text": [
         "#(stl,m) '",
         "",
-        "列车'缓缓'进站'，'广播'里念出'了'parameter'。",
+        "列车'缓缓'进站'，'广播'里念出'了'#(par,destination)'。",
         "lieche'huanhuan'jinzhan'，'guangbo'linianchu'le''。",
         "“'请'带'好'随身'物品'。'”",
         "“'qing'dai'hao'suishen'wupin'。'”"

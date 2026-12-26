@@ -9,9 +9,12 @@ from __future__ import annotations
 import json
 import re
 
-DIRECTIVE_RE = re.compile(r"([#@]\([^)]*\))( ?)")
+DIRECTIVE_RE = re.compile(r"([#@]\((?!\s*par\s*,)[^)]*\))( ?)")
 CHINESE_RE = re.compile(r"[\u4e00-\u9fff]+")
 PARAM_MARK = "\u00a7"  # § 不属中文/空白，会被 tokenize_plain 切成单独一块
+# #(par,变量名)：正文里的变量占位块，自成一块（占一格拼音、拼音留空）
+PAR_DIRECTIVE_RE = re.compile(r"[#@]\(\s*par\s*,[^)]*\)")
+PAR_MARK_BASE = 0xE000  # 私用区字符：每个 #(par,…) 换成一个单字符，tokenize_plain 会切成单独一块
 
 _JIEBA_READY = False
 
@@ -144,6 +147,18 @@ def text_part_tokens(raw_part: str) -> list[str]:
     return tokens
 
 
+def mask_par_directives(text: str) -> tuple[str, dict]:
+    """把 #(par,变量) 换成单个私用区字符，还原表交回；tokenize_plain 会把它切成单独一块。"""
+    table: dict[str, str] = {}
+
+    def repl(m):
+        ch = chr(PAR_MARK_BASE + len(table))
+        table[ch] = m.group(0)
+        return ch
+
+    return PAR_DIRECTIVE_RE.sub(repl, text), table
+
+
 def reflow_line(raw: str) -> dict:
     """重新分词并生成拼音（保留指令本身与指令后的空格）。"""
     out_parts: list[str] = []
@@ -153,7 +168,8 @@ def reflow_line(raw: str) -> dict:
             out_parts.append(part["raw"])
             continue
         original = part["raw"]
-        protected = re.sub(r"(^|')parameter(?='|$)", lambda m: m.group(1) + PARAM_MARK, original)
+        masked, par_table = mask_par_directives(original)
+        protected = re.sub(r"(^|')parameter(?='|$)", lambda m: m.group(1) + PARAM_MARK, masked)
         clean = re.sub(r"\s*" + PARAM_MARK + r"\s*", PARAM_MARK, protected.replace("'", ""))
         if not clean.strip():
             # 「#(sts,0) '」这种只有指令和空引号的行：原样保留
@@ -167,6 +183,10 @@ def reflow_line(raw: str) -> dict:
             if PARAM_MARK in tok:
                 raw_tokens[k] = tok.replace(PARAM_MARK, "parameter")
                 py_tokens[k] = ""
+            for ch, directive in par_table.items():
+                if ch in tok:
+                    raw_tokens[k] = tok.replace(ch, directive)
+                    py_tokens[k] = ""
         rebuilt = "'".join(raw_tokens)
         if protected.rstrip().endswith("'") and protected.strip() != "'":
             rebuilt += "'"
@@ -183,7 +203,11 @@ def generate_code(raw: str) -> dict:
         if part["type"] == "dir":
             continue
         for token in text_part_tokens(part["raw"]):
-            pinyins.append("" if token.strip() == "parameter" else token_pinyin(token))
+            stripped = token.strip()
+            if stripped == "parameter" or PAR_DIRECTIVE_RE.fullmatch(stripped):
+                pinyins.append("")
+            else:
+                pinyins.append(token_pinyin(token))
     while pinyins and pinyins[-1] == "":
         pinyins.pop()
     return {"raw": raw, "code": "'".join(pinyins)}

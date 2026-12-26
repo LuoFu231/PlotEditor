@@ -42,9 +42,10 @@ ITEM_TYPES = ["物品", "文档", "卡牌盒", "消耗品"]
 EFFECT_OPS = ["set", "add", "sub", "toggle", "get"]
 COND_OPS = ["==", "!=", ">=", "<=", ">", "<"]
 VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+PAR_DIRECTIVE_RE = re.compile(r"[#@]\(\s*par\s*,\s*([^)]*)\)")
 KNOWN_DIRECTIVES = {
     "fcl", "bcl", "stc", "sts", "stl", "cls", "sgm",
-    "doc", "get", "msc", "ach",
+    "doc", "get", "msc", "ach", "par",
 }
 SENTENCE_ENDERS = set("。！？!?…；;｡")
 SENTENCE_CLOSERS = set("”’」』）)】》\"'…")
@@ -211,14 +212,6 @@ def strip_directives(raw: str) -> str:
     return re.sub(r"[#@]\([^)]*\)\s?", "", str(raw or ""))
 
 
-def quote_parameter_tokens(line: str) -> str:
-    return re.sub(
-        r"(^|[^A-Za-z0-9_])parameter(?![A-Za-z0-9_])",
-        lambda m: f"{m.group(1)}'parameter'",
-        str(line or ""),
-    )
-
-
 def is_directive_only_line(line: str) -> bool:
     s = str(line or "")
     return bool(re.search(r"[#@]\(", s)) and not strip_directives(s).strip()
@@ -310,7 +303,7 @@ def text_to_pairs(text: Any) -> list[str]:
         if is_directive_only_line(line):
             pairs.extend([line + "'", ""])
             continue
-        raw = quote_parameter_tokens(line)
+        raw = line
         try:
             result = pe.reflow_line(raw)
             pairs.extend([str(result.get("raw", raw)), str(result.get("code", ""))])
@@ -595,6 +588,11 @@ def normalize_random_texts(raw_list: Any, items_data: dict) -> list[dict]:
         cond = raw.get("condition")
         if cond is not None and str(cond).strip():
             entry["condition"] = _check_condition(cond, f"random_texts[{i}]", items_data)
+        weight = raw.get("weight")
+        if weight is not None and weight != "":
+            if isinstance(weight, bool) or not is_number(weight) or weight < 0:
+                raise ToolError(f"random_texts[{i}].weight 必须是非负数字")
+            entry["weight"] = weight
         out.append(entry)
     return out
 
@@ -610,10 +608,7 @@ def prepare_node_fields(args: dict, existing: dict | None, items_data: dict) -> 
     if "random_texts" in args:
         fields["random_texts"] = normalize_random_texts(args.get("random_texts"), items_data)
     if "parameter" in args:
-        parameter = str(args.get("parameter") if args.get("parameter") is not None else "").strip()
-        if parameter and not VAR_NAME_RE.fullmatch(parameter):
-            raise ToolError("parameter 变量名不合法：只能包含字母、数字、下划线，且不能以数字开头")
-        fields["parameter"] = parameter
+        raise ToolError("parameter 字段已移除：变量占位改为在 text 里写 #(par,变量名)，并在 effects 里给同名变量赋值")
     if "hide_bar" in args:
         fields["hide_bar"] = False if args.get("hide_bar") is None else bool(args.get("hide_bar"))
     return fields
@@ -714,19 +709,32 @@ def analyze_variables(data: dict, var_meta: dict | None = None) -> dict:
                     add_condition(rt.get("condition"), f"random_texts[{ri}].condition", {
                         "section": "random", "rtIndex": ri, "field": "condition",
                     })
-        parameter = node.get("parameter")
-        if isinstance(parameter, str) and parameter:
-            v = ensure(parameter)
-            v["reads"].append({
-                "nodeId": nid,
-                "where": "parameter",
-                "detail": f"parameter = {parameter}",
-                "section": "basic",
-                "field": "parameter",
-            })
-            info = var_meta.get(parameter)
-            if isinstance(info, dict) and info.get("type"):
-                v["types"].add(str(info["type"]))
+        def add_par_directives(texts: list[str], where_prefix: str, extra: dict) -> None:
+            for raw_text in texts:
+                for pm in PAR_DIRECTIVE_RE.finditer(raw_text):
+                    pname = pm.group(1).strip()
+                    if not pname:
+                        continue
+                    v = ensure(pname)
+                    v["reads"].append({
+                        "nodeId": nid,
+                        "where": f"{where_prefix} {pm.group(0)}",
+                        "detail": pm.group(0),
+                        **extra,
+                    })
+                    info = var_meta.get(pname)
+                    if isinstance(info, dict) and info.get("type"):
+                        v["types"].add(str(info["type"]))
+
+        node_text = node.get("text")
+        if isinstance(node_text, list):
+            add_par_directives([str(x) for x in node_text], "text", {"section": "text", "field": "raw"})
+        if isinstance(rts, list):
+            for ri, rt in enumerate(rts):
+                if isinstance(rt, dict) and isinstance(rt.get("text"), list):
+                    add_par_directives([str(x) for x in rt["text"]], f"random_texts[{ri}].text", {
+                        "section": "random", "rtIndex": ri, "field": "raw",
+                    })
 
     all_names = set(by_name.keys())
     for nid, node in nodes.items():
@@ -767,7 +775,7 @@ def directive_errors(raw: str, items_ids: set[str], music_ids: set[int], ach_ids
         next_idx = m.end()
         next_ch = raw[next_idx] if next_idx < len(raw) else ""
         trailing_marker = next_ch == "'" and next_idx == len(raw) - 1
-        if next_ch and not trailing_marker and not next_ch.isspace():
+        if name != "par" and next_ch and not trailing_marker and not next_ch.isspace():
             out.append({"severity": "warning", "message": f'指令 {full} 后面缺少空格（建议写成 "{full} "，否则会与后文连在一起）'})
         args = parts[1:]
 
@@ -807,6 +815,9 @@ def directive_errors(raw: str, items_ids: set[str], music_ids: set[int], ach_ids
                 out.append({"severity": "warning", "message": f"指令 {full} 需要一个成就编号，如 #(ach,first_ending)"})
             elif args[0] not in ach_ids:
                 out.append({"severity": "warning", "message": f"指令 {full} 引用了 achievements.json 中不存在的成就编号"})
+        elif name == "par":
+            if len(args) != 1 or not VAR_NAME_RE.fullmatch(args[0]):
+                out.append({"severity": "warning", "message": f"指令 {full} 需要一个变量名，如 #(par,变量名)（变量名只能包含字母、数字、下划线，且不能以数字开头）"})
     without_valid = re.sub(r"[#@]\([^)]*\)", "", raw)
     if re.search(r"[#@]\([^)]*$", without_valid):
         out.append({"severity": "error", "message": '指令括号没有闭合（缺少右括号 ")"）'})
@@ -881,26 +892,23 @@ def validate_all(data: dict, items_data: dict, music_data: dict, ach_data: dict,
             push("error", node_id, "node", "节点数据不是对象，游戏读取时会崩。")
             continue
         node = node_raw
-        parameter = node.get("parameter", _MISSING)
-        if parameter is not _MISSING and not isinstance(parameter, str):
-            push("warning", node_id, "basic", "变量占位（parameter）必须是字符串；游戏会忽略非字符串值。", field="parameter")
-        elif isinstance(parameter, str) and parameter.strip():
-            if not VAR_NAME_RE.fullmatch(parameter):
-                push("error", node_id, "basic", f"变量占位引用的变量名「{parameter}」不合法：只能包含字母、数字、下划线，且不能以数字开头。", field="parameter")
-            texts: list[str] = []
-            if isinstance(node.get("text"), list):
-                texts.extend(str(x) for x in node["text"])
-            rts = node.get("random_texts")
-            if isinstance(rts, list):
-                for rt in rts:
-                    if isinstance(rt, dict) and isinstance(rt.get("text"), list):
-                        texts.extend(str(x) for x in rt["text"])
-            has_token = any("parameter" in s.split("'") for s in texts)
-            if not has_token:
-                push("warning", node_id, "basic", f'设置了变量占位="{parameter}"，但没有任何段落包含变量占位令牌。', field="parameter")
-            p_info = all_vars.get(parameter)
-            if p_info and not p_info["writes"]:
-                push("warning", node_id, "basic", f"变量占位引用的变量 {parameter} 没有被任何 effects 赋值。", field="parameter")
+        par_texts: list[str] = []
+        if isinstance(node.get("text"), list):
+            par_texts.extend(str(x) for x in node["text"])
+        par_rts = node.get("random_texts")
+        if isinstance(par_rts, list):
+            for rt in par_rts:
+                if isinstance(rt, dict) and isinstance(rt.get("text"), list):
+                    par_texts.extend(str(x) for x in rt["text"])
+        for par_text in par_texts:
+            for pm in PAR_DIRECTIVE_RE.finditer(par_text):
+                pname = pm.group(1).strip()
+                if not VAR_NAME_RE.fullmatch(pname):
+                    push("error", node_id, "text", f"变量占位指令 {pm.group(0)} 的变量名「{pname}」不合法：只能包含字母、数字、下划线，且不能以数字开头。", field="raw")
+                    continue
+                p_info = all_vars.get(pname)
+                if p_info and not p_info["writes"] and pname != "random_text":
+                    push("warning", node_id, "text", f"变量占位指令 {pm.group(0)} 引用的变量 {pname} 没有被任何 effects 赋值。", field="raw")
         hide_bar = node.get("hide_bar", _MISSING)
         if hide_bar is not _MISSING and not isinstance(hide_bar, bool):
             push("warning", node_id, "basic", "hide_bar 必须是 true / false。", field="hideBar")
@@ -918,6 +926,12 @@ def validate_all(data: dict, items_data: dict, music_data: dict, ach_data: dict,
                         continue
                     check_text_array(rt.get("text", _MISSING), node_id, f"random_texts[{ri}].text", "random", rtIndex=ri)
                     check_condition(rt.get("condition"), node_id, f"random_texts[{ri}]", "random", rtIndex=ri, field="condition")
+                    if isinstance(rt.get("condition"), str) and re.search(r"\brandom_text\b", rt["condition"]):
+                        push("warning", node_id, "random", f"random_texts[{ri}].condition 里的 random_text 在这一步还没抽定，条件永远不成立。", rtIndex=ri, field="condition")
+                    if "weight" in rt:
+                        weight = rt.get("weight")
+                        if isinstance(weight, bool) or not is_number(weight) or weight < 0:
+                            push("error", node_id, "random", f"random_texts[{ri}].weight 必须是非负数字。", rtIndex=ri, field="weight")
 
         choices = node.get("choices", _MISSING)
         if choices is not _MISSING:
@@ -938,6 +952,17 @@ def validate_all(data: dict, items_data: dict, music_data: dict, ach_data: dict,
                     check_condition(c.get("condition"), node_id, f"choices[{ci}]", "choices", choiceIndex=ci, field="condition")
                     if "condition" in c and not isinstance(c["condition"], str):
                         push("error", node_id, "choices", f"choices[{ci}].condition 必须是字符串。", choiceIndex=ci, field="condition")
+                    cond_text = c.get("condition") if isinstance(c.get("condition"), str) else ""
+                    if re.search(r"\brandom_text\b", cond_text):
+                        rt_count = len(rts) if isinstance(rts, list) else 0
+                        if rt_count == 0:
+                            push("warning", node_id, "choices", f"choices[{ci}].condition 使用了 random_text，但这一节没有随机正文，条件永远不成立。", choiceIndex=ci, field="condition")
+                        else:
+                            for m in re.finditer(r"\brandom_text\s*(==|!=|>=|<=|>|<)\s*(-?\d+)", cond_text):
+                                num = int(m.group(2))
+                                if num < 1 or num > rt_count:
+                                    push("warning", node_id, "choices", f"choices[{ci}].condition 里的 random_text 序号 {num} 超出范围（这一节有 {rt_count} 条随机正文，序号从 1 开始）。", choiceIndex=ci, field="condition")
+                                    break
 
         effects = node.get("effects", _MISSING)
         if effects is not _MISSING:
@@ -989,10 +1014,10 @@ def validate_all(data: dict, items_data: dict, music_data: dict, ach_data: dict,
         return out
 
     for v in all_vars.values():
-        if v["reads"] and not v["writes"]:
+        if v["reads"] and not v["writes"] and v["name"] != "random_text":
             first = v["reads"][0]
             push("warning", first["nodeId"], first.get("section") or "basic",
-                 f"变量 {v['name']} 只在条件/parameter 中被读取，从未被任何 effects 赋值，运行期会取默认值 / 条件不成立。",
+                 f"变量 {v['name']} 只在条件 / #(par,变量名) 中被读取，从未被任何 effects 赋值，运行期会取默认值 / 条件不成立。",
                  **ref_extra(first))
         if len(v["types"]) > 1:
             first = v["writes"][0] if v["writes"] else (v["reads"][0] if v["reads"] else None)
@@ -1436,8 +1461,6 @@ def tool_get_script(args: dict) -> dict:
         if not isinstance(node, dict):
             continue
         out: dict[str, Any] = {"text": combined_raw_text(node.get("text"))}
-        if node.get("parameter"):
-            out["parameter"] = node["parameter"]
         if node.get("hide_bar"):
             out["hide_bar"] = True
         rts = node.get("random_texts")
@@ -1447,6 +1470,8 @@ def tool_get_script(args: dict) -> dict:
                 entry: dict[str, Any] = {"text": combined_raw_text(rt.get("text") if isinstance(rt, dict) else None)}
                 if isinstance(rt, dict) and rt.get("condition"):
                     entry["condition"] = rt["condition"]
+                if isinstance(rt, dict) and rt.get("weight") is not None:
+                    entry["weight"] = rt["weight"]
                 rt_out.append(entry)
             out["random_texts"] = rt_out
         choices = node.get("choices")
@@ -1581,8 +1606,6 @@ def tool_create_node(args: dict) -> dict:
         raise ToolError(f"节点「{node_id}」已存在；请用 update_node 修改它，或换一个 id")
     fields = prepare_node_fields(args, None, items_data)
     node: dict[str, Any] = {"text": fields.get("text") or ["", ""]}
-    if fields.get("parameter"):
-        node["parameter"] = fields["parameter"]
     if fields.get("hide_bar") is True:
         node["hide_bar"] = True
     if "random_texts" in fields:
@@ -1643,13 +1666,6 @@ def tool_update_node(args: dict) -> dict:
     if "random_texts" in fields:
         node["random_texts"] = fields["random_texts"]
         changed.append("随机正文")
-    if "parameter" in fields:
-        if fields["parameter"]:
-            node["parameter"] = fields["parameter"]
-            changed.append("parameter")
-        elif "parameter" in node:
-            del node["parameter"]
-            changed.append("清除 parameter")
     if "hide_bar" in fields:
         if fields["hide_bar"] is True:
             node["hide_bar"] = True
@@ -1661,7 +1677,7 @@ def tool_update_node(args: dict) -> dict:
         data["start_node"] = node_id
         changed.append("设为起点")
     if not changed:
-        raise ToolError("没有提供任何要修改的字段（text / choices / effects / random_texts / parameter / hide_bar / set_start）")
+        raise ToolError("没有提供任何要修改的字段（text / choices / effects / random_texts / hide_bar / set_start）")
     pe.write_plot(pe.PLOT_PATH, data)
     _touch()
     result: dict[str, Any] = {
@@ -1767,7 +1783,7 @@ def tool_update_variable(args: dict) -> dict:
     var_meta = _read_var_meta()
     analyze = analyze_variables(data, var_meta)
     if name not in analyze["byName"]:
-        raise ToolError(f"变量「{name}」尚未在节点条件 / 效果 / parameter 中使用，变量管理里还看不到它；请先创建引用它的节点或效果")
+        raise ToolError(f"变量「{name}」尚未在节点条件 / 效果 / #(par,变量名) 中使用，变量管理里还看不到它；请先创建引用它的节点或效果")
     changed: list[str] = []
     next_meta: dict[str, Any] = {}
     existing = var_meta.get(name)
@@ -2153,7 +2169,7 @@ CHOICE_SCHEMA = {
     "properties": {
         "text": {"type": "string", "description": "选项文字；留空且 to_id 非空 = 自动出口（有正文时显示「继续」，没有正文时自动跳转）"},
         "to_id": {"type": "string", "description": "跳转到的节点 id；留空 = 占位空行（不显示）"},
-        "condition": {"type": "string", "description": "可选，显示条件。语法：变量 比较符 值（如 coins >= 2、flag == false、name == \"阿明\"），或 has_item(道具id) / !has_item(道具id)，可用 && || 与括号；不支持 !flag 这种写法"},
+        "condition": {"type": "string", "description": "可选，显示条件。语法：变量 比较符 值（如 coins >= 2、flag == false、name == \"阿明\"），或 has_item(道具id) / !has_item(道具id)，可用 && || 与括号；不支持 !flag 这种写法。有随机正文的节点可以用内置变量 random_text（如 random_text == 2，只有抽中第 2 条随机正文时才显示这个选项）"},
     },
     "required": ["text", "to_id"],
 }
@@ -2173,7 +2189,8 @@ RANDOM_SCHEMA = {
     "type": "object",
     "properties": {
         "text": {"type": "string", "description": "随机正文（纯文本，多行用换行分隔；可包含指令）。满足条件（或无条件）的候选随机抽一条，追加在主正文 text 后面播放"},
-        "condition": {"type": "string", "description": "可选，满足条件时才会抽到这段（语法同选项 condition）"},
+        "condition": {"type": "string", "description": "可选，满足条件时才会抽到这段（语法同选项 condition；抽选之前判断，不能用 random_text）"},
+        "weight": {"type": "number", "description": "可选，抽选权重（默认 1；概率 = 权重 ÷ 所有符合条件候选的权重之和；0 = 不会被抽到）"},
     },
     "required": ["text"],
 }
@@ -2231,7 +2248,7 @@ TOOL_DEFS = [
     },
     {
         "name": "get_script",
-        "description": "读取当前脚本：节点正文（纯文本）、parameter、hide_bar、随机正文、选项、效果、node_ids、节点布局、变量列表、当前校验问题，以及道具、成就、音乐。编辑前或不确定现状时先调用；脚本很大时可用 node_ids 只读指定节点。",
+        "description": "读取当前脚本：节点正文（纯文本，变量占位写作 #(par,变量名)）、hide_bar、随机正文、选项、效果、node_ids、节点布局、变量列表、当前校验问题，以及道具、成就、音乐。编辑前或不确定现状时先调用；脚本很大时可用 node_ids 只读指定节点。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2244,16 +2261,15 @@ TOOL_DEFS = [
     },
     {
         "name": "create_node",
-        "description": "创建新的剧情节点。正文会自动切句、分词并生成拼音；choices 可以指向稍后才创建的节点（返回的 missing_targets 会列出还没建的节点 id）。正文里可写指令： #(fcl,r,g,b) 文字色、#(bcl,r,g,b) 背景色、#(stc,毫秒) 逐字速度、#(sts,毫秒) 句间停顿、#(stl,l|m|r) 对齐、#(cls) 清屏、#(doc,b|e) 文档显示、#(get,道具id) 获得道具、#(ach,成就id) 解锁成就、#(msc,曲目编号) 切换音乐（0=停止）、#(sgm,小游戏id,参数…) 进入玩家自定义 HTML 小游戏（仅在玩家已创建对应 id 时使用）；指令后面接正文时要加一个空格。",
+        "description": "创建新的剧情节点。正文会自动切句、分词并生成拼音；choices 可以指向稍后才创建的节点（返回的 missing_targets 会列出还没建的节点 id）。正文里可写指令： #(fcl,r,g,b) 文字色、#(bcl,r,g,b) 背景色、#(stc,毫秒) 逐字速度、#(sts,毫秒) 句间停顿、#(stl,l|m|r) 对齐、#(cls) 清屏、#(par,变量名) 变量占位（显示时整块换成这个变量的当前值）、#(doc,b|e) 文档显示、#(get,道具id) 获得道具、#(ach,成就id) 解锁成就、#(msc,曲目编号) 切换音乐（0=停止）、#(sgm,小游戏id,参数…) 进入玩家自定义 HTML 小游戏（仅在玩家已创建对应 id 时使用）；指令后面接正文时要加一个空格。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {"type": "string", "description": "节点 id，建议英文小写字母/数字/下划线，如 station_start；省略则自动生成"},
-                "text": {"type": "string", "description": "节点正文（纯文本，不要写拼音或单引号分词；可包含指令，如 #(bcl,8,8,8)、#(msc,1)、#(doc,b)；指令后面接正文时要加一个空格）"},
+                "text": {"type": "string", "description": "节点正文（纯文本，不要写拼音或单引号分词；可包含指令，如 #(bcl,8,8,8)、#(msc,1)、#(par,变量名)；指令后面接正文时要加一个空格）"},
                 "choices": {"type": "array", "items": CHOICE_SCHEMA, "description": "选项列表；没有可用出口的节点会被当作结局"},
                 "effects": {"type": "array", "items": EFFECT_SCHEMA, "description": "进入该节点时执行的效果"},
                 "random_texts": {"type": "array", "items": RANDOM_SCHEMA, "description": "随机正文候选（抽中后追加在主正文后面）"},
-                "parameter": {"type": "string", "description": "可选，节点变量占位（parameter）变量名（只能包含字母、数字、下划线，且不能以数字开头；正文里写单词 parameter 作为占位，并在 effects 里给同名变量赋值）"},
                 "hide_bar": {"type": "boolean", "description": "可选，是否隐藏底栏"},
                 "set_start": {"type": "boolean", "description": "是否设为脚本起点"},
             },
@@ -2270,7 +2286,6 @@ TOOL_DEFS = [
                 "choices": {"type": "array", "items": CHOICE_SCHEMA, "description": "新的选项列表（整体替换；[] 清空）"},
                 "effects": {"type": "array", "items": EFFECT_SCHEMA, "description": "新的效果列表（整体替换；[] 清空）"},
                 "random_texts": {"type": "array", "items": RANDOM_SCHEMA, "description": "新的随机正文列表（整体替换；[] 清空）"},
-                "parameter": {"type": "string", "description": "节点变量占位（parameter）变量名（只能包含字母、数字、下划线，且不能以数字开头）；传空字符串清除"},
                 "hide_bar": {"type": "boolean", "description": "是否隐藏底栏；传 false 清除"},
                 "set_start": {"type": "boolean", "description": "传 true 把该节点设为起点"},
             },
@@ -2310,7 +2325,7 @@ TOOL_DEFS = [
     },
     {
         "name": "update_variable",
-        "description": "更新变量管理里的变量说明与初始值备注（只保存在工作区，不写入 plot.json；initial 只是备注，不参与运行期赋值）。变量必须已经在节点的条件 / 效果 / parameter 中使用；传空字符串清除对应字段。",
+        "description": "更新变量管理里的变量说明与初始值备注（只保存在工作区，不写入 plot.json；initial 只是备注，不参与运行期赋值）。变量必须已经在节点的条件 / 效果 / #(par,变量名) 中使用；传空字符串清除对应字段。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2510,7 +2525,8 @@ MCP_INSTRUCTIONS = "\n".join([
     "- get：发放道具，key 必须是已创建的道具 id（不需要 value）。",
     "- 每条效果可带 condition，满足条件才执行。",
     "",
-    "节点字段：text（主正文）、parameter（变量占位，正文里写单词 parameter 作为占位，并在 effects 里给同名变量赋值，也可以不设置变量）、hide_bar（隐藏底栏）、random_texts（{text, condition?}）、choices（{text, to_id, condition?}）、effects。变量名和变量占位名只能包含字母、数字、下划线，且不能以数字开头。",
+    "节点字段：text（主正文）、hide_bar（隐藏底栏）、random_texts（{text, condition?, weight?}）、choices（{text, to_id, condition?}）、effects。变量占位写在正文里： #(par,变量名)（显示时整块换成这个变量的当前值），并在 effects 里给同名变量赋值。变量名只能包含字母、数字、下划线，且不能以数字开头。",
+    "random_texts 规则：满足条件（或无条件）的候选按 weight（默认 1，0 = 不抽）加权随机抽一条；random_text 是内置变量，值为这一节抽中的随机正文序号（从 1 开始），只能在选项的 condition 里使用（如 random_text == 2）；这一节没抽随机正文时条件不成立。",
     "choices 规则：text 非空 = 玩家可点的按钮；text 留空且 to_id 非空 = 自动出口；to_id 留空 = 占位空行；条件不成立的选项不会出现；如果没有任何可用出口，节点会被当作结局。",
     "",
     "节点 id 用英文小写字母、数字、下划线（如 station_start、bell_1、ending_leave）；道具 / 成就 id 只能用字母、数字、下划线、连字符。",

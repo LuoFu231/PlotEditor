@@ -33,12 +33,52 @@ const PYODIDE_WHEELS = [
 ];
 
 const KNOWN_DIRECTIVES = new Set([
-  'fcl', 'bcl', 'stc', 'sts', 'stl', 'cls', 'sgm', 'doc', 'get', 'msc', 'ach',
+  'fcl', 'bcl', 'stc', 'sts', 'stl', 'cls', 'sgm', 'doc', 'get', 'msc', 'ach', 'par',
 ]);
+// #(par,变量名)：变量占位函数（留一个占位块在正文里，打印前整块换成变量当前值）
+function parDirectiveVarName(raw) {
+  const m = String(raw == null ? '' : raw).match(/^[#@]\(\s*par\s*,([^)]*)\)$/);
+  return m ? m[1].trim() : null;
+}
+function isParDirectiveRaw(raw) {
+  return parDirectiveVarName(raw) !== null;
+}
+function collectParDirectiveVars(texts) {
+  const out = [];
+  const list = Array.isArray(texts) ? texts : [texts];
+  for (const raw of list) {
+    const re = /[#@]\(\s*par\s*,[^)]*\)/g;
+    let m;
+    while ((m = re.exec(String(raw == null ? '' : raw)))) {
+      const name = parDirectiveVarName(m[0]);
+      if (name && !out.includes(name)) out.push(name);
+    }
+  }
+  return out;
+}
+function nodeTextSnippets(node) {
+  const out = [];
+  if (Array.isArray(node.text)) out.push(...node.text.map(String));
+  if (Array.isArray(node.random_texts)) {
+    for (const rt of node.random_texts) if (rt && Array.isArray(rt.text)) out.push(...rt.text.map(String));
+  }
+  return out;
+}
+// 剧情函数（剥走的那种）匹配；#(par,变量) 是正文占位块，不算在内
+function directiveRawMatches(text) {
+  return [...String(text == null ? '' : text).matchAll(/([#@])\(([^)]*)\)/g)];
+}
+function directiveChipList(editor) {
+  if (!editor) return [];
+  return [...editor.querySelectorAll('.dir-chip')].filter(node => !node.dataset.paramToken || node.dataset.paramDirective === '1');
+}
 const VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 function isValidVarName(name) {
   return VAR_NAME_RE.test(String(name == null ? '' : name).trim());
 }
+const BUILTIN_VARS = {
+  random_text: { type: 'int', desc: '当前这一节抽中的随机正文序号（从 1 开始，对应检查器里的「随机正文 1 / 2 / …」）；只在选项的 condition 里有效，这一节没抽随机正文时条件不成立' },
+};
 function isKnownDirective(name) {
   const n = String(name == null ? '' : name).trim();
   if (!n) return false;
@@ -92,6 +132,8 @@ const state = {
   layout: {},
   varMeta: {},
   selectedId: null,
+  selectedIds: new Set(),
+  nodeFilter: { text: '', type: 'all', issue: 'all' },
   view: { x: 60, y: 40, k: 0.9 },
   cardEls: new Map(),
   cardRects: new Map(),
@@ -149,6 +191,9 @@ const state = {
 };
 
 const wholeDraftMeta = new Map();
+let nodeClipboard = null;
+let treeCtxMenu = null;
+let treePanMoved = false;
 
 function featureEnabled(name) {
   return !state.features || state.features[name] !== false;
@@ -421,7 +466,9 @@ function snapshotHistory(label) {
     achJson: JSON.stringify(state.achData),
     varMetaJson: JSON.stringify(state.varMeta),
     wholeDraftsJson: JSON.stringify(state.wholeDrafts),
+    wholeDraftMetaJson: JSON.stringify([...wholeDraftMeta.entries()]),
     selectedId: state.selectedId,
+    selectedIds: [...state.selectedIds],
     selectedItemIndex: state.selectedItemIndex,
     selectedMusicIndex: state.selectedMusicIndex,
     selectedAchIndex: state.selectedAchIndex,
@@ -463,7 +510,8 @@ function recordHistory(label, opts = {}) {
     && last.musicJson === snap.musicJson
     && last.achJson === snap.achJson
     && last.varMetaJson === snap.varMetaJson
-    && last.wholeDraftsJson === snap.wholeDraftsJson) return;
+    && last.wholeDraftsJson === snap.wholeDraftsJson
+    && last.wholeDraftMetaJson === snap.wholeDraftMetaJson) return;
   const canMerge = !opts.forceNew && mergeKey && mergeKey === state.historyMergeKey
     && state.historyIndex === state.history.length - 1
     && now - state.historyTime < (opts.mergeWindow || 700);
@@ -516,9 +564,19 @@ function applyHistorySnapshot(snap, focusDesc = null) {
   state.achData = JSON.parse(snap.achJson || '{"achievements":[]}');
   state.varMeta = JSON.parse(snap.varMetaJson || '{}');
   state.wholeDrafts = JSON.parse(snap.wholeDraftsJson || '{}');
-  state.selectedId = prevSelected && getNode(prevSelected)
+  wholeDraftMeta.clear();
+  try {
+    for (const [k, v] of JSON.parse(snap.wholeDraftMetaJson || '[]')) wholeDraftMeta.set(k, v);
+  } catch (_) { /* 旧快照没有草稿元信息 */ }
+  pruneWholeDrafts();
+  const snapIds = (Array.isArray(snap.selectedIds) ? snap.selectedIds : (snap.selectedId ? [snap.selectedId] : []))
+    .filter(id => getNode(id));
+  const primary = prevSelected && getNode(prevSelected)
     ? prevSelected
-    : (snap.selectedId && getNode(snap.selectedId) ? snap.selectedId : null);
+    : (snap.selectedId && getNode(snap.selectedId) ? snap.selectedId : (snapIds[0] || null));
+  state.selectedIds = new Set(snapIds);
+  if (primary) state.selectedIds.add(primary);
+  state.selectedId = primary;
   const itemCount = itemList().length;
   state.selectedItemIndex = itemCount
     ? clamp(Number.isFinite(snap.selectedItemIndex) ? snap.selectedItemIndex : 0, 0, itemCount - 1)
@@ -549,6 +607,7 @@ function applyHistorySnapshot(snap, focusDesc = null) {
   updateHistoryButtons();
   restoreEditorFocus(focusDesc);
   scheduleWorkspaceSave();
+  notifyTodoChanged();
 }
 
 function undo() {
@@ -675,8 +734,12 @@ function updateChrome() {
 }
 
 function updateSelInfo() {
+  const ids = getSelectedNodeIds();
   const id = state.selectedId;
-  setTextIfChanged($('#selInfo'), id ? `选中：${id}` : '未选中节点');
+  if (!ids.length || !id) setTextIfChanged($('#selInfo'), '未选中节点');
+  else if (ids.length > 1) setTextIfChanged($('#selInfo'), `选中：${ids.length} 个节点（主：${id}）`);
+  else setTextIfChanged($('#selInfo'), `选中：${id}`);
+  updateBulkButtons();
 }
 
 /* --------------------------------------------------------- condition utils */
@@ -2020,11 +2083,12 @@ function extractConditionVars(expr) {
 /* --------------------------------------------------------- plot data utils */
 
 function stripDirectives(raw) {
-  return String(raw || '').replace(/[#@]\([^)]*\)\s?/g, '');
+  // #(par,变量) 是正文占位块，不算要剥走的指令
+  return String(raw || '').replace(/[#@]\((?!\s*par\s*,)[^)]*\)\s?/g, '');
 }
 
 function readableRaw(raw) {
-  return stripDirectives(raw).replace(/'/g, '').trim();
+  return stripDirectives(raw).replace(/'/g, '').replace(/[#@]\(\s*par\s*,\s*([^)]*)\)/g, '{$1}').trim();
 }
 
 function nodeTextPreview(node, maxLen = 110) {
@@ -2059,7 +2123,8 @@ function hasAutoChoice(node) {
 
 function rawParts(raw) {
   const parts = [];
-  const re = /([#@]\([^)]*\))( ?)/g;
+  // #(par,变量名) 是正文里的变量占位块（不是剥走的指令），当正文块处理，跟拼音块按顺序配对
+  const re = /([#@]\((?!\s*par\s*,)[^)]*\))( ?)/g;
   let last = 0;
   let m;
   while ((m = re.exec(raw))) {
@@ -2078,7 +2143,24 @@ function textTokensInPart(rawPart) {
   let tokens = rawPart.split("'");
   if (rawPart.endsWith("'")) tokens = tokens.slice(0, -1);
   if (tokens.length === 1 && tokens[0] === '') return [];
-  return tokens;
+  // 游戏里 #(par,变量) 自成一块正文：拆成独立 token，跟前后正文块分开
+  const out = [];
+  for (const token of tokens) {
+    if (!/[#@]\(\s*par\s*,/.test(token)) { out.push(token); continue; }
+    const re = /[#@]\(\s*par\s*,[^)]*\)/g;
+    let last = 0;
+    let m;
+    let matched = false;
+    while ((m = re.exec(token))) {
+      matched = true;
+      if (m.index > last) out.push(token.slice(last, m.index));
+      out.push(m[0]);
+      last = m.index + m[0].length;
+    }
+    if (!matched) out.push(token);
+    else if (last < token.length) out.push(token.slice(last));
+  }
+  return out;
 }
 
 function flattenRawTokens(raw) {
@@ -2408,8 +2490,9 @@ function scheduleWorkspaceSave() {
 
 function estimateCardHeight(node) {
   let h = 35;
-  const hasMeta = (Array.isArray(node.effects) && node.effects.length) || node.parameter ||
-    (Array.isArray(node.random_texts) && node.random_texts.length) || node.hide_bar;
+  const hasMeta = (Array.isArray(node.effects) && node.effects.length)
+    || collectParDirectiveVars(nodeTextSnippets(node)).length
+    || (Array.isArray(node.random_texts) && node.random_texts.length) || node.hide_bar;
   if (hasMeta) h += 24;
   h += 42;
   const choices = Array.isArray(node.choices) ? node.choices.length : 0;
@@ -2684,6 +2767,221 @@ function nodeCanReach(fromId, targetId) {
   return false;
 }
 
+function isNodeTodo(node) {
+  if (!node) return false;
+  const t = node.todo;
+  return t === true || (typeof t === 'string' && t.trim() !== '');
+}
+
+function nodeTodoText(node) {
+  if (!node) return '';
+  if (typeof node.todo === 'string') return node.todo.trim();
+  return node.todo === true ? '待办' : '';
+}
+
+function todoNodeIds() {
+  return nodeIds().filter(id => isNodeTodo(getNode(id)));
+}
+
+function notifyTodoChanged() {
+  try {
+    if (window.PlotKernel && typeof window.PlotKernel.emitSync === 'function') {
+      window.PlotKernel.emitSync('editor/todo-changed', {});
+    }
+  } catch (err) { /* ignore */ }
+  if (typeof renderTodoView === 'function') renderTodoView();
+  if (typeof updateTodoTabBadge === 'function') updateTodoTabBadge();
+}
+
+function setNodeTodo(id, value, opts = {}) {
+  const node = getNode(id);
+  if (!node) return false;
+  const before = JSON.stringify(node.todo === undefined ? null : node.todo);
+  if (value === false || value === null || value === undefined) {
+    delete node.todo;
+  } else if (typeof value === 'string') {
+    const text = value.trim();
+    node.todo = text || true;
+  } else {
+    node.todo = true;
+  }
+  const after = JSON.stringify(node.todo === undefined ? null : node.todo);
+  if (before === after) return false;
+  markDirty(opts.label || '编辑 TO-DO');
+  scheduleWorkspaceSave();
+  scheduleValidate();
+  scheduleTreeRender();
+  notifyTodoChanged();
+  if (state.selectedId === id) renderInspector();
+  return true;
+}
+
+function setNodesTodo(ids, value, opts = {}) {
+  let changed = false;
+  for (const id of (Array.isArray(ids) ? ids : [])) {
+    const node = getNode(id);
+    if (!node) continue;
+    const before = JSON.stringify(node.todo === undefined ? null : node.todo);
+    if (value === false || value === null || value === undefined) {
+      delete node.todo;
+    } else if (typeof value === 'string') {
+      const text = value.trim();
+      node.todo = text || true;
+    } else {
+      node.todo = true;
+    }
+    const after = JSON.stringify(node.todo === undefined ? null : node.todo);
+    if (before !== after) changed = true;
+  }
+  if (!changed) return false;
+  markDirty(opts.label || (value ? '标记 TO-DO' : '取消 TO-DO'));
+  scheduleWorkspaceSave();
+  scheduleValidate();
+  scheduleTreeRender();
+  notifyTodoChanged();
+  renderInspector();
+  return true;
+}
+
+function clearAllTodos(opts = {}) {
+  const ids = todoNodeIds();
+  if (!ids.length) return 0;
+  for (const id of ids) {
+    const node = getNode(id);
+    if (node) delete node.todo;
+  }
+  markDirty(opts.label || '清除全部 TO-DO');
+  scheduleWorkspaceSave();
+  scheduleValidate();
+  scheduleTreeRender();
+  notifyTodoChanged();
+  renderInspector();
+  return ids.length;
+}
+
+function buildTodoInspectorField(node) {
+  const field = el('div', { class: 'field todo-field' });
+  field.append(el('label', null, 'TO-DO 备注（留空表示仅标记）'));
+  const input = el('input', {
+    id: 'todo-input',
+    type: 'text',
+    value: typeof node.todo === 'string' ? node.todo : '',
+    placeholder: '写一条待办备注；留空表示仅标记为 TO-DO',
+    'data-native-undo': true,
+  });
+  input.addEventListener('input', () => {
+    const raw = input.value;
+    if (raw.trim()) node.todo = raw;
+    else if (isNodeTodo(node)) node.todo = true;
+    else delete node.todo;
+    markDirty('编辑 TO-DO 备注');
+    scheduleTreeRender();
+    scheduleValidate();
+  });
+  input.addEventListener('change', () => notifyTodoChanged());
+  field.append(input);
+  return field;
+}
+
+function nodeFilterState() {
+  if (!state.nodeFilter || typeof state.nodeFilter !== 'object') {
+    state.nodeFilter = { text: '', type: 'all', issue: 'all' };
+  }
+  return state.nodeFilter;
+}
+
+function nodeFilterActive() {
+  const f = nodeFilterState();
+  return Boolean(String(f.text || '').trim() || (f.type && f.type !== 'all') || (f.issue && f.issue !== 'all'));
+}
+
+function nodeFilterHaystack(id, node) {
+  const parts = [id, nodeTextPreview(node, 400)];
+  if (node && typeof node.todo === 'string') parts.push(node.todo);
+  if (node && Array.isArray(node.random_texts)) {
+    for (const rt of node.random_texts) {
+      if (rt && Array.isArray(rt.text)) {
+        for (let i = 0; i + 1 < rt.text.length; i += 2) parts.push(String(rt.text[i] ?? ''));
+      }
+    }
+  }
+  if (node && Array.isArray(node.choices)) {
+    for (const c of node.choices) {
+      if (c && typeof c === 'object') {
+        if (c.text) parts.push(String(c.text));
+        if (c.condition) parts.push(String(c.condition));
+      }
+    }
+  }
+  for (const name of collectParDirectiveVars(nodeTextSnippets(node || {}))) parts.push(`#(par,${name})`);
+  return parts.join('\n').toLowerCase();
+}
+
+function nodeMatchesFilter(id, node) {
+  if (!nodeFilterActive()) return true;
+  const f = nodeFilterState();
+  const text = String(f.text || '').trim().toLowerCase();
+  if (text && !nodeFilterHaystack(id, node).includes(text)) return false;
+  const type = f.type || 'all';
+  if (type === 'todo' && !isNodeTodo(node)) return false;
+  if (type === 'random' && !(Array.isArray(node.random_texts) && node.random_texts.length)) return false;
+  if (type === 'choices' && !(Array.isArray(node.choices) && node.choices.length)) return false;
+  if (type === 'ending' && !isEndingNode(node)) return false;
+  const issueMode = f.issue || 'all';
+  const nodeIss = state.nodeIssues && state.nodeIssues.get(id);
+  if (issueMode === 'error' && !(nodeIss && nodeIss.errors)) return false;
+  if (issueMode === 'warning' && !(nodeIss && nodeIss.warnings)) return false;
+  if (type === 'issue' && !(nodeIss && ((nodeIss.errors || 0) + (nodeIss.warnings || 0) > 0))) return false;
+  return true;
+}
+
+function updateFilterUI() {
+  const active = nodeFilterActive();
+  const f = nodeFilterState();
+  const total = nodeIds().length;
+  const shown = state.visibleIds ? state.visibleIds.size : 0;
+  const btn = $('#btnFilter');
+  if (btn) {
+    btn.classList.toggle('active', active);
+    btn.textContent = active ? `筛选 (${shown})` : '筛选';
+    btn.title = active ? '筛选已启用：仅显示匹配条件的节点' : '筛选节点（仅显示匹配条件的节点）';
+  }
+  const meta = $('#filterMeta');
+  if (meta) meta.textContent = active ? `仅显示 ${shown} / ${total} 个节点` : `共 ${total} 个节点`;
+  const input = $('#filterInput');
+  if (input && document.activeElement !== input) input.value = f.text || '';
+  const typeSel = $('#filterType');
+  if (typeSel) typeSel.value = f.type || 'all';
+  const issueSel = $('#filterIssue');
+  if (issueSel) issueSel.value = f.issue || 'all';
+  const clearBtn = $('#btnFilterClear');
+  if (clearBtn) clearBtn.disabled = !active;
+}
+
+function clearNodeFilter() {
+  state.nodeFilter = { text: '', type: 'all', issue: 'all' };
+  const input = $('#filterInput');
+  if (input) input.value = '';
+  const typeSel = $('#filterType');
+  if (typeSel) typeSel.value = 'all';
+  const issueSel = $('#filterIssue');
+  if (issueSel) issueSel.value = 'all';
+  renderTree();
+  updateFilterUI();
+}
+
+function toggleFilterPanel(force) {
+  const panel = $('#filterPanel');
+  if (!panel) return;
+  const show = typeof force === 'boolean' ? force : panel.classList.contains('hidden');
+  panel.classList.toggle('hidden', !show);
+  updateFilterUI();
+  if (show) {
+    const input = $('#filterInput');
+    if (input) input.focus();
+  }
+}
+
 function computeTreeVisibility() {
   const ids = nodeIds();
   const idSet = new Set(ids);
@@ -2732,13 +3030,36 @@ function computeTreeVisibility() {
       queue.push(t);
     }
   }
+  if (nodeFilterActive()) {
+    const filtered = new Set();
+    for (const id of ids) {
+      const node = nodes[id];
+      if (node && nodeMatchesFilter(id, node)) filtered.add(id);
+    }
+    const filteredHidden = new Set();
+    for (const id of ids) if (!filtered.has(id)) filteredHidden.add(id);
+    return { visible: filtered, hidden: filteredHidden, roots };
+  }
   const hidden = new Set();
   for (const id of ids) if (!visible.has(id)) hidden.add(id);
   return { visible, hidden, roots };
 }
 
 function revealNode(id) {
-  if (!id || !getNode(id) || !state.collapsedNodes.size) return false;
+  if (!id || !getNode(id)) return false;
+  if (nodeFilterActive() && !nodeMatchesFilter(id, getNode(id))) {
+    state.nodeFilter = { text: '', type: 'all', issue: 'all' };
+    const input = $('#filterInput');
+    if (input) input.value = '';
+    const typeSel = $('#filterType');
+    if (typeSel) typeSel.value = 'all';
+    const issueSel = $('#filterIssue');
+    if (issueSel) issueSel.value = 'all';
+    renderTree();
+    updateFilterUI();
+    return true;
+  }
+  if (!state.collapsedNodes.size) return false;
   const { hidden } = computeTreeVisibility();
   if (!hidden.has(id)) return false;
   let changed = false;
@@ -2860,48 +3181,205 @@ function fitViewToNodes() {
 
 /* --------------------------------------------------------- tree rendering */
 
+function getSelectedNodeIds() {
+  const ids = [];
+  for (const id of nodeIds()) {
+    if (state.selectedIds && state.selectedIds.has(id) && getNode(id)) ids.push(id);
+  }
+  return ids;
+}
+
+function setSelectionState(ids, primaryId) {
+  const valid = [];
+  for (const id of (ids || [])) {
+    if (id && getNode(id) && !valid.includes(id)) valid.push(id);
+  }
+  state.selectedIds = new Set(valid);
+  state.selectedId = primaryId && state.selectedIds.has(primaryId)
+    ? primaryId
+    : (valid[0] || null);
+  if (state.selectedId) state.selectedIds.add(state.selectedId);
+}
+
+function closeTreeContextMenu() {
+  if (treeCtxMenu) treeCtxMenu.classList.add('hidden');
+}
+
+function renderTreeContextMenuItems() {
+  if (!treeCtxMenu) return;
+  const ids = getSelectedNodeIds();
+  const hasSel = ids.length > 0;
+  const canPaste = Boolean(nodeClipboard && Array.isArray(nodeClipboard.entries) && nodeClipboard.entries.length);
+  const allTodo = hasSel && ids.every(id => isNodeTodo(getNode(id)));
+  const isStartNode = id => state.data && state.data.start_node === id;
+  const singleNode = ids.length === 1 ? getNode(ids[0]) : null;
+  const singleHasOutgoing = Boolean(singleNode && Array.isArray(singleNode.choices)
+    && singleNode.choices.some(c => c && c.to_id && getNode(c.to_id)));
+  const collapsedTarget = Boolean(singleNode && state.collapsedNodes.has(ids[0]));
+  const hasCollapsed = Boolean(state.collapsedNodes && state.collapsedNodes.size);
+  const makeItem = (label, key, disabled, action) => el('button', {
+    class: 'tree-ctx-item',
+    type: 'button',
+    role: 'menuitem',
+    disabled,
+    on: {
+      click: () => {
+        if (disabled) return;
+        closeTreeContextMenu();
+        action();
+      },
+    },
+  }, el('span', {}, label), key ? el('span', { class: 'tree-ctx-key' }, key) : null);
+  treeCtxMenu.replaceChildren(
+    makeItem('复制', 'Ctrl+C', !hasSel, () => copySelectedNodes()),
+    makeItem('剪切', 'Ctrl+X', !hasSel, () => cutSelectedNodes()),
+    makeItem('粘贴', 'Ctrl+V', !canPaste, () => pasteNodes()),
+    makeItem('复制节点', '', ids.length !== 1, () => duplicateNode(ids[0])),
+    makeItem('删除', 'Delete', !hasSel, () => {
+      if (ids.length > 1) deleteNodes(ids); else deleteNode(ids[0]);
+    }),
+    el('div', { class: 'tree-ctx-sep', role: 'separator' }),
+    makeItem(allTodo ? '取消 TO-DO' : '标记 TO-DO', '', !hasSel, () => {
+      const next = !allTodo;
+      setNodesTodo(ids, next ? true : false);
+      toast(next ? `已标记 TO-DO：${ids.length} 个节点` : `已取消 TO-DO：${ids.length} 个节点`, 'ok');
+    }),
+    makeItem('设为起点', '', ids.length !== 1 || isStartNode(ids[0]), () => {
+      state.data.start_node = ids[0];
+      markDirty();
+      renderTree();
+      renderInspector();
+      scheduleValidate();
+      toast(`起点已设为 ${ids[0]}`, 'ok');
+    }),
+    makeItem(collapsedTarget ? '展开分支' : '折叠分支', '', !singleHasOutgoing, () => toggleNodeCollapse(ids[0])),
+    el('div', { class: 'tree-ctx-sep', role: 'separator' }),
+    makeItem('定位居中', '', ids.length !== 1, () => { selectNode(ids[0]); centerOnNode(ids[0]); }),
+    makeItem('适应视图', '', false, () => fitViewToNodes()),
+    makeItem('整理', '', false, () => autoArrangeLayout()),
+    makeItem('清除位置', '', false, () => clearNodeLayout()),
+    makeItem('展开折叠', '', !hasCollapsed, () => expandAllCollapsedNodes()),
+    el('div', { class: 'tree-ctx-sep', role: 'separator' }),
+    makeItem('搜索', 'Ctrl+K', false, () => openFind()),
+    makeItem('筛选', '', false, () => toggleFilterPanel()),
+  );
+}
+
+function autoArrangeLayout() {
+  const all = computeAutoLayout();
+  state.layout = {};
+  for (const [id, pos] of Object.entries(all)) state.layout[id] = { ...pos };
+  markLayoutChange('自动整理布局');
+  renderTree();
+  fitViewToNodes();
+  toast('已自动整理节点布局', 'ok');
+}
+
+function clearNodeLayout() {
+  state.layout = {};
+  ensurePositions(false);
+  markLayoutChange('清除布局');
+  renderTree();
+  fitViewToNodes();
+  toast('已清除节点位置并重新布局', 'ok');
+}
+
+function openTreeContextMenu(clientX, clientY) {
+  if (!treeCtxMenu) {
+    treeCtxMenu = el('div', { id: 'treeContextMenu', class: 'tree-ctx-menu hidden', role: 'menu' });
+    treeCtxMenu.addEventListener('contextmenu', (e) => e.preventDefault());
+    document.body.append(treeCtxMenu);
+  }
+  renderTreeContextMenuItems();
+  treeCtxMenu.classList.remove('hidden');
+  const rect = treeCtxMenu.getBoundingClientRect();
+  const x = Math.max(4, Math.min(clientX, window.innerWidth - rect.width - 4));
+  const y = Math.max(4, Math.min(clientY, window.innerHeight - rect.height - 4));
+  treeCtxMenu.style.left = `${x}px`;
+  treeCtxMenu.style.top = `${y}px`;
+}
+
+function updateBulkButtons() {
+  if (treeCtxMenu && !treeCtxMenu.classList.contains('hidden')) renderTreeContextMenuItems();
+}
+
 function setSelectionClasses() {
   for (const [id, card] of state.cardEls) {
-    const sel = id === state.selectedId;
+    const sel = Boolean(state.selectedIds && state.selectedIds.has(id));
     if (card._sel !== sel) { card._sel = sel; card.classList.toggle('selected', sel); }
+    const primary = sel && id === state.selectedId;
+    if (card._primarySel !== primary) { card._primarySel = primary; card.classList.toggle('primary-selected', primary); }
     const hit = state.searchHits.has(id);
     if (card._hit !== hit) { card._hit = hit; card.classList.toggle('search-hit', hit); }
   }
+  updateBulkButtons();
 }
 
 function syncCardClasses() {
   for (const [id, card] of state.cardEls) {
-    const sel = id === state.selectedId;
+    const sel = Boolean(state.selectedIds && state.selectedIds.has(id));
     if (card._sel !== sel) { card._sel = sel; card.classList.toggle('selected', sel); }
+    const primary = sel && id === state.selectedId;
+    if (card._primarySel !== primary) { card._primarySel = primary; card.classList.toggle('primary-selected', primary); }
     const hit = state.searchHits.has(id);
     if (card._hit !== hit) { card._hit = hit; card.classList.toggle('search-hit', hit); }
     const unreach = Boolean(state.reachable && !state.reachable.has(id));
     if (card._unreach !== unreach) { card._unreach = unreach; card.classList.toggle('unreachable', unreach); }
   }
+  updateBulkButtons();
 }
 
 function selectNode(id, opts = {}) {
-  if (id && getNode(id)) revealNode(id);
-  if (!id || !getNode(id)) {
-    state.selectedId = null;
+  const validId = id && getNode(id) ? id : null;
+  if (validId) revealNode(validId);
+  if (opts.toggle && validId) {
+    if (!state.selectedIds) state.selectedIds = new Set();
+    if (state.selectedIds.has(validId)) {
+      state.selectedIds.delete(validId);
+      if (state.selectedId === validId) {
+        const rest = getSelectedNodeIds();
+        state.selectedId = rest[rest.length - 1] || null;
+      }
+    } else {
+      state.selectedIds.add(validId);
+      state.selectedId = validId;
+    }
     setSelectionClasses();
     drawEdges();
     renderInspector();
     updateSelInfo();
     return;
   }
-  state.selectedId = id;
+  if (opts.additive && validId) {
+    if (!state.selectedIds) state.selectedIds = new Set();
+    state.selectedIds.add(validId);
+    state.selectedId = validId;
+  } else if (!validId) {
+    state.selectedIds = new Set();
+    state.selectedId = null;
+  } else {
+    state.selectedIds = new Set([validId]);
+    state.selectedId = validId;
+  }
+  const targetId = state.selectedId;
+  if (!targetId) {
+    setSelectionClasses();
+    drawEdges();
+    renderInspector();
+    updateSelInfo();
+    return;
+  }
   const section = opts.section || null;
   setSelectionClasses();
   drawEdges();
   renderInspector(section ? { section, choiceIndex: opts.choiceIndex } : {});
   updateSelInfo();
-  if (opts.center) centerOnNode(id);
-  if (opts.toast) toast(`已选中 ${id}`);
+  if (opts.center) centerOnNode(targetId);
+  if (opts.toast) toast(`已选中 ${targetId}`);
 }
 
 function clearSelection() {
-  if (!state.selectedId) return;
+  if (!state.selectedId && (!state.selectedIds || state.selectedIds.size === 0)) return;
   selectNode(null);
 }
 
@@ -2915,14 +3393,17 @@ function buildCard(id, node) {
   const choices = Array.isArray(node.choices) ? node.choices : [];
   const hasOutgoing = choices.some(c => c && c.to_id && getNode(c.to_id));
   const classes = ['node-card'];
-  if (id === state.selectedId) classes.push('selected');
+  const selected = Boolean(state.selectedIds && state.selectedIds.has(id));
+  if (selected) classes.push('selected');
+  if (selected && id === state.selectedId) classes.push('primary-selected');
   if (isStart) classes.push('start');
   if (unreachable) classes.push('unreachable');
   if (collapsed) classes.push('node-collapsed');
   if (state.searchHits.has(id)) classes.push('search-hit');
   if (nodeIss && nodeIss.errors) classes.push('has-error');
   const card = el('div', { class: classes.join(' '), dataset: { id } });
-  card._sel = id === state.selectedId;
+  card._sel = selected;
+  card._primarySel = selected && id === state.selectedId;
   card._hit = state.searchHits.has(id);
   card._unreach = Boolean(unreachable);
 
@@ -2930,6 +3411,10 @@ function buildCard(id, node) {
     el('span', { class: 'node-title', title: id }, id),
   );
   if (isStart) head.append(el('span', { class: 'node-badge' }, '起点'));
+  if (isNodeTodo(node)) {
+    const todoText = nodeTodoText(node);
+    head.append(el('span', { class: 'node-badge todo', title: todoText ? `TO-DO：${todoText}` : 'TO-DO' }, 'TO-DO'));
+  }
   if (ending) head.append(el('span', { class: 'node-badge ending' }, '结局'));
   if (auto) head.append(el('span', { class: 'node-badge choice' }, '自动'));
   if (nodeIss && nodeIss.errors) head.append(el('span', { class: 'node-issue-badge err', title: `${nodeIss.errors} 个错误 · ${nodeIss.warnings} 个警告` }, `✕${nodeIss.errors}`));
@@ -2958,7 +3443,8 @@ function buildCard(id, node) {
   const meta = el('div', { class: 'node-meta' });
   if (Array.isArray(node.effects) && node.effects.length) meta.append(el('span', { class: 'chip eff', dataset: { inspSection: 'effects' } }, `效果 ${node.effects.length}`));
   if (Array.isArray(node.random_texts) && node.random_texts.length) meta.append(el('span', { class: 'chip rand', dataset: { inspSection: 'random' } }, `随机 ${node.random_texts.length}`));
-  if (node.parameter) meta.append(el('span', { class: 'chip param', title: `变量占位 = ${node.parameter}`, dataset: { inspSection: 'basic' } }, `占位: ${node.parameter}`));
+  const parVars = collectParDirectiveVars(nodeTextSnippets(node));
+  if (parVars.length) meta.append(el('span', { class: 'chip param', title: `变量占位：${parVars.join(', ')}`, dataset: { inspSection: 'text' } }, `占位: ${parVars.join(', ')}`));
   if (node.hide_bar) meta.append(el('span', { class: 'chip hide', dataset: { inspSection: 'basic' } }, '隐藏底栏'));
   if (meta.childNodes.length) card.append(meta);
 
@@ -3023,8 +3509,22 @@ function buildCard(id, node) {
     const hit = e.target.closest('[data-insp-section]');
     const section = hit ? hit.dataset.inspSection : null;
     const choiceIndex = section === 'choices' && hit.dataset.choiceIndex !== undefined ? Number(hit.dataset.choiceIndex) : undefined;
-    selectNode(id, section ? { section, choiceIndex } : undefined);
-    startNodeDrag(e, id);
+    if (e.ctrlKey || e.metaKey || e.shiftKey) {
+      e.preventDefault();
+      selectNode(id, { toggle: true });
+      return;
+    }
+    const wasMulti = Boolean(state.selectedIds && state.selectedIds.has(id) && state.selectedIds.size > 1);
+    if (!wasMulti) {
+      selectNode(id, section ? { section, choiceIndex } : undefined);
+    } else {
+      state.selectedId = id;
+      setSelectionClasses();
+      drawEdges();
+      renderInspector(section ? { section, choiceIndex } : {});
+      updateSelInfo();
+    }
+    startNodeDrag(e, id, { collapseOnClick: wasMulti && !section });
   });
   card.addEventListener('dblclick', (e) => {
     e.stopPropagation();
@@ -3107,13 +3607,6 @@ function renderTree() {
       card._py = pos.y;
     }
   }
-  const expandBtn = $('#btnExpandCollapsed');
-  if (expandBtn) {
-    const count = [...state.collapsedNodes].filter(id => getNode(id)).length;
-    expandBtn.disabled = count === 0;
-    expandBtn.textContent = count ? `展开折叠 (${count})` : '展开折叠';
-    expandBtn.title = count ? `展开全部 ${count} 个折叠节点` : '没有折叠的节点';
-  }
   syncCardClasses();
   applyTransform();
   const treeVisible = $('#view-tree').classList.contains('active');
@@ -3141,6 +3634,7 @@ function renderTree() {
   drawEdges();
   renderMinimap();
   updateChrome();
+  updateFilterUI();
   updateSelInfo();
 }
 
@@ -3219,7 +3713,7 @@ function drawEdges() {
   for (const [id, node] of Object.entries(state.data.nodes || {})) {
     if (!node || !Array.isArray(node.choices)) continue;
     if (visible && !visible.has(id)) continue;
-    if (state.collapsedNodes.has(id)) continue;
+    if (!nodeFilterActive() && state.collapsedNodes.has(id)) continue;
     const fromUnreachable = state.reachable && !state.reachable.has(id);
     node.choices.forEach((c, ci) => {
       if (!c || !c.to_id) return;
@@ -3230,7 +3724,7 @@ function drawEdges() {
       order.push(key);
       const from = portWorldPoint(id, ci);
       const to = { x: targetRect.x - 3, y: targetRect.y + Math.min(targetRect.h * 0.45, 72) };
-      const isSelectedFrom = id === state.selectedId;
+      const isSelectedFrom = Boolean(state.selectedIds && state.selectedIds.has(id));
       const targetUnreachable = state.reachable && !state.reachable.has(targetId);
       let entry = state.edgeEls.get(key);
       if (!entry) {
@@ -3328,36 +3822,48 @@ function drawTempEdge() {
 
 /* --------------------------------------------------------- node dragging */
 
-function startNodeDrag(e, id) {
+function startNodeDrag(e, id, opts = {}) {
   cancelViewAnimation();
   const startX = e.clientX, startY = e.clientY;
-  const orig = { ...(state.layout[id] || { x: 0, y: 0 }) };
+  const ids = (state.selectedIds && state.selectedIds.has(id) ? getSelectedNodeIds() : [id]).filter(nid => getNode(nid));
+  if (!ids.includes(id)) ids.push(id);
+  const origins = new Map();
+  for (const nid of ids) origins.set(nid, { ...(state.layout[nid] || { x: 0, y: 0 }) });
+  const orig = origins.get(id) || { x: 0, y: 0 };
   let moved = false;
   const onMove = (ev) => {
     const dx = (ev.clientX - startX) / state.view.k;
     const dy = (ev.clientY - startY) / state.view.k;
     if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 3) moved = true;
     if (!moved) return;
-    const pos = { x: orig.x + dx, y: orig.y + dy };
-    state.layout[id] = pos;
-    const card = state.cardEls.get(id);
-    if (card) {
-      card.style.left = `${pos.x}px`;
-      card.style.top = `${pos.y}px`;
-      card._px = pos.x;
-      card._py = pos.y;
+    for (const nid of ids) {
+      const o = origins.get(nid) || { x: 0, y: 0 };
+      const pos = { x: o.x + dx, y: o.y + dy };
+      state.layout[nid] = pos;
+      const card = state.cardEls.get(nid);
+      if (card) {
+        card.style.left = `${pos.x}px`;
+        card.style.top = `${pos.y}px`;
+        card._px = pos.x;
+        card._py = pos.y;
+      }
+      const rect = state.cardRects.get(nid);
+      if (rect) { rect.x = pos.x; rect.y = pos.y; }
     }
-    const rect = state.cardRects.get(id);
-    if (rect) { rect.x = pos.x; rect.y = pos.y; }
     scheduleEdgesRender();
-    setStatus(`移动 ${id} 到 (${Math.round(pos.x)}, ${Math.round(pos.y)})`);
+    const pos = state.layout[id] || orig;
+    setStatus(ids.length > 1
+      ? `移动 ${ids.length} 个节点（主：${id}）`
+      : `移动 ${id} 到 (${Math.round(pos.x)}, ${Math.round(pos.y)})`);
   };
   const onUp = () => {
     window.removeEventListener('mousemove', onMove);
     window.removeEventListener('mouseup', onUp);
     if (moved) {
-      markLayoutChange('移动节点');
-      setStatus(`已移动节点 ${id}`);
+      markLayoutChange(ids.length > 1 ? '移动多个节点' : '移动节点');
+      setStatus(ids.length > 1 ? `已移动 ${ids.length} 个节点` : `已移动节点 ${id}`);
+    } else if (opts.collapseOnClick) {
+      selectNode(id);
     }
   };
   window.addEventListener('mousemove', onMove);
@@ -3455,8 +3961,83 @@ function startConnect(e, fromId, choiceIdx) {
 
 /* --------------------------------------------------------- pan / zoom */
 
+function ensureBoxSelectEl() {
+  const viewport = $('#treeViewport');
+  if (!viewport) return null;
+  let box = $('#boxSelect');
+  if (!box) {
+    box = el('div', { id: 'boxSelect', class: 'box-select hidden' });
+    viewport.append(box);
+  }
+  return box;
+}
+
+function startBoxSelect(e) {
+  cancelViewAnimation();
+  const viewport = $('#treeViewport');
+  const startX = e.clientX, startY = e.clientY;
+  const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+  const baseSelected = additive && state.selectedIds ? new Set(state.selectedIds) : new Set();
+  const box = ensureBoxSelectEl();
+  viewport.classList.add('box-selecting');
+  const vpRect = viewport.getBoundingClientRect();
+  const sx = startX - vpRect.left, sy = startY - vpRect.top;
+  let moved = false;
+  const update = (ev) => {
+    const cx = ev.clientX - vpRect.left, cy = ev.clientY - vpRect.top;
+    const left = Math.min(sx, cx), top = Math.min(sy, cy);
+    const width = Math.abs(cx - sx), height = Math.abs(cy - sy);
+    if (box) {
+      box.classList.remove('hidden');
+      box.style.left = `${left}px`;
+      box.style.top = `${top}px`;
+      box.style.width = `${width}px`;
+      box.style.height = `${height}px`;
+    }
+    const selLeft = Math.min(sx, cx) + vpRect.left;
+    const selRight = Math.max(sx, cx) + vpRect.left;
+    const selTop = Math.min(sy, cy) + vpRect.top;
+    const selBottom = Math.max(sy, cy) + vpRect.top;
+    const hitIds = [];
+    for (const [id, card] of state.cardEls) {
+      const r = card.getBoundingClientRect();
+      if (r.left < selRight && r.right > selLeft && r.top < selBottom && r.bottom > selTop) hitIds.push(id);
+    }
+    const next = new Set(baseSelected);
+    for (const id of hitIds) next.add(id);
+    state.selectedIds = next;
+    state.selectedId = hitIds[0] || [...next][0] || null;
+    setSelectionClasses();
+  };
+  const onMove = (ev) => {
+    if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 3) moved = true;
+    if (moved) update(ev);
+  };
+  const onUp = (ev) => {
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    viewport.classList.remove('box-selecting');
+    if (!moved) {
+      if (box) box.classList.add('hidden');
+      if (!additive) clearSelection();
+      return;
+    }
+    update(ev);
+    if (box) box.classList.add('hidden');
+    drawEdges();
+    renderInspector();
+    updateSelInfo();
+    const count = getSelectedNodeIds().length;
+    setStatus(count ? `已框选 ${count} 个节点` : '未框选到节点');
+  };
+  window.addEventListener('mousemove', onMove);
+  window.addEventListener('mouseup', onUp);
+  e.preventDefault();
+}
+
 function startPan(e) {
   cancelViewAnimation();
+  treePanMoved = false;
   const startX = e.clientX, startY = e.clientY;
   const origin = { x: state.view.x, y: state.view.y };
   const viewport = $('#treeViewport');
@@ -3465,6 +4046,7 @@ function startPan(e) {
     const dx = ev.clientX - startX, dy = ev.clientY - startY;
     if (!moved && Math.hypot(dx, dy) > 3) {
       moved = true;
+      treePanMoved = true;
       viewport.classList.add('panning');
     }
     if (!moved) return;
@@ -3476,7 +4058,7 @@ function startPan(e) {
     window.removeEventListener('mousemove', onMove);
     window.removeEventListener('mouseup', onUp);
     viewport.classList.remove('panning');
-    if (!moved && e.button === 0) {
+    if (!moved && e.button === 0 && !state.spaceDown) {
       clearSelection();
     }
   };
@@ -3560,7 +4142,7 @@ function renderMinimap() {
   ctx.lineWidth = 1;
   for (const [id, node] of Object.entries(state.data.nodes || {})) {
     if (!node || !Array.isArray(node.choices)) continue;
-    if (state.collapsedNodes.has(id)) continue;
+    if (!nodeFilterActive() && state.collapsedNodes.has(id)) continue;
     const rect = state.cardRects.get(id);
     if (!rect) continue;
     for (const c of node.choices) {
@@ -3579,7 +4161,7 @@ function renderMinimap() {
     let fill = miniCard;
     if (state.reachable && !state.reachable.has(id)) fill = miniDim;
     if (state.data.start_node === id) fill = miniStart;
-    if (id === state.selectedId) fill = miniSelected;
+    if (state.selectedIds && state.selectedIds.has(id)) fill = miniSelected;
     ctx.fillStyle = fill;
     ctx.fillRect(p.x, p.y, w, h);
   }
@@ -3667,39 +4249,225 @@ async function duplicateNode(id) {
   toast(`已复制为 ${newId}`, 'ok');
 }
 
-async function deleteNode(id) {
-  const node = getNode(id);
-  if (!node) return;
-  const incoming = [];
-  for (const [otherId, other] of Object.entries(state.data.nodes)) {
-    if (!other || !Array.isArray(other.choices)) continue;
-    other.choices.forEach((c, ci) => {
-      if (c && c.to_id === id) incoming.push(`${otherId}[${ci}]`);
-    });
+function cloneNodesGroup(ids, offset, label) {
+  const list = [];
+  for (const id of (ids || [])) {
+    if (id && getNode(id) && !list.includes(id)) list.push(id);
   }
-  const msg = `确定删除节点「${id}」吗？` +
-    (incoming.length ? `\n\n有 ${incoming.length} 条连线指向它：${incoming.slice(0, 8).join('、')}${incoming.length > 8 ? '…' : ''}\n删除后这些选项的 to_id 会被清空（成为占位空行）。` : '');
-  const ok = await askConfirm('删除节点', msg, '删除', true);
-  if (!ok) return;
-  for (const other of Object.values(state.data.nodes)) {
-    if (!other || !Array.isArray(other.choices)) continue;
-    for (const c of other.choices) {
-      if (c && c.to_id === id) c.to_id = '';
+  if (!list.length) return [];
+  ensurePositions(false);
+  const mapping = new Map();
+  const used = new Set(Object.keys(state.data.nodes || {}));
+  for (const id of list) {
+    const base = `${id}_copy`;
+    let nid = base;
+    if (used.has(nid)) {
+      let i = 1;
+      while (used.has(`${base}_${i}`)) i++;
+      nid = `${base}_${i}`;
     }
+    used.add(nid);
+    mapping.set(id, nid);
   }
-  delete state.data.nodes[id];
-  delete state.layout[id];
-  if (state.collapsedNodes.delete(id)) saveCollapsedNodes();
-  if (state.data.start_node === id) {
-    state.data.start_node = nodeIds()[0] || '';
+  const newIds = [];
+  for (const id of list) {
+    const clone = deepClone(getNode(id));
+    if (clone && Array.isArray(clone.choices)) {
+      for (const c of clone.choices) {
+        if (c && c.to_id && mapping.has(c.to_id)) c.to_id = mapping.get(c.to_id);
+      }
+    }
+    const nid = mapping.get(id);
+    state.data.nodes[nid] = clone;
+    const pos = state.layout[id] || { x: 60, y: 60 };
+    state.layout[nid] = { x: pos.x + offset.x, y: pos.y + offset.y };
+    newIds.push(nid);
   }
-  if (state.selectedId === id) state.selectedId = null;
-  markDirty();
+  state.selectedIds = new Set(newIds);
+  state.selectedId = newIds[0] || null;
+  markDirty(label || '复制节点');
   scheduleWorkspaceSave();
   scheduleValidate();
   renderTree();
   renderInspector();
-  toast(`已删除节点 ${id}`, 'ok');
+  updateSelInfo();
+  notifyTodoChanged();
+  toast(newIds.length > 1 ? `已复制为 ${newIds.length} 个节点` : `已复制为 ${newIds[0]}`, 'ok');
+  return newIds;
+}
+
+async function duplicateSelectedNodes() {
+  const ids = getSelectedNodeIds();
+  if (!ids.length) return;
+  if (ids.length === 1) { await duplicateNode(ids[0]); return; }
+  cloneNodesGroup(ids, { x: 40, y: 50 }, '复制多个节点');
+}
+
+function copySelectedNodes(opts = {}) {
+  const ids = getSelectedNodeIds();
+  if (!ids.length) {
+    if (!opts.silent) toast('先选中要复制的节点', 'err');
+    return false;
+  }
+  ensurePositions(false);
+  nodeClipboard = {
+    entries: ids.map(id => ({
+      id,
+      node: deepClone(getNode(id)),
+      layout: state.layout[id] ? { x: state.layout[id].x, y: state.layout[id].y } : { x: 80, y: 80 },
+    })),
+    pasteCount: 0,
+  };
+  updateBulkButtons();
+  if (!opts.silent) {
+    setStatus(`已复制 ${ids.length} 个节点`);
+    toast(`已复制 ${ids.length} 个节点`, 'ok');
+  }
+  return true;
+}
+
+async function cutSelectedNodes() {
+  const ids = getSelectedNodeIds();
+  if (!ids.length) { toast('先选中要剪切的节点', 'err'); return false; }
+  copySelectedNodes({ silent: true });
+  const ok = await deleteNodes(ids, { confirm: false, toast: false, label: '剪切节点' });
+  if (ok) {
+    setStatus(`已剪切 ${ids.length} 个节点`);
+    toast(`已剪切 ${ids.length} 个节点`, 'ok');
+  }
+  return ok;
+}
+
+function pasteNodes() {
+  if (!nodeClipboard || !Array.isArray(nodeClipboard.entries) || !nodeClipboard.entries.length) {
+    toast('剪贴板为空', 'err');
+    return false;
+  }
+  const entries = nodeClipboard.entries.filter(entry => entry && entry.node && entry.id);
+  if (!entries.length) { toast('剪贴板为空', 'err'); return false; }
+  const mapping = new Map();
+  const used = new Set(Object.keys(state.data.nodes || {}));
+  for (const entry of entries) {
+    const base = `${entry.id}_copy`;
+    let nid = base;
+    if (used.has(nid)) {
+      let i = 1;
+      while (used.has(`${base}_${i}`)) i++;
+      nid = `${base}_${i}`;
+    }
+    used.add(nid);
+    mapping.set(entry.id, nid);
+  }
+  nodeClipboard.pasteCount = (nodeClipboard.pasteCount || 0) + 1;
+  const offset = { x: 40 * nodeClipboard.pasteCount, y: 50 * nodeClipboard.pasteCount };
+  const newIds = [];
+  for (const entry of entries) {
+    const newId = mapping.get(entry.id);
+    const clone = deepClone(entry.node);
+    if (clone && Array.isArray(clone.choices)) {
+      for (const c of clone.choices) {
+        if (c && c.to_id && mapping.has(c.to_id)) c.to_id = mapping.get(c.to_id);
+      }
+    }
+    state.data.nodes[newId] = clone;
+    const l = entry.layout || { x: 80, y: 80 };
+    state.layout[newId] = { x: l.x + offset.x, y: l.y + offset.y };
+    newIds.push(newId);
+  }
+  state.selectedIds = new Set(newIds);
+  state.selectedId = newIds[0] || null;
+  markDirty(entries.length > 1 ? '粘贴多个节点' : '粘贴节点');
+  scheduleWorkspaceSave();
+  scheduleValidate();
+  renderTree();
+  renderInspector();
+  updateSelInfo();
+  notifyTodoChanged();
+  toast(`已粘贴 ${newIds.length} 个节点`, 'ok');
+  setStatus(`已粘贴 ${newIds.length} 个节点`);
+  return true;
+}
+
+function selectAllVisibleNodes() {
+  const ids = nodeIds().filter(id => state.visibleIds && state.visibleIds.has(id));
+  if (!ids.length) { toast('当前没有可见节点', 'err'); return; }
+  state.selectedIds = new Set(ids);
+  state.selectedId = ids[0];
+  setSelectionClasses();
+  drawEdges();
+  renderInspector();
+  updateSelInfo();
+  setStatus(`已选中 ${ids.length} 个可见节点`);
+}
+
+async function deleteNodes(ids, opts = {}) {
+  const list = [];
+  for (const id of (ids || [])) {
+    if (id && getNode(id) && !list.includes(id)) list.push(id);
+  }
+  if (!list.length) return false;
+  const idSet = new Set(list);
+  const incoming = [];
+  for (const [otherId, other] of Object.entries(state.data.nodes || {})) {
+    if (idSet.has(otherId)) continue;
+    if (!other || !Array.isArray(other.choices)) continue;
+    other.choices.forEach((c, ci) => {
+      if (c && idSet.has(c.to_id)) incoming.push(`${otherId}[${ci}]`);
+    });
+  }
+  if (opts.confirm !== false) {
+    const title = list.length === 1 ? '删除节点' : `删除 ${list.length} 个节点`;
+    let msg;
+    if (list.length === 1) {
+      msg = `确定删除节点「${list[0]}」吗？` +
+        (incoming.length ? `\n\n有 ${incoming.length} 条连线指向它：${incoming.slice(0, 8).join('、')}${incoming.length > 8 ? '…' : ''}\n删除后这些选项的 to_id 会被清空（成为占位空行）。` : '');
+    } else {
+      msg = `确定删除这 ${list.length} 个节点吗？\n${list.slice(0, 12).join('、')}${list.length > 12 ? '…' : ''}` +
+        (incoming.length ? `\n\n有 ${incoming.length} 条连线指向它们：${incoming.slice(0, 8).join('、')}${incoming.length > 8 ? '…' : ''}\n删除后这些选项的 to_id 会被清空（成为占位空行）。` : '');
+    }
+    const ok = await askConfirm(title, msg, '删除', true);
+    if (!ok) return false;
+  }
+  for (const other of Object.values(state.data.nodes || {})) {
+    if (!other || !Array.isArray(other.choices)) continue;
+    for (const c of other.choices) {
+      if (c && idSet.has(c.to_id)) c.to_id = '';
+    }
+  }
+  for (const id of list) {
+    delete state.data.nodes[id];
+    delete state.layout[id];
+    if (state.collapsedNodes.delete(id)) saveCollapsedNodes();
+    if (state.segmentEdit && state.segmentEdit.nodeId === id) state.segmentEdit = null;
+  }
+  if (idSet.has(state.data.start_node) || !getNode(state.data.start_node)) {
+    state.data.start_node = nodeIds()[0] || '';
+  }
+  for (const id of list) {
+    if (state.selectedIds) state.selectedIds.delete(id);
+  }
+  const restSelected = getSelectedNodeIds();
+  if (state.selectedId && idSet.has(state.selectedId)) {
+    state.selectedId = restSelected[0] || null;
+  }
+  if (state.selectedId && state.selectedIds) state.selectedIds.add(state.selectedId);
+  if (!state.selectedId && state.selectedIds && !restSelected.length) state.selectedIds = new Set();
+  pruneWholeDrafts();
+  markDirty(opts.label || (list.length > 1 ? '删除多个节点' : '删除节点'));
+  scheduleWorkspaceSave();
+  scheduleValidate();
+  renderTree();
+  renderInspector();
+  updateSelInfo();
+  notifyTodoChanged();
+  if (opts.toast !== false) {
+    toast(list.length > 1 ? `已删除 ${list.length} 个节点` : `已删除节点 ${list[0]}`, 'ok');
+  }
+  return true;
+}
+
+async function deleteNode(id) {
+  return deleteNodes([id]);
 }
 
 function renameNode(oldId, newIdRaw) {
@@ -3724,18 +4492,24 @@ function renameNode(oldId, newIdRaw) {
     delete state.layout[oldId];
   }
   if (state.selectedId === oldId) state.selectedId = newId;
+  if (state.selectedIds && state.selectedIds.has(oldId)) {
+    state.selectedIds.delete(oldId);
+    state.selectedIds.add(newId);
+  }
   if (state.segmentEdit && state.segmentEdit.nodeId === oldId) state.segmentEdit.nodeId = newId;
   if (state.collapsedNodes.has(oldId)) {
     state.collapsedNodes.delete(oldId);
     state.collapsedNodes.add(newId);
     saveCollapsedNodes();
   }
+  remapWholeDraftNode(oldId, newId);
   markDirty();
   scheduleWorkspaceSave();
   scheduleValidate();
   renderTree();
   renderInspector();
   refreshVarsView();
+  notifyTodoChanged();
   toast(`节点已重命名为 ${newId}`, 'ok');
 }
 
@@ -3923,11 +4697,7 @@ function renderInspector(inspOpts = {}) {
       }, '◎'),
     ),
     el('div', { class: 'head-sub' },
-      isStart
-        ? el('span', { class: 'node-badge' }, '起点节点')
-        : el('button', { class: 'btn small', on: { click: () => { state.data.start_node = id; markDirty(); renderTree(); renderInspector(); scheduleValidate(); toast(`起点已设为 ${id}`, 'ok'); } } }, '设为起点'),
-      el('button', { class: 'btn small', on: { click: () => duplicateNode(id) } }, '复制节点'),
-      el('button', { class: 'btn small danger', on: { click: () => deleteNode(id) } }, '删除节点'),
+      isStart ? el('span', { class: 'node-badge' }, '起点节点') : null,
       headIss && headIss.errors ? el('span', { class: 'pill err', title: '在问题页可逐个定位' }, `${headIss.errors} 错误`) : null,
       headIss && headIss.warnings ? el('span', { class: 'pill warn', title: '在问题页可逐个定位' }, `${headIss.warnings} 警告`) : null,
       el('span', { class: 'spacer' }),
@@ -3938,63 +4708,6 @@ function renderInspector(inspOpts = {}) {
 
   // ---- basic ----
   const basic = makeSection('基本设置', 'basic');
-  const paramWrap = el('div', { class: 'field' });
-  paramWrap.append(el('label', null, '变量占位（parameter）'));
-  const paramInput = el('input', {
-    id: 'param-input',
-    type: 'text',
-    list: 'varNameList',
-    value: node.parameter || '',
-    placeholder: '留空 = 不使用变量；点击正文里的变量占位令牌也可选择变量',
-  });
-  const paramHint = el('div', { class: 'sec-hint', style: { marginTop: '4px' } });
-  let varAnalysis = null;
-  const nodeHasParameterToken = () => {
-    const texts = [];
-    if (Array.isArray(node.text)) texts.push(...node.text);
-    for (const rt of (Array.isArray(node.random_texts) ? node.random_texts : [])) {
-      if (rt && Array.isArray(rt.text)) texts.push(...rt.text);
-    }
-    return texts.some(s => /(^|')parameter(?='|$)/.test(String(s || '')));
-  };
-  const updateParamHint = () => {
-    const name = String(node.parameter || '').trim();
-    const hasPlaceholder = nodeHasParameterToken();
-    paramHint.textContent = '';
-    if (!name) {
-      paramHint.textContent = hasPlaceholder ? '未选择变量：变量占位令牌不使用变量替换。' : '未使用变量占位。';
-      paramHint.className = 'sec-hint';
-      return;
-    }
-    const info = (varAnalysis || (varAnalysis = analyzeVariables())).byName.get(name);
-    const defined = info && info.writes.length;
-    if (!hasPlaceholder) {
-      paramHint.textContent = `⚠ 这一节点没有任何段落包含变量占位令牌，变量占位="${name}" 目前不会生效。`;
-      paramHint.className = 'sec-hint token-mismatch';
-    } else if (!defined) {
-      paramHint.textContent = `⚠ 变量 ${name} 还没有在任何 effects 中赋值。`;
-      paramHint.className = 'sec-hint token-mismatch';
-    } else {
-      paramHint.textContent = `✓ 变量占位会替换为变量 ${name} 的运行期值。`;
-      paramHint.className = 'sec-hint muted';
-    }
-  };
-  paramInput.addEventListener('input', () => {
-    const v = paramInput.value.trim();
-    if (v) node.parameter = v; else delete node.parameter;
-    updateParamHint();
-    markDirty();
-    scheduleTreeRender();
-    scheduleValidate();
-    document.querySelectorAll('textarea').forEach(area => {
-      if (!area._richEditor || area._richEditor.nodeId !== id) return;
-      try { area._richEditor.refresh(); } catch (e) { /* ignore */ }
-    });
-  });
-  paramWrap.append(paramInput, paramHint);
-  updateParamHint();
-  basic._content.append(paramWrap);
-
   const hideCheck = el('input', { id: 'hide-bar-check', type: 'checkbox', checked: Boolean(node.hide_bar) });
   hideCheck.addEventListener('change', () => {
     if (hideCheck.checked) node.hide_bar = true;
@@ -4005,6 +4718,7 @@ function renderInspector(inspOpts = {}) {
   });
   basic._content.append(el('label', { class: 'check' }, hideCheck, '隐藏底栏（hide_bar）'));
   basic._content.append(el('div', { class: 'sec-hint', style: { marginTop: '5px' } }, '开场介绍 / 不让玩家中途存档或跳过的地方才勾选。'));
+  basic._content.append(buildTodoInspectorField(node));
   frag.append(basic);
 
   // ---- text ----
@@ -4059,7 +4773,7 @@ function renderInspector(inspOpts = {}) {
     el('button', { class: 'btn small primary', title: '添加随机正文', 'aria-label': '添加随机正文' }, '＋'),
   ]);
   randSec._content.append(makeHintDetails(
-    '条件成立（condition 为空则总是可用）的随机正文参与抽选，播放时随机挑一条；每条有独立的 text 数组。'));
+    '条件成立（condition 为空则总是可用）的随机正文参与抽选；每条有权重 weight（默认 1），抽中概率 = 该条权重 ÷ 所有符合条件随机正文的权重之和（权重 0 不会被抽到；全为 0 时退回等概率）。每条有独立的 text 数组。抽中的那一条在选项的 condition 里叫 random_text（就是这里的编号，从 1 开始）：写 random_text == 2 就只有抽中第 2 条时才显示那个选项。'));
   const randAddBtn = randSec.querySelector('h4 .btn') || null;
   if (randAddBtn) {
     randAddBtn.addEventListener('click', () => {
@@ -4111,11 +4825,27 @@ function renderInspector(inspOpts = {}) {
       toggleBtn.addEventListener('click', toggle);
       title.addEventListener('click', toggle);
       prevSpan.addEventListener('click', toggle);
-      top.append(toggleBtn, title, prevSpan);
+      const weightInput = el('input', {
+        class: 'r-weight', type: 'number', min: '0', step: 'any',
+        value: Number.isFinite(rt.weight) ? String(rt.weight) : '',
+        placeholder: '1', title: '抽选权重 weight（默认 1；概率 = 权重 ÷ 所有符合条件随机正文的权重之和；0 = 不会抽到）',
+      });
+      weightInput.addEventListener('input', () => {
+        const raw = weightInput.value.trim();
+        if (raw === '') delete rt.weight;
+        else {
+          const n = Number(raw);
+          if (Number.isFinite(n)) rt.weight = n;
+        }
+        markDirty(); scheduleTreeRender(); scheduleValidate();
+      });
+      const weightWrap = el('label', { class: 'r-weight-wrap', title: '抽选权重 weight（默认 1；概率 = 权重 ÷ 所有符合条件随机正文的权重之和；0 = 不会抽到）' },
+        el('span', { class: 'muted small' }, '权重'), weightInput);
+      top.append(toggleBtn, title, prevSpan, weightWrap);
       top.append(
-        el('button', { class: 'mini-btn', title: '上移', on: { click: () => { if (ri > 0) { [node.random_texts[ri - 1], node.random_texts[ri]] = [node.random_texts[ri], node.random_texts[ri - 1]]; markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } } }, '↑'),
-        el('button', { class: 'mini-btn', title: '下移', on: { click: () => { if (ri < node.random_texts.length - 1) { [node.random_texts[ri + 1], node.random_texts[ri]] = [node.random_texts[ri], node.random_texts[ri + 1]]; markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } } }, '↓'),
-        el('button', { class: 'mini-btn', title: '删除该随机正文', on: { click: () => { node.random_texts.splice(ri, 1); state.randomOpen.delete(openKey); markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } }, '✕'),
+        el('button', { class: 'mini-btn', title: '上移', on: { click: () => { if (ri > 0) { [node.random_texts[ri - 1], node.random_texts[ri]] = [node.random_texts[ri], node.random_texts[ri - 1]]; swapRandomDraft(id, ri - 1, ri); markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } } }, '↑'),
+        el('button', { class: 'mini-btn', title: '下移', on: { click: () => { if (ri < node.random_texts.length - 1) { [node.random_texts[ri + 1], node.random_texts[ri]] = [node.random_texts[ri], node.random_texts[ri + 1]]; swapRandomDraft(id, ri, ri + 1); markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } } }, '↓'),
+        el('button', { class: 'mini-btn', title: '删除该随机正文', on: { click: () => { node.random_texts.splice(ri, 1); state.randomOpen.delete(openKey); dropRandomDraft(id, ri, node.random_texts.length); pruneWholeDrafts(); markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector(); } } }, '✕'),
       );
       item.append(top);
       if (open) {
@@ -4173,7 +4903,7 @@ function renderInspector(inspOpts = {}) {
       markDirty(); scheduleTreeRender(); scheduleValidate(); rerenderInspector();
     });
   }
-  choicesSec._content.append(makeHintDetails('text 为空但有 to_id = 自动直跳（不打断玩家）；to_id 为空 = 占位空行；该页最后一次选项会自动结束这一节点。也可以直接从卡片右侧圆点拖线到其它节点来改 to_id / 新增选项。'));
+  choicesSec._content.append(makeHintDetails('text 为空但有 to_id = 自动直跳（不打断玩家）；to_id 为空 = 占位空行；该页最后一次选项会自动结束这一节点。也可以直接从卡片右侧圆点拖线到其它节点来改 to_id / 新增选项。显示条件里可以写 random_text == N（N = 这一节抽中的随机正文序号，见「随机正文」里的编号），让同一节点按抽中的随机正文显示不同的选项。'));
   if (!Array.isArray(node.choices)) {
     choicesSec._content.append(el('div', { class: 'empty-list' }, '没有 choices 字段：游戏会把它当作结局节点（这条剧情走到这里就结束）。'));
     if (hasGameDirectiveInText(node.text)) {
@@ -4715,10 +5445,19 @@ function directiveChipModel(raw, prefix, argsText) {
       const label = ach?.name || id || '未选择';
       return { tone: 'ach', icon: '★', label, title: `解锁成就：${label}${ach ? `（${id}）` : ''}` };
     }
+    case 'par': {
+      const varName = parts[1] || '';
+      const label = varName ? `变量占位 · ${varName}` : '变量占位';
+      return { tone: 'param', icon: '{}', label, title: varName ? `变量占位：${varName}` : '变量占位（未选择变量）' };
+    }
     default:
       if (prefix === '@') return { tone: 'event', icon: '@', label: name || '事件', title: '事件指令' };
       return { tone: 'unknown', icon: 'ƒ', label: name || '未知', title: '未知指令' };
   }
+}
+
+function hasParameterTokenText(text) {
+  return /(^|[^A-Za-z0-9_])parameter(?![A-Za-z0-9_])/.test(String(text ?? ''));
 }
 
 function parseDirectiveSegments(raw) {
@@ -4733,10 +5472,15 @@ function parseDirectiveSegments(raw) {
       out.push({ type: 'parameter', raw: match[0] });
     } else {
       const next = text[match.index + match[0].length];
-      out.push({
-        type: 'directive', raw: match[0], prefix: match[1], args: match[2],
-        noSpace: Boolean(next) && !/\s/.test(next),
-      });
+      const parName = parDirectiveVarName(match[0]);
+      if (parName !== null) {
+        out.push({ type: 'parameter', raw: match[0], directive: true, varName: parName });
+      } else {
+        out.push({
+          type: 'directive', raw: match[0], prefix: match[1], args: match[2],
+          noSpace: Boolean(next) && !/\s/.test(next),
+        });
+      }
     }
     last = match.index + match[0].length;
   }
@@ -4745,17 +5489,24 @@ function parseDirectiveSegments(raw) {
 }
 
 function createDirectiveChipNode(segment, opts = {}) {
-  if (segment.type === 'parameter') {
-    const name = String(segment.paramValue || '').trim();
+  const parName = segment.type === 'parameter' ? null : parDirectiveVarName(segment.raw);
+  if (segment.type === 'parameter' || parName !== null) {
+    const directive = segment.type === 'parameter' ? Boolean(segment.directive) : true;
+    const name = String(segment.type === 'parameter'
+      ? (directive ? (segment.varName || '') : (segment.paramValue || ''))
+      : parName).trim();
     const label = name ? `变量占位 · ${name}` : '变量占位';
+    const title = directive
+      ? (name ? `变量占位 #(par,${name})（点击选择变量）` : '变量占位 #(par,)（未选择变量，点击选择）')
+      : (name ? `变量占位：${name}（点击选择变量）` : '变量占位（未选择变量，点击选择）');
     return el('span', {
       class: `dir-chip param-chip tone-param${name ? '' : ' is-unset'}`,
       contenteditable: 'false',
       tabindex: '0',
       role: 'button',
-      title: name ? `变量占位：${name}（点击选择变量）` : '变量占位（未选择变量，点击选择）',
+      title,
       'aria-label': `变量占位：${name || '未选择'}`,
-      dataset: { directiveRaw: segment.raw, paramToken: '1' },
+      dataset: { directiveRaw: segment.raw, paramToken: '1', paramDirective: directive ? '1' : '0', paramName: name },
     },
       el('span', { class: 'dir-chip-icon' }, '{}'),
       el('span', { class: 'dir-chip-label' }, label),
@@ -4846,7 +5597,8 @@ function renderRichEditor(editor, raw, opts = {}) {
   for (const segment of parseDirectiveSegments(text)) {
     if (segment.type === 'text') appendRichText(editor, segment.text);
     else if (segment.type === 'parameter') {
-      if (!paramEnabled) appendRichText(editor, segment.raw);
+      if (segment.directive) editor.append(createDirectiveChipNode(segment, opts));
+      else if (!paramEnabled) appendRichText(editor, segment.raw);
       else {
         segment.paramValue = opts.getParam() || '';
         editor.append(createDirectiveChipNode(segment, opts));
@@ -5168,7 +5920,7 @@ function createRichTextarea(textarea, opts = {}) {
       e.preventDefault();
       e.stopPropagation();
       if (chipActivator) {
-        const index = Array.from(editor.querySelectorAll('.dir-chip')).filter(node => !node.dataset.paramToken).indexOf(chipTarget);
+        const index = directiveChipList(editor).indexOf(chipTarget);
         chipActivator(index, chipTarget.dataset.directiveRaw, chipTarget);
       }
       return;
@@ -5203,7 +5955,7 @@ function createRichTextarea(textarea, opts = {}) {
     e.preventDefault();
     e.stopPropagation();
     if (chipActivator) {
-      const index = Array.from(editor.querySelectorAll('.dir-chip')).filter(node => !node.dataset.paramToken).indexOf(chip);
+      const index = directiveChipList(editor).indexOf(chip);
       chipActivator(index, chip.dataset.directiveRaw, chip);
     }
   });
@@ -5272,16 +6024,7 @@ function focusRawEditor(area) {
   else if (area) area.focus();
 }
 
-let activeHashMenu = null;
 let activeParamPicker = null;
-
-function closeHashMenu() {
-  if (!activeHashMenu) return;
-  const current = activeHashMenu;
-  activeHashMenu = null;
-  try { if (typeof current.cleanup === 'function') current.cleanup(); } catch (e) { /* ignore */ }
-  if (current.menu && current.menu.parentNode) current.menu.remove();
-}
 
 function closeParamPicker() {
   if (!activeParamPicker) return;
@@ -5314,45 +6057,99 @@ function applyNodeParameter(nodeId, value) {
   if (!node) return;
   const name = String(value ?? '').trim();
   if (name) node.parameter = name; else delete node.parameter;
-  const input = document.getElementById('param-input');
-  if (input && state.selectedId === nodeId) {
-    input.value = name;
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-  } else {
-    markDirty();
-    scheduleTreeRender();
-    scheduleValidate();
-  }
+  markDirty('修改变量占位');
+  scheduleWorkspaceSave();
+  scheduleTreeRender();
+  scheduleValidate();
+  if (state.selectedId === nodeId) renderInspector();
   document.querySelectorAll('textarea').forEach(area => {
     if (!area._richEditor || area._richEditor.nodeId !== nodeId) return;
     try { area._richEditor.refresh(); } catch (e) { /* ignore */ }
   });
 }
 
+function findRichChipRawRange(editor, chip) {
+  if (!editor || !chip) return null;
+  let pos = 0;
+  for (const node of editor.childNodes) {
+    const len = serializeRichNode(node).length;
+    if (node === chip) return { start: pos, end: pos + len };
+    pos += len;
+  }
+  return null;
+}
+
+// 就地改写 #(par,变量名)：value 为空表示删掉这条占位指令
+function applyParamDirective(chip, rawArea, value) {
+  const raw = rawArea.value;
+  const name = String(value ?? '').trim();
+  const replacement = name ? `#(par,${name})` : '';
+  let start = -1;
+  let end = -1;
+  const editor = rawArea && rawArea._richEditor && rawArea._richEditor.editor;
+  if (editor && chip && chip.isConnected) {
+    const range = findRichChipRawRange(editor, chip);
+    if (range) { start = range.start; end = range.end; }
+  }
+  if (start < 0) {
+    // 逐块预览里的令牌块：按第 N 个 #(par,…) 定位
+    const ordinal = Number(chip && chip.dataset ? chip.dataset.paramOrdinal : NaN);
+    if (!Number.isInteger(ordinal) || ordinal < 0) return;
+    const re = /[#@]\(\s*par\s*,[^)]*\)/g;
+    let m;
+    let i = 0;
+    while ((m = re.exec(raw))) {
+      if (i === ordinal) { start = m.index; end = m.index + m[0].length; break; }
+      i += 1;
+    }
+    if (start < 0) return;
+  }
+  let insert = replacement;
+  if (insert) {
+    // #(par,变量) 在游戏里自成一块正文：前后补上单引号分词
+    const prevCh = raw[start - 1];
+    const nextCh = raw[end];
+    if (prevCh && prevCh !== "'") insert = "'" + insert;
+    if (nextCh && nextCh !== "'") insert = insert + "'";
+  }
+  const next = raw.slice(0, start) + insert + raw.slice(end);
+  if (next === raw) return;
+  rawArea.value = next;
+  rawArea.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
 function openParamPicker(chip, rawArea, nodeId) {
-  closeHashMenu();
   closeParamPicker();
+  const isDirective = Boolean(chip && chip.dataset && chip.dataset.paramDirective === '1');
   const node = nodeId ? getNode(nodeId) : null;
-  if (!node) return;
+  if (!isDirective && !node) return;
+  const current = isDirective ? (chip.dataset.paramName || '') : (node.parameter || '');
   const wrap = el('div', { class: 'vs-dropdown param-picker' });
   wrap.append(el('div', { class: 'vs-dropdown-group' }, '变量占位'));
   const input = el('input', {
     class: 'param-picker-input',
     type: 'text',
     list: 'varNameList',
-    value: node.parameter || '',
+    value: current,
     placeholder: '搜索并选择变量…',
     autocomplete: 'off',
   });
-  const hint = el('div', { class: 'param-picker-hint' }, '选择要替换此占位的变量；不选择表示不使用变量。');
-  const clearBtn = el('button', { class: 'vs-dropdown-item param-picker-clear', type: 'button' }, '不使用变量');
+  const hint = el('div', { class: 'param-picker-hint' }, isDirective
+    ? '显示时会替换成这个变量的当前值（#(par,变量名)）。'
+    : '选择要替换此占位的变量；不选择表示不使用变量。');
+  const clearBtn = el('button', { class: 'vs-dropdown-item param-picker-clear', type: 'button' }, isDirective ? '删除变量占位' : '不使用变量');
   wrap.append(input, hint, clearBtn);
   document.body.append(wrap);
   const rect = chip.getBoundingClientRect();
   vsPositionPopup(wrap, { left: rect.left, top: rect.top, bottom: rect.bottom, width: Math.max(rect.width, 240) }, { minWidth: 240, maxHeight: 240 });
   const comboOpen = () => typeof vsPopup !== 'undefined' && vsPopup && vsPopup.kind === 'combo' && vsPopup.anchor === input;
   const apply = (value) => {
-    applyNodeParameter(nodeId, value);
+    if (isDirective) {
+      applyParamDirective(chip, rawArea, value);
+      focusRawEditor(rawArea);
+    } else {
+      applyNodeParameter(nodeId, value);
+    }
     closeParamPicker();
   };
   input.addEventListener('change', () => {
@@ -5399,74 +6196,6 @@ function openParamPicker(chip, rawArea, nodeId) {
   });
 }
 
-function openHashMenu(rawArea, actions) {
-  closeParamPicker();
-  closeHashMenu();
-  const menu = el('div', { class: 'vs-dropdown hash-menu', role: 'menu' });
-  const entries = [];
-  if (actions && typeof actions.param === 'function') {
-    entries.push({ label: '变量占位', hint: '插入变量占位令牌（可选择变量）', run: actions.param });
-  }
-  if (actions && typeof actions.directive === 'function') {
-    entries.push({ label: '剧情函数', hint: '插入 #(...) 剧情函数', run: actions.directive });
-  }
-  if (!entries.length) return;
-  let active = 0;
-  const buttons = [];
-  const setActive = (index) => {
-    active = ((index % buttons.length) + buttons.length) % buttons.length;
-    buttons.forEach((btn, i) => btn.classList.toggle('is-active', i === active));
-  };
-  entries.forEach((entry, index) => {
-    const btn = vsBuildMenuItem({
-      label: entry.label,
-      tooltip: entry.hint,
-      onHover: () => setActive(index),
-      onPick: () => {
-        closeHashMenu();
-        entry.run();
-      },
-    });
-    btn.classList.add('hash-menu-item');
-    buttons.push(btn);
-    menu.append(btn);
-  });
-  document.body.append(menu);
-  vsPositionPopup(menu, getCaretAnchorRect(rawArea), { minWidth: 180, maxHeight: 200 });
-  setActive(0);
-  const onKey = (e) => {
-    if (!activeHashMenu || activeHashMenu.menu !== menu) return;
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      e.stopPropagation();
-      setActive(active + (e.key === 'ArrowDown' ? 1 : -1));
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      e.stopPropagation();
-      const entry = entries[active];
-      closeHashMenu();
-      if (entry) entry.run();
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      closeHashMenu();
-    }
-  };
-  const onDocDown = (e) => {
-    if (menu.contains(e.target)) return;
-    closeHashMenu();
-  };
-  document.addEventListener('keydown', onKey, true);
-  document.addEventListener('pointerdown', onDocDown, true);
-  activeHashMenu = {
-    menu,
-    cleanup: () => {
-      document.removeEventListener('keydown', onKey, true);
-      document.removeEventListener('pointerdown', onDocDown, true);
-    },
-  };
-}
-
 function buildDirectiveBar(rawArea, onChanged, nodeId) {
   const bar = el('div', { class: 'directive-bar' });
   const commandOptions = [
@@ -5476,6 +6205,7 @@ function buildDirectiveBar(rawArea, onChanged, nodeId) {
     { value: 'sgm', label: '小游戏' },
     { value: 'doc', label: '文档显示' }, { value: 'get', label: '获得道具' },
     { value: 'msc', label: '切换音乐' }, { value: 'ach', label: '解锁成就' },
+    { value: 'par', label: '变量占位' },
   ].filter(option => {
     const feature = { get: 'items', msc: 'music', ach: 'achievements', sgm: 'minigames' }[option.value];
     return !feature || featureEnabled(feature);
@@ -5485,6 +6215,7 @@ function buildDirectiveBar(rawArea, onChanged, nodeId) {
       stc: ['stc', '31'], sts: ['sts', '186'], fcl: ['fcl', '255', '255', '255'], bcl: ['bcl', '8', '8', '8'],
       stl: ['stl', 'l'], cls: ['cls'], sgm: ['sgm', ''], doc: ['doc', 'b'],
       get: ['get', itemList()[0]?.id ?? ''], msc: ['msc', '0'], ach: ['ach', achievementsList()[0]?.id ?? ''],
+      par: ['par', ''],
     };
     return defaults[name] ? [...defaults[name]] : [name];
   };
@@ -5507,50 +6238,16 @@ function buildDirectiveBar(rawArea, onChanged, nodeId) {
     focusRawEditor(rawArea);
     const editor = rawArea._richEditor && rawArea._richEditor.editor;
     if (!editor) return;
-    const matches = [...rawArea.value.matchAll(/([#@])\(([^)]*)\)/g)];
+    const matches = directiveRawMatches(rawArea.value);
     const newIndex = matches.findIndex(match => match.index === directiveOffset);
-    const chips = [...editor.querySelectorAll('.dir-chip')].filter(node => !node.dataset.paramToken);
+    const chips = directiveChipList(editor);
     if (newIndex >= 0 && chips[newIndex]) {
       openInlineDirective(newIndex, chips[newIndex], { focusType: true, cancelRaw, cancelCaret: start });
     }
   };
-  const editableNode = nodeId ? getNode(nodeId) : null;
-  const insertParameterToken = () => {
-    const val = rawArea.value;
-    const richSel = rawArea._richEditor ? rawArea._richEditor.getSelectionOffsets() : null;
-    const start = richSel ? richSel.start : (rawArea.selectionStart ?? val.length);
-    const before = val.slice(0, start);
-    const after = val.slice(start);
-    const whole = Boolean(rawArea.closest && rawArea.closest('.whole-editor'));
-    let insert = 'parameter';
-    if (!whole) {
-      const prev = before.slice(-1);
-      const next = after.slice(0, 1);
-      if (!before && !after) insert = "'parameter'";
-      else if (!before) insert = next === "'" ? 'parameter' : "parameter'";
-      else if (!after) insert = prev === "'" ? 'parameter' : "'parameter";
-      else if (prev === "'" && next === "'") insert = 'parameter';
-      else if (prev === "'") insert = "parameter'";
-      else if (next === "'") insert = "'parameter";
-      else insert = "'parameter'";
-    }
-    insertAtCursor(rawArea, insert);
-    onChanged();
-    focusRawEditor(rawArea);
-    requestAnimationFrame(() => {
-      const editor = rawArea._richEditor && rawArea._richEditor.editor;
-      if (!editor) return;
-      const chip = findRichChipAtRawOffset(editor, start + insert.indexOf('parameter'));
-      if (chip) openParamPicker(chip, rawArea, nodeId);
-    });
-  };
   addDirective.addEventListener('click', addDirectiveAtCursor);
   if (rawArea._richEditor && rawArea._richEditor.setHashHandler) {
-    if (editableNode) {
-      rawArea._richEditor.setHashHandler(() => openHashMenu(rawArea, { param: insertParameterToken, directive: addDirectiveAtCursor }));
-    } else {
-      rawArea._richEditor.setHashHandler(addDirectiveAtCursor);
-    }
+    rawArea._richEditor.setHashHandler(addDirectiveAtCursor);
   }
   bar.append(addDirective);
   const tools = el('div', { class: 'directive-tools' }, bar);
@@ -5558,7 +6255,7 @@ function buildDirectiveBar(rawArea, onChanged, nodeId) {
   const numeric = (value, { min = 0, max = 100000, step = 1 } = {}) =>
     el('input', { class: 'directive-value', type: 'number', min: String(min), max: String(max), step: String(step), value, title: '数值' });
   const replaceAt = (directiveIndex, args, session) => {
-    const current = [...rawArea.value.matchAll(/([#@])\(([^)]*)\)/g)];
+    const current = directiveRawMatches(rawArea.value);
     const match = current[directiveIndex];
     if (!match) return;
     const replacement = `${match[1]}(${args})`;
@@ -5598,7 +6295,7 @@ function buildDirectiveBar(rawArea, onChanged, nodeId) {
     if (!chip || !chip.isConnected || !editor || !editor.contains(chip)) return;
     finishActiveInlineDirective();
     if (!chip.isConnected) return;
-    const matches = [...rawArea.value.matchAll(/([#@])\(([^)]*)\)/g)];
+    const matches = directiveRawMatches(rawArea.value);
     const match = matches[index];
     if (!match) return;
     const cancelRaw = openOpts.cancelRaw === undefined ? rawArea.value : openOpts.cancelRaw;
@@ -5608,6 +6305,7 @@ function buildDirectiveBar(rawArea, onChanged, nodeId) {
     const labels = {
       stc: '逐字速度', sts: '句间停顿', fcl: '文字颜色', bcl: '背景颜色', stl: '文字对齐',
       cls: '清屏', sgm: '小游戏', doc: '文档显示', get: '获得道具', msc: '切换音乐', ach: '解锁成就',
+      par: '变量占位',
     };
     const model = directiveChipModel(match[0], match[1], match[2]);
     const inline = el('span', {
@@ -5675,7 +6373,7 @@ function buildDirectiveBar(rawArea, onChanged, nodeId) {
       activeInlineDirective = null;
       if (typeof session.cleanup === 'function') session.cleanup();
       if (inline.isConnected) {
-        const currentMatches = [...rawArea.value.matchAll(/([#@])\(([^)]*)\)/g)];
+        const currentMatches = directiveRawMatches(rawArea.value);
         const currentMatch = currentMatches[index];
         const nextChar = currentMatch ? rawArea.value[currentMatch.index + currentMatch[0].length] : '';
         const chipNode = createChipFromRaw(finalRaw, Boolean(nextChar) && !/\s/.test(nextChar));
@@ -5709,7 +6407,7 @@ function buildDirectiveBar(rawArea, onChanged, nodeId) {
       session.flushes = [];
       commit(directiveDefaultArgs(nextName));
       finishInline(false);
-      const nextChips = [...editor.querySelectorAll('.dir-chip')].filter(node => !node.dataset.paramToken);
+      const nextChips = directiveChipList(editor);
       if (nextChips[index]) {
         openInlineDirective(index, nextChips[index], { cancelRaw: session.cancelRaw, cancelCaret: session.cancelCaret });
       }
@@ -5894,6 +6592,23 @@ function buildDirectiveBar(rawArea, onChanged, nodeId) {
         ach.dataset.dirFocus = 'achievement';
         ach.addEventListener('change', () => commit([name, ach.value]));
         controls.append(ach);
+      } else if (name === 'par') {
+        const input = el('input', {
+          type: 'text',
+          class: 'directive-input',
+          list: 'varNameList',
+          value: arg(parts, 1, ''),
+          placeholder: '变量名',
+          title: '变量名（显示时整块替换成这个变量的当前值）',
+          autocomplete: 'off',
+          spellcheck: 'false',
+        });
+        input.dataset.dirFocus = 'var';
+        const commitVar = () => commit([name, input.value.trim()]);
+        input.addEventListener('input', commitVar);
+        input.addEventListener('change', commitVar);
+        session.flushes.push(commitVar);
+        controls.append(input);
       } else {
         controls.append(el('span', { class: 'muted small' }, '暂不支持可视化编辑；此指令已保留在正文中。'));
       }
@@ -5918,7 +6633,7 @@ function buildDirectiveBar(rawArea, onChanged, nodeId) {
           }
           done.addEventListener('click', () => finishInline(true));
           remove.addEventListener('click', () => {
-            const currentMatches = [...rawArea.value.matchAll(/([#@])\(([^)]*)\)/g)];
+            const currentMatches = directiveRawMatches(rawArea.value);
             const targetMatch = currentMatches[index];
             if (activeInlineDirective === session) activeInlineDirective = null;
             if (typeof session.cleanup === 'function') session.cleanup();
@@ -5947,7 +6662,7 @@ function buildDirectiveBar(rawArea, onChanged, nodeId) {
         };
         if (rawArea._richEditor) {
           rawArea._richEditor.setChipActivator((index, raw, chip) => {
-            if (chip && chip.dataset && chip.dataset.paramToken === '1') {
+            if (chip && chip.dataset && chip.dataset.paramToken === '1' && chip.dataset.paramDirective !== '1') {
               openParamPicker(chip, rawArea, nodeId);
               return;
             }
@@ -6000,31 +6715,131 @@ function combinedRawText(arr) {
   return lines.join('\n');
 }
 
+// 整段草稿的目标（节点 / 随机正文）还在不在；返回 null = 已经没了
+function wholeDraftTarget(meta) {
+  if (!meta) return null;
+  const node = getNode(meta.nodeId);
+  if (!node) return null;
+  if (meta.idPrefix === 'text') return { node, rt: null };
+  const randMatch = /^rand-(\d+)$/.exec(meta.idPrefix || '');
+  if (!randMatch) return null;
+  const rt = Array.isArray(node.random_texts) ? node.random_texts[Number(randMatch[1])] : null;
+  return rt ? { node, rt } : null;
+}
+
+// 节点 / 随机正文被删掉后（撤回、回退、删节点），指着它的整段草稿要一起作废：
+// 留着的话 flushWholeDrafts 找不到目标就抛错，把「保存」整条路堵死
+function pruneWholeDrafts() {
+  const drafts = state.wholeDrafts || {};
+  for (const key of Object.keys(drafts)) {
+    const meta = wholeDraftMeta.get(key);
+    if (!meta || wholeDraftTarget(meta)) continue;
+    delete drafts[key];
+    wholeDraftMeta.delete(key);
+  }
+  for (const [key, meta] of [...wholeDraftMeta.entries()]) {
+    if (!wholeDraftTarget(meta)) wholeDraftMeta.delete(key);
+  }
+}
+
+// 草稿键 = `${节点id}:${rowKeyBase}`，而 rowKeyBase 自己也以节点 id 打头（`${id}:text` / `${id}:rand-N`）
+function randomDraftKey(id, ri) {
+  return `${id}:${id}:rand-${ri}`;
+}
+
+// 节点改名：草稿键跟着换，别让未应用的正文跟着旧 id 丢掉
+function remapWholeDraftNode(oldId, newId) {
+  const drafts = state.wholeDrafts || {};
+  const mapKey = (key) => {
+    if (!key.startsWith(`${oldId}:`)) return key;
+    const rowKeyBase = key.slice(oldId.length + 1);
+    const nextBase = rowKeyBase.startsWith(`${oldId}:`) ? `${newId}:${rowKeyBase.slice(oldId.length + 1)}` : rowKeyBase;
+    return `${newId}:${nextBase}`;
+  };
+  for (const key of Object.keys(drafts)) {
+    const nk = mapKey(key);
+    if (nk === key) continue;
+    drafts[nk] = drafts[key];
+    delete drafts[key];
+  }
+  for (const [key, meta] of [...wholeDraftMeta.entries()]) {
+    if (!meta || meta.nodeId !== oldId) continue;
+    wholeDraftMeta.delete(key);
+    const base = String(meta.rowKeyBase || '');
+    wholeDraftMeta.set(mapKey(key), {
+      ...meta,
+      nodeId: newId,
+      rowKeyBase: base.startsWith(`${oldId}:`) ? `${newId}:${base.slice(oldId.length + 1)}` : base,
+    });
+  }
+}
+
+// 随机正文调换顺序：草稿跟着它那条一起挪，免得写进别人的正文里
+function swapRandomDraft(id, a, b) {
+  const drafts = state.wholeDrafts || {};
+  const ka = randomDraftKey(id, a);
+  const kb = randomDraftKey(id, b);
+  const hasA = Object.prototype.hasOwnProperty.call(drafts, ka);
+  const hasB = Object.prototype.hasOwnProperty.call(drafts, kb);
+  if (!hasA && !hasB) return;
+  const va = drafts[ka];
+  const vb = drafts[kb];
+  if (hasB) drafts[ka] = vb; else delete drafts[ka];
+  if (hasA) drafts[kb] = va; else delete drafts[kb];
+}
+
+// 随机正文被删掉：后面那几条的草稿依次往前挪，超出范围的丢掉
+function dropRandomDraft(id, ri, newLen) {
+  const drafts = state.wholeDrafts || {};
+  for (let k = ri; k < newLen; k++) {
+    const from = randomDraftKey(id, k + 1);
+    const to = randomDraftKey(id, k);
+    if (Object.prototype.hasOwnProperty.call(drafts, from)) drafts[to] = drafts[from];
+    else delete drafts[to];
+  }
+  delete drafts[randomDraftKey(id, newLen)];
+  const moved = [];
+  for (const [key, meta] of [...wholeDraftMeta.entries()]) {
+    if (!meta || meta.nodeId !== id) continue;
+    const m = /^rand-(\d+)$/.exec(meta.idPrefix || '');
+    if (!m) continue;
+    const idx = Number(m[1]);
+    if (idx < ri) continue;
+    wholeDraftMeta.delete(key);
+    if (idx === ri) continue;
+    moved.push({ meta, nextIdx: idx - 1 });
+  }
+  for (const { meta, nextIdx } of moved) {
+    wholeDraftMeta.set(randomDraftKey(id, nextIdx), {
+      ...meta,
+      idPrefix: `rand-${nextIdx}`,
+      rowKeyBase: `${id}:rand-${nextIdx}`,
+    });
+  }
+}
+
 function hasPendingWholeDrafts() {
   const drafts = state.wholeDrafts || {};
-  return Object.keys(drafts).some(key => wholeDraftMeta.has(key));
+  return Object.keys(drafts).some(key => wholeDraftTarget(wholeDraftMeta.get(key)));
 }
 
 async function applyWholeDraftByKey(key) {
   const meta = wholeDraftMeta.get(key);
   if (!meta) return false;
-  const node = getNode(meta.nodeId);
-  if (!node) throw new Error(`找不到节点 ${meta.nodeId}`);
-  let setArray = null;
-  const randMatch = /^rand-(\d+)$/.exec(meta.idPrefix || '');
-  if (meta.idPrefix === 'text') {
-    setArray = (value) => { node.text = value; };
-  } else if (randMatch) {
-    const rt = Array.isArray(node.random_texts) ? node.random_texts[Number(randMatch[1])] : null;
-    if (!rt) throw new Error(`找不到节点 ${meta.nodeId} 的第 ${Number(randMatch[1]) + 1} 条随机正文`);
-    setArray = (value) => { rt.text = value; };
-  } else {
+  const target = wholeDraftTarget(meta);
+  if (!target) {
+    // 目标节点 / 随机正文已经没了：草稿作废，别拦住保存
+    delete state.wholeDrafts[key];
+    wholeDraftMeta.delete(key);
     return false;
   }
+  const setArray = meta.idPrefix === 'text'
+    ? (value) => { target.node.text = value; }
+    : (value) => { target.rt.text = value; };
   const text = state.wholeDrafts[key];
   if (meta.plain) {
     const lines = splitPassageToLines(text, 'whole', 0);
-    const pairs = lines.flatMap(line => [quoteParameterTokens(line), '']);
+    const pairs = lines.flatMap(line => [line, '']);
     setArray(pairs);
     delete state.wholeDrafts[key];
     resetRowOpen(meta.rowKeyBase, pairs.length / 2);
@@ -6033,8 +6848,7 @@ async function applyWholeDraftByKey(key) {
   }
   const limit = Number(state.splitMaxLen) >= 4 ? clamp(Number(state.splitMaxLen) || 40, 8, 200) : 0;
   const lines = splitPassageToLines(text, state.splitMode === 'whole' ? 'whole' : 'sentence', limit);
-  if (!lines.length) throw new Error('整段正文为空，无法写入');
-  const pairs = await linesToPairs(lines, true);
+  const pairs = await linesToPairs(lines, true); // 清空输入 = 空数组，正文 / 随机正文都允许为空
   setArray(pairs);
   delete state.wholeDrafts[key];
   resetRowOpen(meta.rowKeyBase, pairs.length / 2);
@@ -6043,6 +6857,7 @@ async function applyWholeDraftByKey(key) {
 }
 
 async function flushWholeDrafts() {
+  pruneWholeDrafts();
   const keys = Object.keys(state.wholeDrafts || {}).filter(key => wholeDraftMeta.has(key));
   if (!keys.length) return true;
   for (const key of keys) {
@@ -6058,10 +6873,6 @@ async function flushWholeDrafts() {
   scheduleValidate();
   rerenderInspector();
   return true;
-}
-
-function quoteParameterTokens(line) {
-  return String(line || '').replace(/(^|[^A-Za-z0-9_])parameter(?![A-Za-z0-9_])/g, (m, pre) => `${pre}'parameter'`);
 }
 
 function isDirectiveOnlyLine(line) {
@@ -6162,7 +6973,7 @@ async function linesToPairs(lines, tokenize = true) {
     } else if (isDirectiveOnlyLine(line)) {
       pairsByIndex[idx] = [`${line}'`, ''];
     } else {
-      normal.push({ idx, raw: quoteParameterTokens(line) });
+      normal.push({ idx, raw: line });
     }
   });
   if (normal.length) {
@@ -6215,7 +7026,7 @@ function openBulkTextModal(opts) {
   panel.append(el('p', { class: 'bulk-tip' },
     '把整段文字粘贴进来，编辑器会按「单句 / 整段」自动分行，并可逐行生成分词与拼音（写成 text 的「正文, code」成对数组）。指令如 ',
     el('code', null, '#(sts,0)'),
-    ' 与变量占位令牌会原样保留。',
+    ' 与变量占位 #(par,变量名) 会原样保留。',
   ));
   const modeRow = el('div', { class: 'bulk-row' });
   const modeSeg = el('div', { class: 'seg', title: '选择分行方式' });
@@ -6311,8 +7122,9 @@ function openBulkTextModal(opts) {
   const applyBtn = el('button', { class: 'btn primary' }, '写入正文');
   applyBtn.addEventListener('click', async () => {
     const lines = getLines();
-    if (!lines.length) {
-      errSpan.textContent = '请先输入文字';
+    if (!lines.length && !radioReplace.checked) {
+      // 追加模式下空输入没有意义；替换模式下留空 = 清空这一项
+      errSpan.textContent = '请先输入文字（想清空请选「替换」）';
       input.focus();
       return;
     }
@@ -6340,7 +7152,9 @@ function openBulkTextModal(opts) {
       if (idPrefix === 'text') setTextViewSilent('sentence');
       closeModal();
       if (onStructural) onStructural(); else if (onChange) onChange();
-      toast(`已写入 ${lines.length} 段${pinyinChk.checked ? '（已生成分词与拼音）' : ''}`, 'ok');
+      toast(lines.length
+        ? `已写入 ${lines.length} 段${pinyinChk.checked ? '（已生成分词与拼音）' : ''}`
+        : `已清空${rawLabel}`, 'ok');
       const firstP = replace ? 0 : beforePairs;
       requestAnimationFrame(() => {
         const row = document.getElementById(`${idPrefix}-pair-${firstP}`);
@@ -6444,16 +7258,15 @@ function buildWholeTextView(container, opts) {
   applyBtn.addEventListener('click', async () => {
     const lines = getLines();
     if (plain) {
-      const pairs = lines.flatMap(line => [quoteParameterTokens(line), '']);
+      const pairs = lines.flatMap(line => [line, '']);
       arrSet(pairs);
       delete state.wholeDrafts[draftKey];
       resetRowOpen(rowKeyBase, pairs.length / 2);
       if (idPrefix === 'text') setTextViewSilent('sentence');
       if (onStructural) onStructural(); else if (onChange) onChange();
-      toast(lines.length ? `已写入 ${lines.length} 段` : '已清空正文', 'ok');
+      toast(lines.length ? `已写入 ${lines.length} 段` : `已清空${rawLabel}`, 'ok');
       return;
     }
-    if (!lines.length) { toast('没有可写入的文字', 'err'); return; }
     const oldLabel = applyBtn.textContent;
     applyBtn.disabled = true;
     applyBtn.textContent = '正在生成分词与拼音…';
@@ -6464,7 +7277,9 @@ function buildWholeTextView(container, opts) {
       resetRowOpen(rowKeyBase, pairs.length / 2);
       if (idPrefix === 'text') setTextViewSilent('sentence');
       if (onStructural) onStructural(); else if (onChange) onChange();
-      toast(`已写入 ${lines.length} 段（已自动分行并生成拼音）`, 'ok');
+      toast(lines.length
+        ? `已写入 ${lines.length} 段（已自动分行并生成拼音）`
+        : `已清空${rawLabel}`, 'ok');
       requestAnimationFrame(() => {
         const row = document.getElementById(`${idPrefix}-pair-0`);
         if (row) {
@@ -6668,7 +7483,7 @@ function collectNodeVars(node) {
   for (const eff of (Array.isArray(node.effects) ? node.effects : [])) {
     if (eff && eff.key && eff.op !== 'get') set.add(eff.key);
   }
-  if (node.parameter) set.add(node.parameter);
+  for (const name of collectParDirectiveVars(nodeTextSnippets(node))) set.add(name);
   return [...set].sort();
 }
 
@@ -6676,10 +7491,15 @@ function analyzeVariables() {
   const byName = new Map();
   const ensure = (name) => {
     if (!byName.has(name)) {
-      byName.set(name, { name, writes: [], reads: [], types: new Set() });
+      byName.set(name, { name, writes: [], reads: [], types: new Set(), builtin: BUILTIN_VARS[name] || null });
     }
     return byName.get(name);
   };
+  for (const [name, info] of Object.entries(BUILTIN_VARS)) {
+    const v = ensure(name);
+    v.builtin = info;
+    v.types.add(info.type);
+  }
   for (const [nid, node] of Object.entries(state.data.nodes || {})) {
     if (!node || typeof node !== 'object') continue;
     if (Array.isArray(node.effects)) {
@@ -6728,10 +7548,10 @@ function analyzeVariables() {
         if (rt && rt.condition) addCondition(rt.condition, `random_texts[${ri}].condition`, { section: 'random', rtIndex: ri, field: 'condition' });
       });
     }
-    if (node.parameter) {
-      const v = ensure(node.parameter);
-      v.reads.push({ nodeId: nid, where: 'parameter', detail: `变量占位 = ${node.parameter}`, section: 'basic', field: 'parameter' });
-      const paramInfo = state.varMeta[node.parameter];
+    for (const name of collectParDirectiveVars(nodeTextSnippets(node))) {
+      const v = ensure(name);
+      v.reads.push({ nodeId: nid, where: `#(par,${name})`, detail: `变量占位 #(par,${name})`, section: 'text' });
+      const paramInfo = state.varMeta[name];
       if (paramInfo && paramInfo.type) v.types.add(paramInfo.type);
     }
   }
@@ -6757,7 +7577,8 @@ function analyzeVariables() {
   return { byName, allNames };
 }
 
-function varTypeLabel(types) {
+function varTypeLabel(types, builtin) {
+  if (builtin) return builtin.type;
   if (!types.size) return 'unknown';
   return [...types].join(' / ');
 }
@@ -6768,12 +7589,14 @@ function renderVarsSide() {
   const stats = $('#varStats');
   stats.textContent = '';
   const all = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const builtinCount = all.filter(v => v.builtin).length;
   const definedCount = all.filter(v => v.writes.length).length;
-  const readOnly = all.filter(v => !v.writes.length && v.reads.length).length;
+  const readOnly = all.filter(v => !v.writes.length && !v.builtin && v.reads.length).length;
   stats.append(
     el('span', { class: 'badge' }, `共 ${all.length}`),
     el('span', { class: 'badge' }, `effects 定义 ${definedCount}`),
   );
+  if (builtinCount) stats.append(el('span', { class: 'badge' }, `内置 ${builtinCount}`));
   if (readOnly) {
     stats.append(el('span', { class: 'badge', style: { color: 'var(--vs-warning)' } }, `仅条件引用 ${readOnly}`));
   }
@@ -6791,9 +7614,9 @@ function renderVarsSide() {
   }
   for (const v of shown) {
     const meta = state.varMeta[v.name] || {};
-    const type = varTypeLabel(v.types);
+    const type = varTypeLabel(v.types, v.builtin);
     const metaText = [
-      v.writes.length ? `写 ${v.writes.length}` : '未赋值',
+      v.builtin ? '内置' : (v.writes.length ? `写 ${v.writes.length}` : '未赋值'),
       v.reads.length ? `读 ${v.reads.length}` : null,
       meta.description ? '已填说明' : null,
     ].filter(Boolean).join(' · ');
@@ -6826,21 +7649,26 @@ function renderVarsMain() {
     return;
   }
   const meta = state.varMeta[name] || {};
-  const type = varTypeLabel(v.types);
+  const type = varTypeLabel(v.types, v.builtin);
   main.append(el('div', { class: 'row gap', style: { marginBottom: '10px', flexWrap: 'wrap' } },
     el('h2', { style: { margin: '0', fontFamily: 'var(--vs-mono)', fontSize: '18px' } }, name),
     el('span', { class: `type-badge type-${type.split(' ')[0]}` }, type),
-    v.writes.length ? el('span', { class: 'pill ok' }, `effects 写 ${v.writes.length}`) : el('span', { class: 'pill warn' }, '从未赋值'),
+    v.builtin
+      ? el('span', { class: 'pill' }, '游戏内置')
+      : (v.writes.length ? el('span', { class: 'pill ok' }, `effects 写 ${v.writes.length}`) : el('span', { class: 'pill warn' }, '从未赋值')),
     el('span', { class: 'pill' }, `引用 ${v.reads.length}`),
   ));
-  if (v.types.size > 1) {
+  if (v.builtin) {
+    main.append(el('div', { class: 'notice info' }, el('b', null, '内置变量：'), v.builtin.desc, '（由播放器 / 游戏逻辑提供，不需要在 effects 里定义。）'));
+  }
+  if (v.types.size > 1 && !v.builtin) {
     main.append(el('div', { class: 'notice' },
       el('b', null, '⚠ 类型不一致：'), `这个变量在不同地方被写成了 ${[...v.types].join(' / ')}，混用可能取到默认值。`));
   }
   const metaSection = el('div', { class: 'var-section' });
   metaSection.append(el('h4', null, '变量说明（随编辑器保存在工作区，不写入 plot.json）'));
   const descInput = el('textarea', { rows: 3, placeholder: '这个变量代表什么？什么时候会被改变？' });
-  descInput.value = meta.description || '';
+  descInput.value = meta.description || (v.builtin ? v.builtin.desc : '');
   descInput.addEventListener('input', () => {
     state.varMeta[name] = { ...(state.varMeta[name] || {}), description: descInput.value };
     recordHistory('修改变量说明', { mergeKey: `var-desc:${name}` });
@@ -6873,7 +7701,7 @@ function renderVarsMain() {
       );
       item.addEventListener('click', () => {
         const m = ref.where.match(/^choices\[(\d+)\]/);
-        const section = ref.section || (ref.where === 'parameter' ? 'basic' : null);
+        const section = ref.section || (ref.where === 'parameter' ? 'text' : null);
         openNodeSection(ref.nodeId, section, m ? Number(m[1]) : undefined);
       });
       list.append(item);
@@ -6926,7 +7754,7 @@ function directiveErrors(raw) {
     const nextCh = raw[nextIdx];
     // 整行只有指令时 linesToPairs 会在行尾加 ' 标记，不算缺少空格
     const trailingMarker = nextCh === "'" && nextIdx === raw.length - 1;
-    if (nextCh && !trailingMarker && !/\s/.test(nextCh)) {
+    if (name !== 'par' && nextCh && !trailingMarker && !/\s/.test(nextCh)) {
       out.push({ severity: 'warning', message: `指令 ${full} 后面缺少空格（建议写成 "${full} "，否则会与后文连在一起）` });
     }
     const args = parts.slice(1);
@@ -6967,6 +7795,9 @@ function directiveErrors(raw) {
         out.push({ severity: 'warning', message: `指令 ${full} 需要一个成就编号，如 #(ach,first_ending)` });
       else if (!achievementExists(args[0]))
         out.push({ severity: 'warning', message: `指令 ${full} 引用了 achievements.json 中不存在的成就编号` });
+    } else if (name === 'par') {
+      if (args.length !== 1 || !isValidVarName(args[0]))
+        out.push({ severity: 'warning', message: `指令 ${full} 需要一个变量名，如 #(par,变量名)（变量名只能包含字母、数字、下划线，且不能以数字开头）` });
     }
   }
   const withoutValid = raw.replace(/[#@]\([^)]*\)/g, '');
@@ -7063,22 +7894,10 @@ function validateAll() {
       continue;
     }
     const node = nodeRaw;
-    if (node.parameter !== undefined && typeof node.parameter !== 'string') {
-      push('warning', id, 'basic', '变量占位（parameter）必须是字符串；游戏会忽略非字符串值。', { field: 'parameter' });
-    } else if (typeof node.parameter === 'string' && node.parameter.trim()) {
-      if (!isValidVarName(node.parameter)) {
-        push('error', id, 'basic', `变量占位引用的变量名「${node.parameter}」不合法：只能包含字母、数字、下划线，且不能以数字开头。`, { field: 'parameter' });
-      }
-      const texts = [];
-      if (Array.isArray(node.text)) texts.push(...node.text.map(String));
-      if (Array.isArray(node.random_texts)) {
-        for (const rt of node.random_texts) if (rt && Array.isArray(rt.text)) texts.push(...rt.text.map(String));
-      }
-      const hasToken = texts.some(s => /(^|')parameter(?='|$)/.test(s));
-      if (!hasToken) push('warning', id, 'basic', `设置了变量占位="${node.parameter}"，但没有任何段落包含变量占位令牌。`, { field: 'parameter' });
-      const pInfo = allVars.get(node.parameter);
-      if (pInfo && !pInfo.writes.length && !dynamicVars.has(node.parameter)) {
-        push('warning', id, 'basic', `变量占位引用的变量 ${node.parameter} 没有被任何 effects 赋值。`, { field: 'parameter' });
+    for (const varName of collectParDirectiveVars(nodeTextSnippets(node))) {
+      const pInfo = allVars.get(varName);
+      if (pInfo && !pInfo.writes.length && !pInfo.builtin && !dynamicVars.has(varName)) {
+        push('warning', id, 'text', `变量占位 #(par,${varName}) 引用的变量 ${varName} 没有被任何 effects 赋值。`, { field: 'raw' });
       }
     }
     if (node.hide_bar !== undefined && typeof node.hide_bar !== 'boolean') {
@@ -7095,6 +7914,12 @@ function validateAll() {
           }
           checkTextArray(rt.text, id, `random_texts[${ri}].text`, 'random', { rtIndex: ri });
           checkCondition(rt.condition, id, `random_texts[${ri}]`, 'random', { rtIndex: ri, field: 'condition' });
+          if (typeof rt.condition === 'string' && /\brandom_text\b/.test(rt.condition)) {
+            push('warning', id, 'random', `random_texts[${ri}] 的条件用了 random_text，但随机正文是在抽选之前筛的（那时还没抽），写在这里永远不成立。`, { rtIndex: ri, field: 'condition' });
+          }
+          if (rt.weight !== undefined && (typeof rt.weight !== 'number' || !Number.isFinite(rt.weight) || rt.weight < 0)) {
+            push('error', id, 'random', `random_texts[${ri}].weight 必须是非负数字（抽选权重，默认 1）。`, { rtIndex: ri, field: 'weight' });
+          }
         });
       }
     }
@@ -7118,6 +7943,19 @@ function validateAll() {
           checkCondition(c.condition, id, `choices[${ci}]`, 'choices', { choiceIndex: ci, field: 'condition' });
           if (c.condition !== undefined && typeof c.condition !== 'string') {
             push('error', id, 'choices', `choices[${ci}].condition 必须是字符串。`, { choiceIndex: ci, field: 'condition' });
+          } else if (typeof c.condition === 'string' && /\brandom_text\b/.test(c.condition)) {
+            const rtCount = Array.isArray(node.random_texts) ? node.random_texts.length : 0;
+            if (!rtCount) {
+              push('warning', id, 'choices', `choices[${ci}] 的条件用了 random_text，但这一节没有随机正文（条件永远不成立）。`, { choiceIndex: ci, field: 'condition' });
+            } else {
+              for (const m of c.condition.matchAll(/random_text\s*(?:==|!=|>=|<=|>|<)\s*(-?\d+)/g)) {
+                const n = Number(m[1]);
+                if (n < 1 || n > rtCount) {
+                  push('warning', id, 'choices', `choices[${ci}] 的条件里 random_text 和 ${n} 比，但这一节只有 ${rtCount} 条随机正文（序号 1..${rtCount}）。`, { choiceIndex: ci, field: 'condition' });
+                  break;
+                }
+              }
+            }
           }
         });
       }
@@ -7171,11 +8009,11 @@ function validateAll() {
   }
   // 未赋值变量（按变量聚合，提示一次）
   for (const v of allVars.values()) {
-    if (v.reads.length && !v.writes.length && !dynamicVars.has(v.name)) {
+    if (v.reads.length && !v.writes.length && !v.builtin && !dynamicVars.has(v.name)) {
       const first = v.reads[0];
       push('warning', first.nodeId, first.section || 'basic', `变量 ${v.name} 只在条件/变量占位中被读取，从未被任何 effects 赋值，运行期会取默认值 / 条件不成立。`, refExtra(first));
     }
-    if (v.types.size > 1) {
+    if (v.types.size > 1 && !v.builtin) {
       const first = (v.writes[0] || v.reads[0]);
       push('warning', first ? first.nodeId : null, first ? (first.section || 'effects') : 'effects', `变量 ${v.name} 在不同位置被写成 ${[...v.types].join(' / ')}，类型不一致。`, refExtra(first));
     }
@@ -7356,8 +8194,7 @@ function jumpToIssue(issue) {
       const sel = issueFieldSelector(issue.field);
       if (sel && target) fieldEl = target.matches(sel) ? target : target.querySelector(sel);
       if (!fieldEl) {
-        if (issue.field === 'parameter') fieldEl = document.getElementById('param-input');
-        else if (issue.field === 'hideBar') fieldEl = document.getElementById('hide-bar-check');
+        if (issue.field === 'hideBar') fieldEl = document.getElementById('hide-bar-check');
         else if (issue.field === 'id') fieldEl = document.getElementById('node-id-input');
         else if (sel) fieldEl = document.querySelector(`#inspector ${sel.split(',')[0].trim()}`);
       }
@@ -7449,15 +8286,21 @@ function openHelpModal() {
     card('快捷键', [
       ['Ctrl + S', '保存 plot.json'],
       ['Ctrl + Z / Ctrl + Y', '撤回 / 回退：涵盖正文、选项、效果、变量、道具、曲库与未应用的整段草稿（Shift + Ctrl + Z 也可回退）'],
-      ['Ctrl + K', '查找节点 / 文本'],
-      ['Ctrl + D', '复制当前节点'],
-      ['Tab', '在标签栏中的面板之间切换（默认：剧情树 / 道具 / 音乐 / 成就 / 变量 / 问题）'],
+      ['Ctrl + K', '查找节点 / 文本，并支持查找替换'],
+      ['Ctrl + D', '复制选中的节点（多选时整体复制）'],
+      ['Ctrl + C / X / V', '复制 / 剪切 / 粘贴选中的节点（多选时整体复制，内部连线保留；也可在画布右键菜单操作）'],
+      ['Ctrl + A', '选中当前可见的全部节点'],
+      ['Shift / Ctrl + 点击', '加选或减选节点'],
+      ['左键拖拽空白处', '框选一组节点（按住 Ctrl / Shift 可追加框选）'],
+      ['Delete', '删除选中的节点（多选时整体删除）'],
+      ['右键画布', '空白处右键取消选择；节点右键时若未选中则仅选它，已选中则保留当前选择；菜单含复制 / 剪切 / 粘贴 / 复制节点 / 删除 / 标记 TO-DO / 设为起点 / 折叠分支 / 定位居中 / 适应视图 / 整理 / 清除位置 / 展开折叠 / 搜索 / 筛选（不适用于当前选择的项变灰）'],
+      ['Tab', '在标签栏中的面板之间切换（默认：剧情树 / 道具 / 音乐 / 成就 / 变量 / 问题 / TO-DO）'],
       ['F8 / Shift + F8', '跳转到下一处 / 上一处问题'],
       ['F1', '打开本帮助'],
       ['Esc', '取消连线 / 关闭菜单或弹窗'],
       ['空格 + 拖拽', '平移画布（右键 / 中键拖拽同效）'],
       ['方向键', '移动选中的节点'],
-      ['滚轮 / 缩放按钮', '缩放剧情树画布'],
+      ['滚轮 / Shift + 滚轮 / Ctrl + 滚轮', '上下滚动 / 左右滚动 / 缩放剧情树画布（缩放以光标为锚点；也可用缩放按钮）'],
       ['Ctrl + 滚轮 / Ctrl + + - / Ctrl + 0', '缩放当前标签页（每个标签页独立记忆，Ctrl + 0 重置为 100%）'],
       ['拖动标签页 / 标题栏', '标签页左右拖动可重排；拖出标签栏或拖动面板标题栏，可按居中停靠指引停靠到左 / 右 / 底部、放回标签栏或浮动'],
       ['左上角工具栏', '撤回 / 回退 / 保存 · 预览 · 导入 / 导出 · 重新加载 / 主题 / 帮助'],
@@ -7474,8 +8317,8 @@ function openHelpModal() {
       ['#(get,id)', '获得道具'],
       ['#(msc,N)', '切换背景音乐（0 = 停止）'],
       ['#(ach,id)', '解锁成就（id 见「成就」标签页；重演 / 回想重放不会重复解锁）'],
-      ['图形指令', '正文里的 #(…) / @(…) 自动显示为紧凑图形令牌；点击令牌可在原地切换类型并编辑参数（✓ / Enter / Esc / 点击别处完成），工具栏 ＋ 或正文里手动输入半角 #（包括中文输入法）都会弹出选择窗口（变量占位 / 剧情函数），指令后缺少空格会显示警告；手动输入或粘贴完整指令会自动转换，光标紧邻令牌时按 Backspace / Delete 删除。函数编辑时按 Backspace 会放弃并恢复原文；条件文字表达式在图形编辑上方并双向同步，图形编辑采用 Scratch 式拼接，支持分组 / 拆组；剧情 effects 与消耗品效果均使用 Scratch 风格积木编辑，无值操作不显示值控件。'],
-      ['变量占位', '正文里的 parameter 块显示为图形令牌（变量占位），点击令牌用搜索框选择要替换的变量；每个变量占位都可以不选择变量（不使用）。'],
+      ['图形指令', '正文里的 #(…) / @(…) 自动显示为紧凑图形令牌；点击令牌可在原地切换类型并编辑参数（✓ / Enter / Esc / 点击别处完成），工具栏 ＋ 或正文里手动输入半角 #（包括中文输入法）都会打开函数选择窗口（变量占位也在列表里，就是 #(par,变量名)），指令后缺少空格会显示警告；手动输入或粘贴完整指令会自动转换，光标紧邻令牌时按 Backspace / Delete 删除。函数编辑时按 Backspace 会放弃并恢复原文；条件文字表达式在图形编辑上方并双向同步，图形编辑采用 Scratch 式拼接，支持分组 / 拆组；剧情 effects 与消耗品效果均使用 Scratch 风格积木编辑，无值操作不显示值控件。'],
+      ['变量占位', '正文里写 #(par,变量名)（也可以点 ＋ 选「变量占位」或按 # 插入），显示时整块换成这个变量的当前值；正文里显示成「变量占位 · 变量名」的图形令牌，点击令牌可换变量或删除；变量名只能包含字母、数字、下划线，且不能以数字开头。'],
     ]),
     card('整段输入 / 自动分行', [
       ['整段输入…', '粘贴一段文字，自动切句 / 拆行，实时预览后写入 text'],
@@ -7487,8 +8330,10 @@ function openHelpModal() {
       ['问题页', '按错误 / 警告筛选，点击任意条目直接定位到节点、段落和字段'],
       ['节点徽标', '卡片右上角显示该节点的错误 / 警告数量'],
       ['自动校验', '编辑后约 0.3 秒自动校验，也可点顶栏「校验」立即刷新'],
-      ['画布菜单', '搜索节点 / 自动整理 / 清除位置 / 自动布局 / 小地图开关 / 展开折叠'],
-      ['折叠节点', '节点标题栏右侧箭头可折叠分支：无法从其他可见节点到达的子节点会一并隐藏；工具栏「展开折叠」可全部恢复'],
+      ['画布工具栏', '＋ 新增节点 / 适应 / 缩放 −%＋ / 筛选 / 自动布局 / 小地图；其余操作（复制、剪切、粘贴、复制节点、删除、标记 TO-DO、设为起点、折叠分支、定位居中、适应视图、整理、清除位置、展开折叠、搜索、筛选）都在画布右键菜单'],
+      ['折叠节点', '节点标题栏右侧箭头可折叠分支：无法从其他可见节点到达的子节点会一并隐藏；右键菜单「展开折叠」可全部恢复'],
+      ['筛选', '工具栏「筛选」或右键菜单「筛选」可按文本、节点类型（含 TO-DO）或问题级别只显示匹配的节点，其余节点隐藏'],
+      ['TO-DO', '画布右键节点「标记 TO-DO」可给节点打标签；专业模式检查器里可写 TO-DO 备注；「TO-DO」标签页列出全部条目，可跳转、改备注或清除'],
       ['双击画布', '在鼠标位置新增节点；拖节点右侧圆点可连线'],
     ]),
     card('面板与层级', [
@@ -7572,11 +8417,12 @@ async function fetchJSON(url, options = {}) {
 
 let activeTokenChipEdit = null;
 
-function buildTokenChips(raw, code) {
+function buildTokenChips(raw, code, paramName = '') {
   const parts = rawParts(raw);
   const codeTokens = codeTokenList(code);
   const chips = el('div', { class: 'token-chips' });
   let ti = 0;
+  let parOrdinal = 0;
   for (const part of parts) {
     if (part.type === 'dir') {
       const chip = el('div', { class: 'token-pair dir', title: '指令' });
@@ -7586,6 +8432,26 @@ function buildTokenChips(raw, code) {
     }
     for (const rawT of textTokensInPart(part.raw)) {
       const py = codeTokens[ti] !== undefined ? codeTokens[ti] : '';
+      const parVar = parDirectiveVarName(rawT);
+      if (parVar !== null || hasParameterTokenText(rawT)) {
+        const name = parVar !== null ? parVar : String(paramName || '').trim();
+        const chip = el('div', {
+          class: `token-pair dir param-preview-chip${name ? '' : ' is-unset'}`,
+          title: parVar !== null
+            ? (name ? `变量占位 #(par,${name})（点击选择变量）` : '变量占位 #(par,)（未选择变量，点击选择）')
+            : (name ? `变量占位：${name}（点击选择变量）` : '变量占位（未选择变量，点击选择）'),
+          dataset: {
+            tokenIndex: String(ti),
+            paramDirective: parVar !== null ? '1' : '0',
+            paramOrdinal: parVar !== null ? String(parOrdinal++) : '',
+            paramName: name,
+          },
+        });
+        chip.append(el('span', { class: 'tp-char' }, name ? `变量占位 · ${name}` : '变量占位'), el('span', { class: 'tp-py' }, py || '∅'));
+        chips.append(chip);
+        ti++;
+        continue;
+      }
       const chip = el('div', { class: 'token-pair' + (py === '' ? ' empty-py' : ''), title: rawT ? `正文块 ${ti + 1}（点击修改拼音）` : '空块（点击修改拼音）', dataset: { tokenIndex: String(ti) } });
       chip.append(el('span', { class: 'tp-char' }, rawT || '∅'), el('span', { class: 'tp-py' }, py || '∅'));
       chips.append(chip);
@@ -7729,7 +8595,7 @@ function renderTokenSegmentCard(seg, isEditing, opts = {}) {
     const r = getRaw();
     const st = tokenStats(r, getCode());
     previewBox.textContent = '';
-    const chips = buildTokenChips(r, getCode());
+    const chips = buildTokenChips(r, getCode(), getNode(seg.nodeId)?.parameter || '');
     if (!chips.childNodes.length) {
       previewBox.append(el('div', { class: 'empty-list' }, '这一行没有正文块（可能只有指令或为空行）。'));
     } else {
@@ -7737,7 +8603,13 @@ function renderTokenSegmentCard(seg, isEditing, opts = {}) {
         if (e.button !== 0) return;
         if (e.target.closest('input')) return;
         const chip = e.target.closest('.token-pair');
-        if (!chip || chip.classList.contains('dir')) return;
+        if (!chip) return;
+        if (chip.classList.contains('param-preview-chip')) {
+          e.preventDefault();
+          openParamPicker(chip, rawArea, seg.nodeId);
+          return;
+        }
+        if (chip.classList.contains('dir')) return;
         const idx = Number(chip.dataset.tokenIndex);
         if (!Number.isInteger(idx)) return;
         e.preventDefault();
@@ -9605,6 +10477,8 @@ function applyImportedBundleToCurrent(bundle) {
   state.musicData = validateMusicData(bundle.music || blankMusicData());
   state.achData = validateAchievementsData(bundle.achievements || blankAchData());
   state.selectedId = null;
+  state.selectedIds = new Set();
+  state.nodeFilter = { text: '', type: 'all', issue: 'all' };
   state.selectedItemIndex = state.itemsData.items.length ? 0 : -1;
   state.selectedMusicIndex = state.musicData.tracks.length ? 0 : -1;
   state.selectedAchIndex = state.achData.achievements.length ? 0 : -1;
@@ -10202,13 +11076,25 @@ function extractDirectiveInfo(raw) {
   return info;
 }
 
-function buildPreviewTokens(raw, code, replaceParam) {
+function buildPreviewTokens(raw, code, parLookup) {
   const contentTokens = flattenRawTokens(raw);
   const codeTokens = codeTokenList(code);
+  const legacyValue = typeof parLookup === 'string' ? parLookup : null;
   return contentTokens.map((content, i) => {
     let ch = content;
     const py = codeTokens[i] ?? ' ';
-    if (replaceParam !== null && replaceParam !== undefined && content === 'parameter') ch = replaceParam;
+    if (legacyValue !== null) {
+      if (content === 'parameter') ch = legacyValue;
+    } else if (typeof parLookup === 'function') {
+      const parVar = parDirectiveVarName(content);
+      if (parVar !== null) {
+        const value = parLookup(parVar);
+        if (value !== null && value !== undefined) ch = String(value);
+      } else if (content === 'parameter') {
+        const value = parLookup('parameter');
+        if (value !== null && value !== undefined) ch = String(value);
+      }
+    }
     return { ch, py };
   });
 }
@@ -10262,11 +11148,12 @@ function openPreviewModal() {
       }
     });
   }
+  const parVars = collectParDirectiveVars(nodeTextSnippets(node));
   const body = el('div');
   body.append(el('div', { class: 'preview-meta' },
     el('span', null, `节点：${id}`),
     Array.isArray(node.choices) && node.choices.length ? el('span', null, `选项 ${node.choices.length} 条`) : el('span', null, '结局节点（无选项）'),
-    node.parameter ? el('span', null, `变量占位 = ${node.parameter}`) : null,
+    parVars.length ? el('span', null, `变量占位：${parVars.join(', ')}`) : null,
     node.hide_bar ? el('span', null, 'hide_bar') : null,
     el('span', null, pinyinMode ? '输出：拼音 + 分词' : '输出：打字机（逐字）'),
   ));
@@ -10284,7 +11171,28 @@ function openPreviewModal() {
   segments.forEach((s, i) => segSelect.append(el('option', { value: String(i) }, s.label)));
   const firstVisible = segments.findIndex(s => flattenRawTokens(s.raw).some(t => String(t).trim()));
   if (firstVisible > 0) segSelect.value = String(firstVisible);
-  const paramInput = el('input', { type: 'text', value: node.parameter ? (state.varMeta[node.parameter]?.initial || '（变量值）') : '', placeholder: '变量占位替换值' });
+  const parInputs = new Map();
+  const parLookup = (name) => {
+    if (parInputs.has(name)) return parInputs.get(name).value;
+    const info = state.varMeta[name];
+    return info && info.initial ? String(info.initial) : `（${name}）`;
+  };
+  const parFieldLabels = parVars.map(name => {
+    const input = el('input', {
+      type: 'text',
+      value: state.varMeta[name]?.initial || '',
+      placeholder: `#(par,${name}) 的值`,
+      style: { width: '110px' },
+    });
+    parInputs.set(name, input);
+    input.addEventListener('input', () => {
+      const seg = segments[Number(segSelect.value || 0)];
+      tokens = buildPreviewTokens(seg.raw, seg.code, parLookup);
+      rebuildSteps();
+      renderLine();
+    });
+    return el('label', { class: 'muted small' }, ` ${name} `, input);
+  });
   const alignSel = opts([
     { value: 'left', label: '左对齐' },
     { value: 'center', label: '居中' },
@@ -10294,7 +11202,7 @@ function openPreviewModal() {
   const controls = el('div', { class: 'preview-controls' });
   controls.append(
     el('label', { class: 'muted small' }, '段落 ', segSelect),
-    node.parameter ? el('label', { class: 'muted small' }, ' 变量占位值 ', paramInput) : '',
+    ...parFieldLabels,
     el('label', { class: 'muted small' }, '速度(ms) ', speedInput),
     el('button', { class: 'btn small', id: 'btnPrevPlay' }, '▶ 重新播放'),
     el('button', { class: 'btn small', id: 'btnPrevAll' }, '全部显示'),
@@ -10325,7 +11233,7 @@ function openPreviewModal() {
     stopPreviewTimer();
     const seg = segments[Number(segSelect.value || 0)];
     const info = extractDirectiveInfo(seg.raw);
-    tokens = buildPreviewTokens(seg.raw, seg.code, node.parameter ? (paramInput.value || '') : '');
+    tokens = buildPreviewTokens(seg.raw, seg.code, parLookup);
     rebuildSteps();
     if (info.align) alignSel.value = info.align;
     speedInput.value = String(info.stc || 0);
@@ -10346,12 +11254,6 @@ function openPreviewModal() {
     renderLine();
   };
   segSelect.addEventListener('change', applySegment);
-  paramInput.addEventListener('input', () => {
-    const seg = segments[Number(segSelect.value || 0)];
-    tokens = buildPreviewTokens(seg.raw, seg.code, node.parameter ? (paramInput.value || '') : '');
-    rebuildSteps();
-    renderLine();
-  });
   alignSel.addEventListener('change', () => { line.style.textAlign = alignSel.value; });
   const playBtn = controls.querySelector('#btnPrevPlay');
   const allBtn = controls.querySelector('#btnPrevAll');
@@ -10417,6 +11319,32 @@ function selectSearchHit(id) {
   closeFind();
 }
 
+function setFindReplaceInfo(text) {
+  const info = $('#findReplaceInfo');
+  if (info) info.textContent = text || '';
+}
+
+function nodeSearchHaystack(node) {
+  if (!node) return '';
+  const parts = [nodeTextPreview(node, 400)];
+  if (Array.isArray(node.random_texts)) {
+    for (const rt of node.random_texts) {
+      if (rt && Array.isArray(rt.text)) {
+        for (let i = 0; i + 1 < rt.text.length; i += 2) parts.push(String(rt.text[i] ?? ''));
+      }
+    }
+  }
+  if (Array.isArray(node.choices)) {
+    for (const c of node.choices) {
+      if (c && typeof c === 'object') {
+        if (c.text) parts.push(String(c.text));
+        if (c.condition) parts.push(String(c.condition));
+      }
+    }
+  }
+  return parts.join('\n');
+}
+
 function renderFindResults(query) {
   const wrap = $('#findResults');
   wrap.textContent = '';
@@ -10425,12 +11353,11 @@ function renderFindResults(query) {
   for (const [id, node] of Object.entries(state.data.nodes || {})) {
     if (!node) continue;
     const preview = nodeTextPreview(node, 120);
-    const choicesText = (Array.isArray(node.choices) ? node.choices : [])
-      .map(c => c && c.text ? c.text : '').join(' ');
-    const hay = `${id}\n${preview}\n${choicesText}`.toLowerCase();
+    const hay = `${id}\n${nodeSearchHaystack(node)}`.toLowerCase();
     if (!q || hay.includes(q)) results.push({ id, preview });
     if (results.length >= 40) break;
   }
+  setFindReplaceInfo(q ? `找到 ${results.length}${results.length >= 40 ? '+' : ''} 个匹配节点` : '');
   if (!results.length) {
     wrap.append(el('div', { class: 'find-item muted' }, '没有匹配的节点'));
     return;
@@ -10443,6 +11370,149 @@ function renderFindResults(query) {
     item.addEventListener('click', () => selectSearchHit(r.id));
     wrap.append(item);
   }
+}
+
+function replaceStringAll(str, find, replacement, caseSensitive) {
+  const raw = String(str ?? '');
+  const needle = caseSensitive ? find : find.toLowerCase();
+  if (!needle) return { text: raw, count: 0 };
+  const hay = caseSensitive ? raw : raw.toLowerCase();
+  if (!hay.includes(needle)) return { text: raw, count: 0 };
+  let out = '';
+  let pos = 0;
+  let count = 0;
+  while (true) {
+    const idx = hay.indexOf(needle, pos);
+    if (idx < 0) { out += raw.slice(pos); break; }
+    out += raw.slice(pos, idx) + replacement;
+    pos = idx + needle.length;
+    count++;
+  }
+  return { text: out, count };
+}
+
+function replaceFirstInString(str, find, replacement, caseSensitive) {
+  const raw = String(str ?? '');
+  const needle = caseSensitive ? find : find.toLowerCase();
+  if (!needle) return { text: raw, count: 0 };
+  const hay = caseSensitive ? raw : raw.toLowerCase();
+  const idx = hay.indexOf(needle);
+  if (idx < 0) return { text: raw, count: 0 };
+  return { text: raw.slice(0, idx) + replacement + raw.slice(idx + needle.length), count: 1 };
+}
+
+function replaceInTextPairs(arr, find, replacement, caseSensitive) {
+  if (!Array.isArray(arr)) return 0;
+  let count = 0;
+  for (let i = 0; i + 1 < arr.length; i += 2) {
+    const raw = String(arr[i] ?? '');
+    if (!raw) continue;
+    const r = replaceStringAll(raw, find, replacement, caseSensitive);
+    if (!r.count) continue;
+    arr[i] = r.text;
+    arr[i + 1] = '';
+    count += r.count;
+  }
+  return count;
+}
+
+function replaceFirstInTextPairs(arr, find, replacement, caseSensitive) {
+  if (!Array.isArray(arr)) return 0;
+  for (let i = 0; i + 1 < arr.length; i += 2) {
+    const raw = String(arr[i] ?? '');
+    if (!raw) continue;
+    const r = replaceFirstInString(raw, find, replacement, caseSensitive);
+    if (!r.count) continue;
+    arr[i] = r.text;
+    arr[i + 1] = '';
+    return 1;
+  }
+  return 0;
+}
+
+async function replaceAllInPlot(find, replacement, opts = {}) {
+  const needle = String(find || '');
+  if (!needle) { toast('请输入要查找的内容', 'err'); return 0; }
+  const ok = await flushWholeDrafts();
+  if (!ok) return 0;
+  const rep = String(replacement ?? '');
+  const caseSensitive = Boolean(opts.caseSensitive);
+  let total = 0;
+  let touchedNodes = 0;
+  for (const node of Object.values(state.data.nodes || {})) {
+    if (!node) continue;
+    let nodeCount = 0;
+    nodeCount += replaceInTextPairs(node.text, needle, rep, caseSensitive);
+    if (Array.isArray(node.random_texts)) {
+      for (const rt of node.random_texts) {
+        if (rt) nodeCount += replaceInTextPairs(rt.text, needle, rep, caseSensitive);
+      }
+    }
+    if (Array.isArray(node.choices)) {
+      for (const c of node.choices) {
+        if (c && typeof c.text === 'string') {
+          const r = replaceStringAll(c.text, needle, rep, caseSensitive);
+          if (r.count) { c.text = r.text; nodeCount += r.count; }
+        }
+      }
+    }
+    if (nodeCount) { total += nodeCount; touchedNodes++; }
+  }
+  if (!total) {
+    setFindReplaceInfo(`没有找到「${needle}」`);
+    toast('没有找到匹配内容', 'err');
+    return 0;
+  }
+  markDirty('全部替换');
+  scheduleTreeRender();
+  scheduleValidate();
+  rerenderInspector();
+  renderFindResults($('#findInput') ? ($('#findInput').value || '') : '');
+  setFindReplaceInfo(`已替换 ${total} 处（${touchedNodes} 个节点）`);
+  toast(`已替换 ${total} 处`, 'ok');
+  setStatus(`已替换 ${total} 处（${touchedNodes} 个节点）`);
+  return total;
+}
+
+async function replaceInSelectedNode(find, replacement, opts = {}) {
+  const needle = String(find || '');
+  if (!needle) { toast('请输入要查找的内容', 'err'); return 0; }
+  const id = state.selectedId;
+  if (!id || !getNode(id)) { toast('先选中一个节点', 'err'); return 0; }
+  const ok = await flushWholeDrafts();
+  if (!ok) return 0;
+  const node = getNode(id);
+  if (!node) return 0;
+  const rep = String(replacement ?? '');
+  const caseSensitive = Boolean(opts.caseSensitive);
+  let replaced = replaceFirstInTextPairs(node.text, needle, rep, caseSensitive);
+  if (!replaced && Array.isArray(node.random_texts)) {
+    for (const rt of node.random_texts) {
+      if (!rt) continue;
+      replaced = replaceFirstInTextPairs(rt.text, needle, rep, caseSensitive);
+      if (replaced) break;
+    }
+  }
+  if (!replaced && Array.isArray(node.choices)) {
+    for (const c of node.choices) {
+      if (!c || typeof c.text !== 'string') continue;
+      const r = replaceFirstInString(c.text, needle, rep, caseSensitive);
+      if (r.count) { c.text = r.text; replaced = 1; break; }
+    }
+  }
+  if (!replaced) {
+    setFindReplaceInfo(`当前节点「${id}」没有找到「${needle}」`);
+    toast('当前节点没有找到匹配内容', 'err');
+    return 0;
+  }
+  markDirty('替换文本');
+  scheduleTreeRender();
+  scheduleValidate();
+  rerenderInspector();
+  renderFindResults($('#findInput') ? ($('#findInput').value || '') : '');
+  setFindReplaceInfo(`已在 ${id} 替换 1 处`);
+  toast(`已在 ${id} 替换 1 处`, 'ok');
+  return 1;
 }
 
 /* --------------------------------------------------------- custom select & combobox */
@@ -10966,9 +12036,9 @@ function refreshDatalists() {
     document.body.append(varList);
   }
   varList.textContent = '';
-  const names = analyzeVariables().byName.keys();
+  const names = new Set([...Object.keys(BUILTIN_VARS), ...analyzeVariables().byName.keys()]);
   for (const name of [...names].sort()) {
-    const desc = state.varMeta[name]?.description || '';
+    const desc = (BUILTIN_VARS[name] && BUILTIN_VARS[name].desc) || state.varMeta[name]?.description || '';
     varList.append(el('option', { value: name, label: desc ? `${name} · ${desc}` : name }));
   }
 }
@@ -11017,6 +12087,8 @@ function resetEditorToEmpty() {
   state.layout = {};
   state.varMeta = {};
   state.selectedId = null;
+  state.selectedIds = new Set();
+  state.nodeFilter = { text: '', type: 'all', issue: 'all' };
   state.issues = [];
   state.nodeIssues = new Map();
   state.searchHits.clear();
@@ -11340,6 +12412,7 @@ function captureScriptSnapshot() {
     absPath: state.absPath,
     savedAt: state.savedAt,
     selectedId: state.selectedId,
+    selectedIds: [...state.selectedIds],
     selectedItemIndex: state.selectedItemIndex,
     selectedMusicIndex: state.selectedMusicIndex,
     selectedAchIndex: state.selectedAchIndex,
@@ -11373,6 +12446,7 @@ function restoreScriptSnapshot(snap) {
   state.wholeDrafts = JSON.parse(snap.wholeDraftsJson || '{}');
   wholeDraftMeta.clear();
   for (const [k, v] of snap.wholeDraftMeta || []) wholeDraftMeta.set(k, v);
+  pruneWholeDrafts();
   state.dirty = Boolean(snap.dirty);
   state.itemsDirty = Boolean(snap.itemsDirty);
   state.musicDirty = Boolean(snap.musicDirty);
@@ -11385,6 +12459,10 @@ function restoreScriptSnapshot(snap) {
   state.absPath = snap.absPath || '';
   state.savedAt = snap.savedAt || '';
   state.selectedId = snap.selectedId && getNode(snap.selectedId) ? snap.selectedId : null;
+  state.selectedIds = new Set(
+    Array.isArray(snap.selectedIds) ? snap.selectedIds.filter(id => getNode(id)) : (state.selectedId ? [state.selectedId] : [])
+  );
+  state.nodeFilter = { text: '', type: 'all', issue: 'all' };
   const itemCount = itemList().length;
   state.selectedItemIndex = itemCount
     ? clamp(Number.isFinite(snap.selectedItemIndex) ? snap.selectedItemIndex : 0, 0, itemCount - 1)
@@ -11517,6 +12595,8 @@ function applyScriptBundle(bundle, opts = {}) {
   state.layout = ws.layout && typeof ws.layout === 'object' ? ws.layout : {};
   state.varMeta = ws.varMeta && typeof ws.varMeta === 'object' ? ws.varMeta : {};
   state.selectedId = null;
+  state.selectedIds = new Set();
+  state.nodeFilter = { text: '', type: 'all', issue: 'all' };
   state.searchHits.clear();
   state.issues = [];
   state.nodeIssues = new Map();
@@ -11937,18 +13017,33 @@ function bindEvents() {
   const viewport = $('#treeViewport');
   viewport.addEventListener('mousedown', (e) => {
     if (e.target.closest('.node-card') && !state.spaceDown && e.button === 0) return;
+    if (e.button === 0 && !state.spaceDown) {
+      e.stopPropagation();
+      startBoxSelect(e);
+      return;
+    }
     if (e.button === 0 || e.button === 1 || e.button === 2) {
       e.stopPropagation();
       startPan(e);
     }
   });
-  viewport.addEventListener('contextmenu', (e) => e.preventDefault());
-  // 滚轮口径与游戏 PlotTree::run() 一致：
-  // · 离散的鼠标滚轮（整数格）以光标为锚点缩放，每格 1.15 倍、单次最多 4 格
-  // · 触控板的细粒度滚动量（不足一格或非整数格）平移画面，不缩放
-  // · 水平滚轮或 Shift + 滚轮横向平移
-  // · 触控板双指捏合（浏览器发 ctrl + 细粒度滚轮）与 Ctrl + 滚轮仍然缩放
-  const WHEEL_PAN_STEP = 40; // 一格（100px）对应的平移距离
+  viewport.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    if (treePanMoved) return;
+    const cardEl = e.target && e.target.closest ? e.target.closest('.node-card') : null;
+    const hitId = cardEl && cardEl.dataset ? cardEl.dataset.id : '';
+    if (hitId && getNode(hitId)) {
+      if (!state.selectedIds || !state.selectedIds.has(hitId)) selectNode(hitId);
+    } else {
+      clearSelection();
+    }
+    openTreeContextMenu(e.clientX, e.clientY);
+  });
+  // 滚轮口径：
+  // · 滚轮：上下滚动（触控板细粒度滚动同理）
+  // · Shift + 滚轮 / 水平滚轮：左右滚动
+  // · Ctrl + 滚轮 / 触控板双指捏合：以光标为锚点缩放，每格 1.15 倍、单次最多 4 格
+  const WHEEL_PAN_STEP = 80; // 一格（100px）对应的平移距离
   const wheelNotches = (e, value) => {
     if (!value) return 0;
     if (e.deltaMode === 1) return value / 3; // 行模式（Firefox）：一格 3 行
@@ -11959,16 +13054,11 @@ function bindEvents() {
   const PINCH_ZOOM_SENSITIVITY = 0.01; // 触控板捏合的缩放灵敏度（0.0015 太细）
   viewport.addEventListener('wheel', (e) => {
     e.preventDefault();
+    closeTreeContextMenu();
     const nx = wheelNotches(e, e.deltaX);
     const ny = wheelNotches(e, e.deltaY);
-    const pinch = e.ctrlKey || e.metaKey;
-    // 横向分量独立处理：Shift + 滚轮（部分浏览器会把纵向滚轮换到 deltaX 上）、
-    // 水平滚轮或触控板横扫；和纵向的平移 / 缩放可以同时生效
-    const dx = e.shiftKey && nx === 0 ? ny : nx;
-    if (dx) panViewBy(-dx * WHEEL_PAN_STEP, 0);
-    if (e.shiftKey) return;
-    if (pinch) {
-      // 双指捏合 / Ctrl + 滚轮：以光标为锚点缩放；横向分量已在上面同时平移
+    if (e.ctrlKey || e.metaKey) {
+      // 双指捏合 / Ctrl + 滚轮：以光标为锚点缩放
       const notchY = isWheelNotch(ny);
       const factor = notchY
         ? Math.pow(1.15, -clamp(ny, -4, 4))
@@ -11976,14 +13066,14 @@ function bindEvents() {
       zoomAt(e.clientX, e.clientY, factor);
       return;
     }
-    if (!isWheelNotch(ny)) {
-      // 触控板的细粒度纵向滚动量：纵向平移
-      panViewBy(0, -ny * WHEEL_PAN_STEP);
+    if (e.shiftKey) {
+      // Shift + 滚轮：横向滚动（部分浏览器会把纵向滚轮换到 deltaX 上）
+      const dx = nx !== 0 ? nx : ny;
+      if (dx) panViewBy(-dx * WHEEL_PAN_STEP, 0);
       return;
     }
-    // 离散的鼠标滚轮：纵向以光标为锚点缩放
-    const steps = clamp(ny, -4, 4);
-    zoomAt(e.clientX, e.clientY, Math.pow(1.15, -steps));
+    if (nx) panViewBy(-nx * WHEEL_PAN_STEP, 0);
+    if (ny) panViewBy(0, -ny * WHEEL_PAN_STEP);
   }, { passive: false });
   // 单指触摸拖动平移（对应游戏里的 TouchBegan / TouchMoved / TouchEnded）
   let panTouchId = null;
@@ -12016,6 +13106,7 @@ function bindEvents() {
   viewport.addEventListener('dblclick', (e) => {
     if (e.target.closest('.node-card')) return;
     if (e.target.closest('#findBox')) return;
+    if (e.target.closest('#filterPanel')) return;
     const wp = worldPointFromClient(e.clientX, e.clientY);
     addNode(wp.x - CARD_W / 2, wp.y - 30);
   });
@@ -12026,29 +13117,29 @@ function bindEvents() {
 
   // tree tools
   $('#btnFit').addEventListener('click', fitViewToNodes);
-  $('#btnExpandCollapsed').addEventListener('click', expandAllCollapsedNodes);
-  $('#btnFind').addEventListener('click', () => {
+  const btnFilter = $('#btnFilter');
+  if (btnFilter) btnFilter.addEventListener('click', () => {
     closeMenus();
     switchTab('tree');
-    openFind();
+    toggleFilterPanel();
   });
-  $('#btnLayout').addEventListener('click', () => {
-    const all = computeAutoLayout();
-    state.layout = {};
-    for (const [id, pos] of Object.entries(all)) state.layout[id] = { ...pos };
-    markLayoutChange('自动整理布局');
+  const filterInput = $('#filterInput');
+  if (filterInput) filterInput.addEventListener('input', () => {
+    state.nodeFilter = { ...nodeFilterState(), text: filterInput.value };
     renderTree();
-    fitViewToNodes();
-    toast('已自动整理节点布局', 'ok');
   });
-  $('#btnClearLayout').addEventListener('click', () => {
-    state.layout = {};
-    ensurePositions(false);
-    markLayoutChange('清除布局');
+  const filterType = $('#filterType');
+  if (filterType) filterType.addEventListener('change', () => {
+    state.nodeFilter = { ...nodeFilterState(), type: filterType.value || 'all' };
     renderTree();
-    fitViewToNodes();
-    toast('已清除节点位置并重新布局', 'ok');
   });
+  const filterIssue = $('#filterIssue');
+  if (filterIssue) filterIssue.addEventListener('change', () => {
+    state.nodeFilter = { ...nodeFilterState(), issue: filterIssue.value || 'all' };
+    renderTree();
+  });
+  const btnFilterClear = $('#btnFilterClear');
+  if (btnFilterClear) btnFilterClear.addEventListener('click', () => clearNodeFilter());
   $('#chkAutoLayout').addEventListener('change', () => {
     localStorage.setItem('plotEditorAutoLayout', $('#chkAutoLayout').checked ? '1' : '0');
   });
@@ -12082,23 +13173,62 @@ function bindEvents() {
   findInput.addEventListener('blur', () => {
     setTimeout(() => {
       const box = $('#findBox');
-      if (box && !box.contains(document.activeElement)) closeFind();
+      if (box && !box.contains(document.activeElement) && !box.matches(':hover')) closeFind();
     }, 150);
+  });
+  const findResults = $('#findResults');
+  if (findResults) findResults.addEventListener('mousedown', (e) => {
+    if (e.target.closest('.find-item:not(.muted)')) e.preventDefault();
   });
   document.addEventListener('pointerdown', (e) => {
     const box = $('#findBox');
     if (!box || box.classList.contains('hidden')) return;
     const target = e.target;
-    if (target && target.closest && (target.closest('#findBox') || target.closest('#btnFind'))) return;
+    if (target && target.closest && target.closest('#findBox')) return;
     closeFind();
+  }, true);
+  document.addEventListener('pointerdown', (e) => {
+    const panel = $('#filterPanel');
+    if (!panel || panel.classList.contains('hidden')) return;
+    const target = e.target;
+    if (target && target.closest && (target.closest('#filterPanel') || target.closest('#btnFilter'))) return;
+    panel.classList.add('hidden');
+  }, true);
+  document.addEventListener('pointerdown', (e) => {
+    if (!treeCtxMenu || treeCtxMenu.classList.contains('hidden')) return;
+    const target = e.target;
+    if (target && target.closest && target.closest('#treeContextMenu')) return;
+    closeTreeContextMenu();
   }, true);
   findInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
-      const first = $('#findResults .find-item');
-      if (first && !first.classList.contains('muted')) first.click();
+      e.preventDefault();
+      const first = $('#findResults .find-item:not(.muted)');
+      if (first) first.click();
     } else if (e.key === 'Escape') {
       closeFind();
     }
+  });
+  const replaceInput = $('#replaceInput');
+  const doReplaceOne = () => {
+    const fi = $('#findInput');
+    const ri = $('#replaceInput');
+    replaceInSelectedNode(fi ? fi.value : '', ri ? ri.value : '');
+  };
+  const doReplaceAll = () => {
+    const fi = $('#findInput');
+    const ri = $('#replaceInput');
+    replaceAllInPlot(fi ? fi.value : '', ri ? ri.value : '');
+  };
+  const btnReplaceOne = $('#btnReplaceOne');
+  if (btnReplaceOne) btnReplaceOne.addEventListener('click', doReplaceOne);
+  const btnReplaceAll = $('#btnReplaceAll');
+  if (btnReplaceAll) btnReplaceAll.addEventListener('click', doReplaceAll);
+  const btnFindClose = $('#btnFindClose');
+  if (btnFindClose) btnFindClose.addEventListener('click', closeFind);
+  if (replaceInput) replaceInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); doReplaceAll(); }
+    else if (e.key === 'Escape') { closeFind(); }
   });
 
   // variables controls
@@ -12139,11 +13269,14 @@ function bindEvents() {
     const tag = (e.target && e.target.tagName || '').toLowerCase();
     const inField = tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable);
     if (e.key === 'Escape') {
+      if (treeCtxMenu && !treeCtxMenu.classList.contains('hidden')) { closeTreeContextMenu(); e.preventDefault(); return; }
       if (vsPopup) { vsClosePopup(); e.preventDefault(); return; }
       if (state.modalOpen) { closeModal(); e.preventDefault(); return; }
       if (document.querySelector('.popover-menu:not(.hidden)')) { closeMenus(); e.preventDefault(); return; }
       if (state.connect) { state.connect = null; $('#tempEdgeLayer').textContent = ''; return; }
       if (!$('#findBox').classList.contains('hidden')) { closeFind(); return; }
+      const filterPanel = $('#filterPanel');
+      if (filterPanel && !filterPanel.classList.contains('hidden')) { filterPanel.classList.add('hidden'); return; }
       if (!inField && state.searchHits.size) { state.searchHits.clear(); setSelectionClasses(); return; }
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
@@ -12186,6 +13319,13 @@ function bindEvents() {
         redo();
         return;
       }
+      const treeActive = state.activePanel === 'tree' || state.activeTab === 'tree';
+      if (!inField && treeActive && !e.shiftKey) {
+        if (key === 'c') { e.preventDefault(); copySelectedNodes(); return; }
+        if (key === 'x') { e.preventDefault(); cutSelectedNodes(); return; }
+        if (key === 'v') { e.preventDefault(); pasteNodes(); return; }
+        if (key === 'a') { e.preventDefault(); selectAllVisibleNodes(); return; }
+      }
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
@@ -12194,9 +13334,9 @@ function bindEvents() {
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
-      if (!inField && state.selectedId) {
+      if (!inField && getSelectedNodeIds().length) {
         e.preventDefault();
-        duplicateNode(state.selectedId);
+        duplicateSelectedNodes();
       }
       return;
     }
@@ -12222,19 +13362,22 @@ function bindEvents() {
       }
       if (e.code === 'Space') {
         state.spaceDown = true;
+        const vp = $('#treeViewport');
+        if (vp) vp.classList.add('space-pan');
         e.preventDefault();
         return;
       }
-      if (e.key === 'Delete' && state.selectedId && !state.modalOpen) {
-        e.preventDefault();
-        deleteNode(state.selectedId);
-        return;
+      if (e.key === 'Delete' && !state.modalOpen) {
+        const selIds = getSelectedNodeIds();
+        if (selIds.length) {
+          e.preventDefault();
+          if (selIds.length > 1) deleteNodes(selIds); else deleteNode(selIds[0]);
+          return;
+        }
       }
       if ((state.activePanel === 'tree' || state.activeTab === 'tree') && !state.modalOpen) {
-        if (!state.selectedId) return;
-        const id = state.selectedId;
-        const pos = state.layout[id];
-        if (!pos) return;
+        const ids = getSelectedNodeIds();
+        if (!ids.length) return;
         let dx = 0, dy = 0;
         if (e.key === 'ArrowLeft') dx = -20;
         else if (e.key === 'ArrowRight') dx = 20;
@@ -12242,25 +13385,38 @@ function bindEvents() {
         else if (e.key === 'ArrowDown') dy = 20;
         if (dx || dy) {
           e.preventDefault();
-          state.layout[id] = { x: pos.x + dx, y: pos.y + dy };
-          const card = state.cardEls.get(id);
-          if (card) {
-            card.style.left = `${pos.x + dx}px`;
-            card.style.top = `${pos.y + dy}px`;
-            card._px = pos.x + dx;
-            card._py = pos.y + dy;
+          for (const id of ids) {
+            const pos = state.layout[id];
+            if (!pos) continue;
+            state.layout[id] = { x: pos.x + dx, y: pos.y + dy };
+            const card = state.cardEls.get(id);
+            if (card) {
+              card.style.left = `${pos.x + dx}px`;
+              card.style.top = `${pos.y + dy}px`;
+              card._px = pos.x + dx;
+              card._py = pos.y + dy;
+            }
+            const rect = state.cardRects.get(id);
+            if (rect) { rect.x = pos.x + dx; rect.y = pos.y + dy; }
           }
-          const rect = state.cardRects.get(id);
-          if (rect) { rect.x = pos.x + dx; rect.y = pos.y + dy; }
           scheduleEdgesRender();
-          recordHistory('移动节点', { mergeKey: `arrow:${id}` });
+          recordHistory(ids.length > 1 ? '移动多个节点' : '移动节点', { mergeKey: `arrow:${ids.join('|')}` });
           scheduleWorkspaceSave();
         }
       }
     }
   });
   window.addEventListener('keyup', (e) => {
-    if (e.code === 'Space') state.spaceDown = false;
+    if (e.code === 'Space') {
+      state.spaceDown = false;
+      const vp = $('#treeViewport');
+      if (vp) vp.classList.remove('space-pan');
+    }
+  });
+  window.addEventListener('blur', () => {
+    state.spaceDown = false;
+    const vp = $('#treeViewport');
+    if (vp) vp.classList.remove('space-pan');
   });
   window.addEventListener('beforeunload', (e) => {
     if (state.dirty || state.itemsDirty || state.musicDirty || state.achDirty || hasPendingWholeDrafts()) {

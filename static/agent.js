@@ -83,7 +83,7 @@ const AGENT_CHOICE_SCHEMA = {
   properties: {
     text: { type: 'string', description: '选项文字；留空且 to_id 非空 = 自动出口（有正文时显示「继续」，没有正文时自动跳转）' },
     to_id: { type: 'string', description: '跳转到的节点 id；留空 = 占位空行（不显示）' },
-    condition: { type: 'string', description: '可选，显示条件。语法：变量 比较符 值（如 coins >= 2、flag == false、name == "阿明"），或当前启用的功能插件提供的条件函数（见对应插件提示词），可用 && || 与括号；不支持 !flag 这种写法' },
+    condition: { type: 'string', description: '可选，显示条件。语法：变量 比较符 值（如 coins >= 2、flag == false、name == "阿明"），或当前启用的功能插件提供的条件函数（见对应插件提示词），可用 && || 与括号；不支持 !flag 这种写法。有随机正文的节点可以用内置变量 random_text（如 random_text == 2，只有抽中第 2 条随机正文时才显示这个选项）' },
   },
   required: ['text', 'to_id'],
 };
@@ -103,7 +103,8 @@ const AGENT_RANDOM_SCHEMA = {
   type: 'object',
   properties: {
     text: { type: 'string', description: '随机正文（纯文本，多行用换行分隔；可包含指令）。满足条件（或无条件）的候选随机抽一条，追加在主正文 text 后面播放' },
-    condition: { type: 'string', description: '可选，满足条件时才会抽到这段（语法同选项 condition）' },
+    condition: { type: 'string', description: '可选，满足条件时才会抽到这段（语法同选项 condition；抽选之前判断，不能用 random_text）' },
+    weight: { type: 'number', description: '可选，抽选权重（默认 1；概率 = 权重 ÷ 所有符合条件候选的权重之和；0 = 不会被抽到）' },
   },
   required: ['text'],
 };
@@ -169,7 +170,7 @@ const AGENT_TOOLS = [
     type: 'function',
     function: {
       name: 'get_script',
-      description: '读取当前脚本：节点正文（纯文本）、parameter、hide_bar、随机正文、选项、效果、node_ids、变量列表、当前校验问题；当前启用的功能插件会附带各自资源数据（如道具、成就、音乐）。编辑前或不确定现状时先调用；脚本很大时可用 node_ids 只读指定节点。',
+      description: '读取当前脚本：节点正文（纯文本，变量占位写作 #(par,变量名)）、hide_bar、随机正文、选项、效果、node_ids、变量列表、当前校验问题；当前启用的功能插件会附带各自资源数据（如道具、成就、音乐）。编辑前或不确定现状时先调用；脚本很大时可用 node_ids 只读指定节点。',
       parameters: {
         type: 'object',
         properties: {
@@ -188,11 +189,10 @@ const AGENT_TOOLS = [
         type: 'object',
         properties: {
           id: { type: 'string', description: '节点 id，建议英文小写字母/数字/下划线，如 station_start；省略则自动生成' },
-          text: { type: 'string', description: '节点正文（纯文本，不要写拼音或单引号分词；可包含指令，如 #(bcl,8,8,8)、#(stc,31)、#(doc,b)；指令后面接正文时要加一个空格）' },
+          text: { type: 'string', description: '节点正文（纯文本，不要写拼音或单引号分词；可包含指令，如 #(bcl,8,8,8)、#(stc,31)、#(par,变量名)；指令后面接正文时要加一个空格）' },
           choices: { type: 'array', items: AGENT_CHOICE_SCHEMA, description: '选项列表；没有可用出口的节点会被当作结局' },
           effects: { type: 'array', items: AGENT_EFFECT_SCHEMA, description: '进入该节点时执行的效果' },
           random_texts: { type: 'array', items: AGENT_RANDOM_SCHEMA, description: '随机正文候选（抽中后追加在主正文后面）' },
-          parameter: { type: 'string', description: '可选，节点变量占位（parameter）变量名（只能包含字母、数字、下划线，且不能以数字开头；正文里写单词 parameter 作为占位，并在 effects 里给同名变量赋值）' },
           hide_bar: { type: 'boolean', description: '可选，是否隐藏底栏' },
           set_start: { type: 'boolean', description: '是否设为脚本起点' },
         },
@@ -212,7 +212,6 @@ const AGENT_TOOLS = [
           choices: { type: 'array', items: AGENT_CHOICE_SCHEMA, description: '新的选项列表（整体替换；[] 清空）' },
           effects: { type: 'array', items: AGENT_EFFECT_SCHEMA, description: '新的效果列表（整体替换；[] 清空）' },
           random_texts: { type: 'array', items: AGENT_RANDOM_SCHEMA, description: '新的随机正文列表（整体替换；[] 清空）' },
-          parameter: { type: 'string', description: '节点变量占位（parameter）变量名（只能包含字母、数字、下划线，且不能以数字开头）；传空字符串清除' },
           hide_bar: { type: 'boolean', description: '是否隐藏底栏；传 false 清除' },
           set_start: { type: 'boolean', description: '传 true 把该节点设为起点' },
         },
@@ -263,7 +262,7 @@ const AGENT_TOOLS = [
     type: 'function',
     function: {
       name: 'update_variable',
-      description: '更新变量管理里的变量说明与初始值备注（只保存在工作区，不写入 plot.json）。initial 只是备注，不参与运行期赋值；变量必须已经在节点的条件 / 效果 / parameter 中使用；传空字符串清除对应字段。',
+      description: '更新变量管理里的变量说明与初始值备注（只保存在工作区，不写入 plot.json）。initial 只是备注，不参与运行期赋值；变量必须已经在节点的条件 / 效果 / #(par,变量名) 中使用；传空字符串清除对应字段。',
       parameters: {
         type: 'object',
         properties: {
@@ -459,6 +458,7 @@ const AGENT_SYSTEM_PROMPT = [
   '- 顶层可用 ||、&& 与括号组合；原子形式默认是：',
   '  a) 变量 比较符 值：比较符为 ==、!=、>=、<=、>、<，值写数字 / 布尔 true|false / 字符串；如 coins >= 2、flag == false、name == "阿明"。变量名只能包含字母、数字、下划线，且不能以数字开头（如 is_game_my_game_win），不能使用连字符或空格。',
   '  b) 当前启用的功能插件可能提供额外条件函数（见对应插件的提示词段）。',
+  '- 选项的 condition 可以用内置变量 random_text：值是这一节抽中的随机正文序号（从 1 开始，对应 random_texts 的顺序）；写 random_text == 2 就只有抽中第 2 条时才显示这个选项；这一节没抽随机正文时条件不成立。random_text 只在选项的 condition 里有效，不要写在 random_texts 自己的 condition 里。',
   '- 不支持 !flag 或单独变量名；否定布尔变量请写 flag == false 或 flag != true。',
   '',
   '效果 effects（进入节点时或使用消耗品时执行；基础 op 为 set / add / sub / toggle，功能插件可能提供额外 op）：',
@@ -467,13 +467,13 @@ const AGENT_SYSTEM_PROMPT = [
   '- 每条效果可带 condition，满足条件才执行。',
   '',
   '节点字段：',
-  '- text：主正文（多行用换行分隔）；parameter：变量占位（界面显示为图形令牌），在正文里单独写单词 parameter 作为占位，并在 effects 里给同名变量赋值，变量占位也可以不设置变量；hide_bar：隐藏底栏。',
+  '- text：主正文（多行用换行分隔）；变量占位写 #(par,变量名)（界面显示为图形令牌，显示时整块换成这个变量的当前值），并在 effects 里给同名变量赋值；变量名只能包含字母、数字、下划线，且不能以数字开头；hide_bar：隐藏底栏。',
   '- 节点 id 需要改时用 rename_node（会同步更新所有选项、起点与布局），不要删了重建。',
-  '- random_texts：随机正文候选（{text, condition?}）；满足条件（或无条件）的候选随机抽一条，追加在主正文后面播放。',
+  '- random_texts：随机正文候选（{text, condition?, weight?}）；满足条件（或无条件）的候选按 weight（默认 1，0 = 不抽）加权随机抽一条，追加在主正文后面播放。',
   '- choices：选项（{text, to_id, condition?}）。text 非空 = 玩家可点的按钮；text 留空且 to_id 非空 = 自动出口（有正文时显示「继续」，没有正文时自动跳转）；to_id 留空 = 占位空行。条件不成立的选项不会出现；如果没有任何可用出口，节点会被当作结局。to_id 必须是已存在或同一轮会创建的节点 id。',
   '',
   '变量：',
-  '- 变量由节点条件 / 效果 / parameter 自动推导，不能单独新增或删除；用 update_variable 设置变量管理里的说明与初始值备注（只保存在工作区，不写入 plot.json；initial 不参与运行期赋值）。',
+  '- 变量由节点条件 / 效果 / #(par,变量名) 自动推导，不能单独新增或删除；用 update_variable 设置变量管理里的说明与初始值备注（只保存在工作区，不写入 plot.json；initial 不参与运行期赋值）。',
 ].join('\n');
 
 const agentState = {
@@ -1812,7 +1812,7 @@ async function agentTextToPairs(text) {
     if (Array.isArray(pairs) && pairs.length) return pairs;
   } catch (err) {
     // 拼音引擎不可用时退化为纯文本配对，保证 Agent 编辑不中断
-    return lines.flatMap(line => [isDirectiveOnlyLine(line) ? `${line}'` : quoteParameterTokens(line), '']);
+    return lines.flatMap(line => [isDirectiveOnlyLine(line) ? `${line}'` : line, '']);
   }
   return ['', ''];
 }
@@ -1881,6 +1881,11 @@ async function agentNormalizeRandomTexts(list) {
     if (raw.condition !== undefined && raw.condition !== null && String(raw.condition).trim()) {
       entry.condition = agentCheckCondition(raw.condition, `random_texts[${i}]`);
     }
+    if (raw.weight !== undefined && raw.weight !== null && raw.weight !== '') {
+      const weight = Number(raw.weight);
+      if (!Number.isFinite(weight) || weight < 0) throw new Error(`random_texts[${i}].weight 必须是非负数字`);
+      entry.weight = weight;
+    }
     out.push(entry);
   }
   return out;
@@ -1893,11 +1898,7 @@ async function agentPrepareNodeFields(args, existing) {
   if (args.effects !== undefined) fields.effects = agentNormalizeEffects(args.effects);
   if (args.random_texts !== undefined) fields.random_texts = await agentNormalizeRandomTexts(args.random_texts);
   if (args.parameter !== undefined) {
-    const parameter = String(args.parameter ?? '').trim();
-    if (parameter && !isValidVarName(parameter)) {
-      throw new Error('parameter 变量名不合法：只能包含字母、数字、下划线，且不能以数字开头');
-    }
-    fields.parameter = parameter;
+    throw new Error('parameter 字段已移除：变量占位改为在 text 里写 #(par,变量名)，并在 effects 里给同名变量赋值');
   }
   if (args.hide_bar !== undefined) fields.hide_bar = args.hide_bar === null ? false : Boolean(args.hide_bar);
   return fields;
@@ -1937,7 +1938,6 @@ async function agentToolCreateNode(args) {
   else if (nodes[id]) throw new Error(`节点「${id}」已存在；请用 update_node 修改它，或换一个 id`);
   const fields = await agentPrepareNodeFields(args, null);
   const node = { text: fields.text || ['', ''] };
-  if (fields.parameter) node.parameter = fields.parameter;
   if (fields.hide_bar === true) node.hide_bar = true;
   if (fields.random_texts !== undefined) node.random_texts = fields.random_texts;
   if (fields.choices !== undefined) node.choices = fields.choices;
@@ -1966,10 +1966,6 @@ async function agentToolUpdateNode(args) {
   if (fields.choices !== undefined) { node.choices = fields.choices; changed.push('选项'); }
   if (fields.effects !== undefined) { node.effects = fields.effects; changed.push('效果'); }
   if (fields.random_texts !== undefined) { node.random_texts = fields.random_texts; changed.push('随机正文'); }
-  if (fields.parameter !== undefined) {
-    if (fields.parameter) { node.parameter = fields.parameter; changed.push('parameter'); }
-    else if ('parameter' in node) { delete node.parameter; changed.push('清除 parameter'); }
-  }
   if (fields.hide_bar !== undefined) {
     if (fields.hide_bar === true) { node.hide_bar = true; changed.push('隐藏底栏'); }
     else if ('hide_bar' in node) { delete node.hide_bar; changed.push('显示底栏'); }
@@ -1978,7 +1974,7 @@ async function agentToolUpdateNode(args) {
     state.data.start_node = id;
     changed.push('设为起点');
   }
-  if (!changed.length) throw new Error('没有提供任何要修改的字段（text / choices / effects / random_texts / parameter / hide_bar / set_start）');
+  if (!changed.length) throw new Error('没有提供任何要修改的字段（text / choices / effects / random_texts / hide_bar / set_start）');
   agentAfterNodeChange(`Agent：更新节点 ${id}`, { focusNode: id });
   const result = { ok: true, node: id, focusNode: id, summary: `更新节点 ${id}：${changed.join('、')}` };
   const missing = agentMissingTargets(node.choices);
@@ -2060,7 +2056,7 @@ function agentToolUpdateVariable(args) {
   let analyze;
   try { analyze = analyzeVariables(); } catch (e) { analyze = null; }
   if (!analyze || !analyze.byName.has(name)) {
-    throw new Error(`变量「${name}」尚未在节点条件 / 效果 / parameter 中使用，变量管理里还看不到它；请先创建引用它的节点或效果`);
+    throw new Error(`变量「${name}」尚未在节点条件 / 效果 / #(par,变量名) 中使用，变量管理里还看不到它；请先创建引用它的节点或效果`);
   }
   const changed = [];
   const next = { ...(state.varMeta[name] || {}) };
@@ -2503,12 +2499,12 @@ function agentToolGetScript(args = {}) {
   for (const [id, node] of Object.entries(state.data.nodes || {})) {
     if (!node || typeof node !== 'object') continue;
     const out = { text: combinedRawText(node.text) };
-    if (node.parameter) out.parameter = node.parameter;
     if (node.hide_bar) out.hide_bar = true;
     if (Array.isArray(node.random_texts) && node.random_texts.length) {
       out.random_texts = node.random_texts.map(rt => {
         const entry = { text: combinedRawText(rt && rt.text) };
         if (rt && rt.condition) entry.condition = rt.condition;
+        if (rt && rt.weight !== undefined) entry.weight = rt.weight;
         return entry;
       });
     }
